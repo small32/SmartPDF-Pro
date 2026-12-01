@@ -3,6 +3,7 @@
 mod app;
 mod document;
 mod icon;
+mod printing;
 mod sysmenu;
 mod tab;
 

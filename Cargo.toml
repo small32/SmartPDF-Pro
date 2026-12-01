@@ -17,8 +17,10 @@ winit = "0.30"
 # 原生系统菜单栏（macOS 顶部菜单），动作经 channel 转发给 egui
 objc2 = "0.6.4"
 # block2 特性提供 NSAnimationContext::runAnimationGroup（异步窗口缩放动画）
-objc2-app-kit = { version = "0.3.2", features = ["block2"] }
+objc2-app-kit = { version = "0.3.2", features = ["block2", "NSPrintInfo", "NSView", "NSResponder", "NSWindow", "NSGraphics"] }
 objc2-foundation = "0.3.2"
+# 原生打印：PDFKit 显示系统打印面板（非 PDF 用仓库已有的 MuPDF 转成 PDF）
+objc2-pdf-kit = "0.3.2"
 # 动画 block（NSAnimationContext 回调）
 block2 = "0.6"
 # 原生文件选择对话框（macOS 上用系统面板）

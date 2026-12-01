@@ -981,6 +981,29 @@ impl SmartPdfApp {
                         self.open_path(std::path::Path::new(&p));
                     }
                 }
+                crate::sysmenu::SysCmd::Print => {
+                    let Some(i) = self.active_idx() else {
+                        self.set_status("没有可打印的文档".to_string());
+                        continue;
+                    };
+                    match crate::printing::print_tab(&self.tabs[i]) {
+                        Ok(()) => self.set_status("已发送打印任务".to_string()),
+                        Err(e) => {
+                            log::error!("打印失败：{e}");
+                            self.set_status(format!("打印失败：{e}"));
+                        }
+                    }
+                }
+                crate::sysmenu::SysCmd::PrintPreview => {
+                    let Some(i) = self.active_idx() else {
+                        self.set_status("没有可预览的文档".to_string());
+                        continue;
+                    };
+                    if let Err(e) = crate::printing::print_preview(&self.tabs[i]) {
+                        log::error!("打印预览失败：{e}");
+                        self.set_status(format!("打印预览失败：{e}"));
+                    }
+                }
                 crate::sysmenu::SysCmd::Close => self.close_active(),
                 crate::sysmenu::SysCmd::Prev => self.navigate(-1),
                 crate::sysmenu::SysCmd::Next => self.navigate(1),

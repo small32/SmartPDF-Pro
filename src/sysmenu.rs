@@ -31,6 +31,10 @@ pub enum SysCmd {
     Open,
     /// 由 Finder「打开方式」/双击经 application:openFiles: 转来的文件路径。
     OpenFiles(Vec<String>),
+    /// 打印当前文档（⌘P，走 macOS 系统打印面板）。
+    Print,
+    /// 打开打印预览窗口（⌥⌘P），显示与打印输出完全一致的 PDF。
+    PrintPreview,
     Close,
     Prev,
     Next,
@@ -109,6 +113,16 @@ define_class!(
         #[unsafe(method(openDocument:))]
         fn open_document(&self, _sender: &AnyObject) {
             send(SysCmd::Open);
+        }
+
+        #[unsafe(method(printDocument:))]
+        fn print_document(&self, _sender: &AnyObject) {
+            send(SysCmd::Print);
+        }
+
+        #[unsafe(method(printPreviewDocument:))]
+        fn print_preview_document(&self, _sender: &AnyObject) {
+            send(SysCmd::PrintPreview);
         }
 
         #[unsafe(method(closeDocument:))]
@@ -542,6 +556,15 @@ pub fn install() {
     // 文件
     let file_menu = NSMenu::new(mtm);
     file_menu.addItem(&menu_item(mtm, Some(&target), "打开…", "openDocument:", "o"));
+    file_menu.addItem(&menu_item(mtm, Some(&target), "打印…", "printDocument:", "p"));
+    file_menu.addItem(&menu_item_mods(
+        mtm,
+        Some(&target),
+        "打印预览…",
+        "printPreviewDocument:",
+        "p",
+        NSEventModifierFlags::Command | NSEventModifierFlags::Option,
+    ));
     file_menu.addItem(&menu_item(mtm, Some(&target), "关闭", "closeDocument:", "w"));
     file_menu.addItem(&NSMenuItem::separatorItem(mtm));
     file_menu.addItem(&menu_item(mtm, None, "退出", "terminate:", "q"));
