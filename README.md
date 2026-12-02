@@ -87,7 +87,7 @@ open "dist/SmartPDF Pro.app"               # 单架构构建产物，Finder 双�
 ```
 
 `build_app.sh [release|dev] [all|x86_64|arm64]`：第二参数默认 `all`，一次构建两个架构。
-CI（GitHub Actions）在打 `v*` tag 时也会同时构建两个架构并作为两个 zip 发布到 Release。
+CI（GitHub Actions）运行回归测试后构建两个架构。在打 `v*` tag 时，将两个 zip 发布到 Release。
 压缩包名称会标明架构，但解压后的应用统一命名为 `SmartPDF Pro.app`。
 
 打包内容：
@@ -99,8 +99,8 @@ CI（GitHub Actions）在打 `v*` tag 时也会同时构建两个架构并作为
 
 - `Contents/Info.plist` — Bundle 元信息（源码见 `packaging/Info.plist`）
 
-> 应用为 ad-hoc 自签名（本地开发用途），首次启动如被 Gatekeeper 拦截，
-> 在 Finder 中右键应用 →「打开」即可放行。
+> 应用为 ad-hoc 自签名，供本地开发使用。macOS Sequoia 及更新版本中，如果首次启动被 Gatekeeper 拦截，且你确认应用来源可信，可在尝试打开后前往「系统设置 → 隐私与安全性」，选择「仍要打开」。
+> [Apple 支持说明](https://support.apple.com/zh-cn/102445)
 
 ## 架构
 
@@ -133,7 +133,7 @@ examples/
 渲染管线：UI 线程把 `(页码, 缩放)` 请求投递给每个标签页专属的
 渲染 worker 线程（**MuPDF 原生指针不可跨线程，worker 在自己的线程内长期持有一份
 `Document`** **实例**）；worker 用 MuPDF 渲染出 RGBA 像素，经 channel 回传，UI 线程
-上传为 GPU 纹理并缓存（真 LRU 淘汰：条数上限 32 + 像素预算双约束）。渲染结果到达后自动请求重绘，
+上传为 GPU 纹理并缓存（正文与缩略图独立淘汰，合计上限 32 项、2400 万像素）。渲染结果到达后自动请求重绘，
 未出图时显示占位，翻页瞬间显示旧缓存。
 
 ## 测试
@@ -144,7 +144,7 @@ cargo test        # 渲染 worker 闭环 + 页码跳转钳制
 
 ## 已知边界
 
-- 连续模式用 `ScrollArea::show_rows` 只渲染可见行；`pending` 为在途请求集合（`HashSet`），正文与缩略图的不同缩放可并发请求，互不覆盖。
+- 连续模式按视口渲染可见页和相邻页，正文与缩略图可并发请求。打开后保留源文件快照，确保显示与打印来自同一份文档。
 
 - 文件打开（解析元数据）为同步操作，超大文档首次打开须等待片刻。
 

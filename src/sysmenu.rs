@@ -127,7 +127,9 @@ define_class!(
 
         #[unsafe(method(closeDocument:))]
         fn close_document(&self, _sender: &AnyObject) {
-            send(SysCmd::Close);
+            if !crate::printing::close_key_preview() {
+                send(SysCmd::Close);
+            }
         }
 
         #[unsafe(method(prevPage:))]
@@ -305,10 +307,17 @@ pub fn install_file_open_handlers() {
             log::error!("无法为 winit delegate 安装 {selector:?}，文件打开事件可能无法接收");
         }
     }
+    // objc2 的 Bool 在 aarch64-apple 上是 C99 _Bool（编码 B），
+    // 在 x86_64-apple 上是 signed char（编码 c），不能一律硬编码 "c"。
+    #[cfg(target_arch = "aarch64")]
+    const OPEN_FILE_TYPES: &str = "B@:@@";
+    #[cfg(not(target_arch = "aarch64"))]
+    const OPEN_FILE_TYPES: &str = "c@:@@";
+
     unsafe {
         add(cls, objc2::sel!(application:openURLs:), application_open_urls as *const (), "v@:@@");
         add(cls, objc2::sel!(application:openFiles:), application_open_files as *const (), "v@:@@");
-        add(cls, objc2::sel!(application:openFile:), application_open_file as *const (), "c@:@@");
+        add(cls, objc2::sel!(application:openFile:), application_open_file as *const (), OPEN_FILE_TYPES);
     }
 }
 

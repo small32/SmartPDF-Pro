@@ -9,12 +9,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eframe::egui::{
-    self, Align2, Color32, FontData, FontDefinitions, FontId, Key, Layout, Modifiers,
-    ScrollArea, Vec2,
-};
-use eframe::egui::load::SizedTexture;
 use eframe::egui::containers::scroll_area::ScrollSource;
+use eframe::egui::load::SizedTexture;
+use eframe::egui::{
+    self, Align2, Color32, FontData, FontDefinitions, FontId, Key, Layout, Modifiers, ScrollArea,
+    Vec2,
+};
 // CoreText：枚举系统字体供「设置」选择；ab_glyph 校验所选字体可渲染
 use objc2_core_foundation::{CFString, CFURL, CFURLPathStyle};
 use objc2_core_text::{
@@ -23,7 +23,7 @@ use objc2_core_text::{
 };
 
 use crate::document::scale_px_per_pt;
-use crate::tab::DocTab;
+use crate::tab::{DocTab, RenderLayer};
 
 /// 页面浏览模式。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,6 +33,7 @@ pub enum ViewMode {
 }
 
 const PAGE_GAP: f32 = 18.0;
+const STATUS_DURATION: std::time::Duration = std::time::Duration::from_secs(5);
 /// 中央文档页面的默认最大显示宽度，与 160px 缩略图保持 5 倍比例。
 const PAGE_MAX_WIDTH: f32 = 800.0;
 
@@ -65,6 +66,20 @@ fn visible_page_range(offsets: &[f32], viewport: egui::Rect) -> std::ops::Range<
     };
     let last_visible = page_at_offset(offsets, viewport.bottom()).unwrap_or(first_visible);
     first_visible.saturating_sub(1)..(last_visible + 2).min(page_count)
+}
+
+fn page_placeholder(ui: &mut egui::Ui, size: Vec2, failed: bool) {
+    let (_, rect) = ui.allocate_space(size);
+    let visible = rect.intersect(ui.clip_rect());
+    if failed && visible.is_positive() {
+        ui.painter().text(
+            visible.center(),
+            Align2::CENTER_CENTER,
+            "页面渲染失败",
+            FontId::proportional(16.0),
+            ui.visuals().error_fg_color,
+        );
+    }
 }
 
 // ---- 标签条尺寸 ----
@@ -142,7 +157,12 @@ fn fit_title_widths(ui: &egui::Ui, titles: &[String], avail: f32) -> Vec<f32> {
         .iter()
         .map(|t| {
             ui.painter()
-                .layout_job(title_job(&font_id, egui::Color32::PLACEHOLDER, t, f32::INFINITY))
+                .layout_job(title_job(
+                    &font_id,
+                    egui::Color32::PLACEHOLDER,
+                    t,
+                    f32::INFINITY,
+                ))
                 .size()
                 .x
         })
@@ -274,12 +294,16 @@ pub struct SmartPdfApp {
     active: Option<usize>,
     view_mode: ViewMode,
     status: String,
+    status_is_print_error: bool,
     /// 状态栏消息的设置时刻（5 秒后自动清除，避免旧消息常驻）。
     status_at: std::time::Instant,
     /// 连续模式下需要滚动到的页（翻页/缩略图跳页后置位，下一帧应用）。
     scroll_target: Option<usize>,
     /// 是否处于演示模式（类 PPT 全屏单页）。
     presenting: bool,
+    /// 演示模式是否已确认进入过全屏：避免 ViewportCommand 尚未生效时
+    /// 把 fullscreen=false 误判为用户原生退出，导致刚放映就退出。
+    presentation_went_fullscreen: bool,
     /// Dock 图标是否已在首帧设置（窗口创建后才能覆盖 winit 写入的默认图标）。
     dock_icon_done: bool,
     /// 统一标题栏是否已在首帧设置（内容延伸到标题栏，标签栏与三色按钮同行）。
@@ -295,15 +319,24 @@ pub struct SmartPdfApp {
     last_viewport: egui::Vec2,
     /// 缩略图栏上次计算适应宽度时的面板宽度（用于避免每帧振荡重算）。
     thumb_fit_width: f32,
+    /// 上次已施加到缩略图 ScrollArea 的滚动偏移；仅当镜像目标变化时才强制，
+    /// 否则用户拖动缩略图栏滚动条会被每帧强制 offset 弹回。
+    thumb_scroll_applied: f32,
     /// 连续模式主文档区的实时滚动偏移（文档内容坐标系，像素），用于与缩略图栏双向同步。
     doc_scroll_y: f32,
-    /// 连续模式主文档内容总高度（像素），供缩略图栏换算跟随比例 k = 缩略图总高 / 此值。
+    /// 连续模式主文档内容总高度（逻辑像素），用于计算可滚动范围。
     doc_total_height: f32,
+    /// 主文档滚动视口高度，计算两栏实际可滚动范围。
+    doc_viewport_height: f32,
+    /// 上次连续布局的显示比例和页内位置，用于缩放时保留阅读位置。
+    doc_layout_scale: Option<f32>,
+    doc_page_progress: f32,
     /// 一次性强制主文档区滚动到指定偏移（由悬停缩略图栏滚轮触发）；下一帧由 doc_panel
     /// 消费并清空。与 scroll_target 跳页同通道，避免每帧覆盖用户在主区的自由滚动。
     doc_scroll_force: Option<f32>,
     /// 「设置」窗口是否打开。
     show_settings: bool,
+    settings_error: Option<String>,
     /// 用户选择的界面字体文件路径（None = 系统默认）。
     ui_font: Option<String>,
     /// 字体设置窗口中「待确认」的选择（跨帧保留）：
@@ -323,14 +356,25 @@ impl SmartPdfApp {
         // 注册 egui 上下文，供原生 resize 回调在实时缩放时强制重绘
         crate::sysmenu::set_context(cc.egui_ctx.clone());
         crate::sysmenu::install();
-        let mut app = Self {
+        let mut app = Self::empty(saved_font);
+        for f in files {
+            app.open_path(&f);
+        }
+        app
+    }
+
+    /// 纯应用状态初始化；原生菜单与字体仍由 new() 设置。
+    fn empty(ui_font: Option<String>) -> Self {
+        Self {
             tabs: Vec::new(),
             active: None,
             view_mode: ViewMode::Continuous,
             status: String::new(),
+            status_is_print_error: false,
             status_at: std::time::Instant::now(),
             scroll_target: None,
             presenting: false,
+            presentation_went_fullscreen: false,
             dock_icon_done: false,
             titlebar_done: false,
             titlebar_tab_top: 0.0,
@@ -339,22 +383,48 @@ impl SmartPdfApp {
             titlebar_dbl_pos: egui::Pos2::ZERO,
             last_viewport: egui::Vec2::ZERO,
             thumb_fit_width: 0.0,
+            thumb_scroll_applied: f32::NAN,
             doc_scroll_y: 0.0,
             doc_total_height: 0.0,
+            doc_viewport_height: 0.0,
+            doc_layout_scale: None,
+            doc_page_progress: 0.0,
             doc_scroll_force: None,
             show_settings: false,
-            ui_font: saved_font,
+            settings_error: None,
+            ui_font,
             settings_pending: None,
             font_list: None,
-        };
-        for f in files {
-            app.open_path(&f);
         }
-        app
     }
 
     fn active_idx(&self) -> Option<usize> {
         self.active.filter(|i| *i < self.tabs.len())
+    }
+
+    fn activate_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.active = Some(idx);
+        self.scroll_target = Some(self.tabs[idx].page);
+        self.doc_scroll_force = None;
+        self.doc_scroll_y = 0.0;
+        self.doc_total_height = 0.0;
+        self.doc_viewport_height = 0.0;
+        self.doc_layout_scale = None;
+        self.doc_page_progress = 0.0;
+        self.thumb_scroll_applied = f32::NAN;
+    }
+
+    fn set_view_mode(&mut self, mode: ViewMode) {
+        if self.view_mode != mode {
+            self.view_mode = mode;
+            if let Some(i) = self.active_idx() {
+                self.tabs[i].fit_width_viewport = f32::INFINITY;
+                self.activate_tab(i);
+            }
+        }
     }
 
     // ---- 打开 / 关闭 ----
@@ -362,6 +432,7 @@ impl SmartPdfApp {
     /// 设置状态栏消息并记录时间（到时自动清除）。
     fn set_status(&mut self, msg: String) {
         self.status = msg;
+        self.status_is_print_error = false;
         self.status_at = std::time::Instant::now();
     }
 
@@ -370,7 +441,7 @@ impl SmartPdfApp {
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let path = canonical.as_path();
         if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
-            self.active = Some(i);
+            self.activate_tab(i);
             self.set_status(format!("已在标签页中打开：{}", path.display()));
             return;
         }
@@ -378,11 +449,7 @@ impl SmartPdfApp {
             Ok(tab) => {
                 let title = tab.title.clone();
                 self.tabs.push(tab);
-                self.active = Some(self.tabs.len() - 1);
-                // 新文档从顶部开始：清空主区滚动位置，缩略图栏随之归零。
-                self.doc_scroll_y = 0.0;
-                self.doc_total_height = 0.0;
-                self.doc_scroll_force = None;
+                self.activate_tab(self.tabs.len() - 1);
                 self.set_status(format!("已打开「{}」", title));
             }
             Err(e) => self.set_status(format!("无法打开 {}：{}", path.display(), e)),
@@ -413,14 +480,15 @@ impl SmartPdfApp {
         if idx >= self.tabs.len() {
             return;
         }
-        let removed = self.tabs.remove(idx).title.clone();
-        self.set_status(format!("已关闭「{}」", removed));
-        self.active = if self.tabs.is_empty() {
-            None
-        } else {
-            Some(idx.min(self.tabs.len() - 1))
-        };
-        self.scroll_target = self.active.and_then(|i| Some(self.tabs.get(i)?.page));
+        let active = self.active_idx();
+        let removed = self.tabs.remove(idx);
+        self.set_status(format!("已关闭「{}」", removed.title));
+        match active {
+            Some(active) if active < idx => {}
+            Some(active) if active > idx => self.active = Some(active - 1),
+            _ if self.tabs.is_empty() => self.active = None,
+            _ => self.activate_tab(idx.min(self.tabs.len() - 1)),
+        }
     }
 
     // ---- 顶部标签栏 ----
@@ -494,13 +562,15 @@ impl SmartPdfApp {
                 self.titlebar_double_consumed = true;
                 self.pick_and_open();
             }
-        // 有文档才显示分隔符与标签
-        if items.is_empty() {
-            return;
-        }
-        ui.separator();
+            // 有文档才显示分隔符与标签
+            if items.is_empty() {
+                return;
+            }
+            ui.separator();
             // ＋ 与分隔符之后剩下的宽度才是标签可用宽度
-            let widths = fit_title_widths(ui, &titles, ui.available_width());
+            // 为溢出菜单保留空间，隐藏的标签始终可从菜单访问。
+            let tabs_width = (ui.available_width() - 64.0).max(0.0);
+            let widths = fit_title_widths(ui, &titles, tabs_width);
             // 标签过多放不下时：优先保证活动标签可见，从它向两侧按宽度交替扩展，
             // 放不下的标签隐藏（不渲染），避免压缩后总宽仍超出窗口被裁掉。
             let n = items.len();
@@ -528,7 +598,7 @@ impl SmartPdfApp {
                     break;
                 }
                 let w = TAB_FIXED_W + widths[take];
-                if used + w + TAB_SPACING > ui.available_width() {
+                if used + w + TAB_SPACING > tabs_width {
                     break;
                 }
                 used += w + TAB_SPACING;
@@ -541,32 +611,41 @@ impl SmartPdfApp {
             }
             let hidden = n - visible.iter().filter(|v| **v).count();
             for (((idx, title, is_active), max_text_w), show) in
-                items.into_iter().zip(widths).zip(visible)
+                items.iter().zip(widths).zip(visible)
             {
                 if !show {
                     continue;
                 }
-                match tab_item(ui, &title, is_active, max_text_w) {
+                match tab_item(ui, title, *is_active, max_text_w) {
                     TabAction::Close => {
                         // 双击标签关闭：标记 consumed 以免触发"双击标题栏放大"
                         self.titlebar_double_consumed = true;
-                        close = Some(idx);
+                        close = Some(*idx);
                     }
-                    TabAction::Activate => activate = Some(idx),
+                    TabAction::Activate => activate = Some(*idx),
                     TabAction::None => {}
                 }
             }
             if hidden > 0 {
-                ui.label(format!("+{hidden}"));
+                let height = (ui.ctx().content_rect().bottom() - ui.min_rect().bottom() - 12.0)
+                    .clamp(TAB_H, 320.0);
+                let menu = ui.menu_button(format!("+{hidden} ▾"), |ui| {
+                    ScrollArea::vertical().max_height(height).show(ui, |ui| {
+                        for (idx, title, active) in &items {
+                            if ui.selectable_label(*active, title).clicked() {
+                                activate = Some(*idx);
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+                self.titlebar_double_consumed |= menu.response.clicked();
             }
         });
 
         if let Some(idx) = activate {
             if self.active != Some(idx) {
-                self.active = Some(idx);
-                if let Some(p) = self.tabs.get(idx) {
-                    self.scroll_target = Some(p.page);
-                }
+                self.activate_tab(idx);
             }
         }
         if let Some(idx) = close {
@@ -581,10 +660,11 @@ impl SmartPdfApp {
             return;
         };
         let clamped = page.min(self.tabs[i].doc.page_count.saturating_sub(1));
-        if self.tabs[i].page != clamped {
-            self.tabs[i].goto(clamped);
-            self.scroll_target = Some(clamped);
-        }
+        self.tabs[i].goto(clamped);
+        // 无条件置位：连续模式下 tab.page 每帧由视口回灌，可能与真实滚动位置
+        // 不一致；若仅在 page 变化时置位，重复跳到同一页会失效。
+        self.scroll_target = Some(clamped);
+        self.doc_scroll_force = None;
     }
 
     fn navigate(&mut self, delta: isize) {
@@ -615,7 +695,13 @@ impl SmartPdfApp {
         let Some(i) = self.active_idx() else {
             return;
         };
-        self.tabs[i].fit_width = !self.tabs[i].fit_width;
+        let tab = &mut self.tabs[i];
+        tab.fit_width = !tab.fit_width;
+        if tab.fit_width {
+            // 手动缩放切回适应宽度时，宽度并未变化；必须强制下一帧重算 zoom，
+            // 否则会一直沿用手动缩放值。
+            tab.fit_width_viewport = f32::INFINITY;
+        }
     }
 
     // ---- 渲染收集 ----
@@ -630,18 +716,6 @@ impl SmartPdfApp {
         }
     }
 
-    /// 渲染线程仍有请求在途时，安排下一帧重绘。
-    ///
-    /// 必须在本帧面板渲染之后调用：本帧新发出的请求（例如点选缩略图后跳页的目标页）
-    /// 也要纳入判断。否则点击后 eframe 立刻回到空闲，渲染线程虽然出了图，却没有下一帧
-    /// 把它画出来——只能等下一次输入事件（鼠标移动）才刷新，表现为跳转「不立即」。
-    fn keep_repainting_while_rendering(&self, ctx: &egui::Context) {
-        if self.tabs.iter().any(|tab| tab.has_pending()) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
-        }
-    }
-
-
     // ---- 左侧缩略图面板 ----
 
     fn thumb_panel(&mut self, ui: &mut egui::Ui) {
@@ -651,7 +725,6 @@ impl SmartPdfApp {
         };
         let page_count = self.tabs[i].doc.page_count;
         let ppp = ui.ctx().pixels_per_point();
-        let max_texture_side = ui.ctx().input(|input| input.max_texture_side);
 
         // 缩略图宽度封顶：最大 160px（即使栏再宽也不继续放大，居中显示）。
         let cap = |w: f32| w.clamp(20.0, 160.0);
@@ -666,48 +739,55 @@ impl SmartPdfApp {
             live_w * h_pt / w_pt.max(0.01) + 6.0
         }));
         let total_height = offsets.last().copied().unwrap_or_default();
-        // 跟随比例 k：缩略图总高 / 主文档总高。两栏内容均为「各页累计高度」，比例近似恒定，
-        // 故主区滚动 offset 乘以 k 即缩略图栏应处的位置。
-        let k = if self.doc_total_height > 0.0 {
-            total_height / self.doc_total_height
+        // 按可滚动范围映射：内容总高比例会让缩略图在正文之前到达末尾。
+        let doc_range = (self.doc_total_height - self.doc_viewport_height).max(0.0);
+        let thumb_range = (total_height - ui.available_height()).max(0.0);
+        let k = if doc_range > 0.0 {
+            thumb_range / doc_range
         } else {
             0.0
         };
-        // 纯跟随：缩略图栏是主文档滚动位置的镜像。doc_scroll_y 每帧由 doc_panel 回灌为主区真实偏移，
-        // 这里按 k = 缩略图总高 / 主文档总高 比例同步缩略图栏滚动位置。缩略图栏不回写 doc_scroll_y，
-        // 因此不存在反馈环路，主文档区始终可自由滚动到任意页。点击缩略图跳页走 scroll_target（主区一次性跳页）。
-        let want = self.doc_scroll_y * k;
+        let want = (self.doc_scroll_y * k).clamp(0.0, thumb_range);
+        let syncing = self.view_mode == ViewMode::Continuous;
 
-        // 滚轮驱动主文档：指针悬停缩略图栏时滚轮不应被本栏吞掉，而是换算为主文档滚动。
-        // egui 滚轮语义：delta 正 = 内容向上滚（offset 减小），负 = 向下。按 k 的倒数换算到
-        // 主文档坐标系。本栏自身禁用 mouse_wheel（SCROLL_BAR），避免同一份 delta 被两个
-        // ScrollArea 消费。主文档上限由 ScrollArea 内部自行夹取，这里只需保证非负。
-        // 写入 doc_scroll_y 后，doc_panel 本帧回灌的是 viewport.min.y（旧值），会覆盖——
-        // 因此用 doc_scroll_force 一次性强制主区到新位置（与跳页同通道），下帧回灌接续。
+        // 侧栏滚轮驱动正文。缩略图不足一屏时，直接使用正文滚动速度。
         let wheel_y = ui.ctx().input(|i| i.smooth_scroll_delta().y);
-        if wheel_y != 0.0 && ui.rect_contains_pointer(ui.max_rect()) && k > 0.0 {
-            let new_doc = (self.doc_scroll_y - wheel_y / k).max(0.0);
-            if (new_doc - self.doc_scroll_y).abs() > f32::EPSILON {
-                self.doc_scroll_y = new_doc;
+        if syncing && doc_range > 0.0 && wheel_y != 0.0 && ui.rect_contains_pointer(ui.max_rect()) {
+            let wheel_scale = if k > 0.0 { k } else { 1.0 };
+            let new_doc = (self.doc_scroll_y - wheel_y / wheel_scale).clamp(0.0, doc_range);
+            if new_doc != self.doc_scroll_y {
                 self.doc_scroll_force = Some(new_doc);
             }
+            ui.ctx().input_mut(|i| i.smooth_scroll_delta.y = 0.0);
         }
 
-        let scroll = ScrollArea::vertical()
-            .id_salt("thumbs")
-            .scroll_source(ScrollSource::SCROLL_BAR)
-            .vertical_scroll_offset(want);
-        scroll.show_viewport(ui, |ui, viewport| {
+        // 仅在镜像目标变化时强制缩略图栏 offset。每帧无条件强制会让
+        // 用户拖动滚动条的结果立刻被覆盖（滑块弹回）。
+        let force_thumb = syncing
+            && (!self.thumb_scroll_applied.is_finite()
+                || (want - self.thumb_scroll_applied).abs() > 0.5);
+        let mut scroll = ScrollArea::vertical()
+            .id_salt(("thumbs", self.tabs[i].path.clone()))
+            .auto_shrink([false, false])
+            .scroll_source(if syncing {
+                ScrollSource::SCROLL_BAR
+            } else {
+                ScrollSource::ALL
+            });
+        if force_thumb {
+            scroll = scroll.vertical_scroll_offset(want);
+            self.thumb_scroll_applied = want;
+        }
+        let output = scroll.show_viewport(ui, |ui, viewport| {
             ui.set_height(total_height);
             let content_top = ui.max_rect().top();
             for p in visible_page_range(&offsets, viewport) {
                 let (w_pt, h_pt) = self.tabs[i].doc.page_size_pt(p);
                 let h = live_w * h_pt / w_pt.max(0.01);
                 // 自适应缩放：渲染缩放使页面宽度铺满 zoom_base（egui 点），含 ppp 修正
-                let zoom =
-                    (zoom_base * ppp / (w_pt * scale_px_per_pt(1.0))).clamp(0.05, 8.0);
+                let zoom = (zoom_base * ppp / (w_pt * scale_px_per_pt(1.0))).clamp(0.05, 8.0);
                 // 只对可见缩略图发起渲染请求（低优先级：缩略图不与正文抢渲染队列）
-                self.tabs[i].request_render(p, zoom, max_texture_side, false);
+                self.tabs[i].request_render(p, zoom, false, RenderLayer::Thumbnail, ui.ctx());
                 // 按真实累计高度布置，避免不同尺寸页面导致虚拟滚动偏移。
                 let row_w = ui.available_width().max(20.0);
                 let row_rect = egui::Rect::from_min_size(
@@ -740,12 +820,24 @@ impl SmartPdfApp {
                     // 点选缩略图：goto 直接改写当前页，scroll_target 让 doc_panel 在本帧
                     // 一次性把主区强制到该页偏移（不等任何动画/惯性），再补一次重绘，
                     // 保证跳转与目标页出图都不必等下一次输入事件。
-                    self.tabs[i].goto(p);
-                    self.scroll_target = Some(p);
+                    self.goto(p);
                     ui.ctx().request_repaint();
                 }
             }
         });
+        // 使用 ScrollArea 限制后的偏移；正常到达边界不等同于用户拖动。
+        let actual_range = (output.content_size.y - output.inner_rect.height()).max(0.0);
+        let expected = want.min(actual_range);
+        if syncing
+            && !force_thumb
+            && k > 0.0
+            && (output.state.offset.y - expected).abs() > 0.5
+            && self.scroll_target.is_none()
+            && self.doc_scroll_force.is_none()
+        {
+            self.doc_scroll_force = Some((output.state.offset.y / k).clamp(0.0, doc_range));
+        }
+        self.thumb_scroll_applied = if syncing { expected } else { f32::NAN };
     }
 
     // ---- 中央文档面板 ----
@@ -757,27 +849,30 @@ impl SmartPdfApp {
         };
         let ctx = ui.ctx().clone();
         let ppp = ctx.pixels_per_point();
-        let max_texture_side = ctx.input(|input| input.max_texture_side);
         let avail_w = ui.available_width();
 
-        // 适应宽度：以「文档区域宽度」avail_w 为基准（CentralPanel 已排除左侧缩略图栏），
-        // 页面默认宽度封顶为 800px；窗口不足时自动缩小，高度按页面比例计算。
-        // 只在宽度真实变化（>4px）时重算缩放。若每帧重算，垂直滚动条出现/消失会让宽度微变
-        // → zoom 振荡、页面反复以不同缩放渲染（闪烁）。用 avail_w 做判据一次性更新，
-        // 同时也能响应缩略图栏宽度变化。
-        //
-        // 缩放换算：显示宽度 = pw * scale_px_per_pt(zoom) / ppp（egui 点），
-        // 要填满 avail_w 需 zoom = avail_w * ppp / (pw * scale_px_per_pt(1.0))。
+        // 连续模式按最宽页计算，避免滚动到不同页时反复改变整本文档布局。
         {
             let tab = &mut self.tabs[i];
-            if tab.fit_width {
-                if (avail_w - tab.fit_width_viewport).abs() > 4.0 {
-                    let (pw, _) = tab.page_size_pt();
-                    let page_width = avail_w.min(PAGE_MAX_WIDTH);
-                    tab.zoom =
-                        (page_width * ppp / (pw * scale_px_per_pt(1.0))).clamp(0.05, 8.0);
-                    tab.fit_width_viewport = avail_w;
-                }
+            let pw = if self.view_mode == ViewMode::Continuous {
+                tab.doc
+                    .page_sizes
+                    .iter()
+                    .map(|size| size.0)
+                    .fold(1.0_f32, f32::max)
+            } else {
+                tab.page_size_pt().0.max(0.01)
+            };
+            if tab.fit_width
+                && ((avail_w - tab.fit_width_viewport).abs() > 4.0
+                    || pw != tab.fit_width_page_width
+                    || ppp != tab.fit_width_ppp)
+            {
+                tab.zoom = (avail_w.min(PAGE_MAX_WIDTH) * ppp / (pw * scale_px_per_pt(1.0)))
+                    .clamp(0.05, 8.0);
+                tab.fit_width_viewport = avail_w;
+                tab.fit_width_page_width = pw;
+                tab.fit_width_ppp = ppp;
             }
         }
 
@@ -789,78 +884,134 @@ impl SmartPdfApp {
         match self.view_mode {
             ViewMode::Single => {
                 let page = self.tabs[i].page;
-                // 单页模式没有连续滚动的偏移量，跳页由 goto() 直接生效；清掉可能残留的
-                // scroll_target，避免之后切回连续模式时凭空跳到旧目标页。
+                // 单页模式使用独立的双向滚动容器，跳页由 goto() 直接生效。
                 self.scroll_target = None;
                 // 单页模式当前页即视线中心，优先渲染。
-                self.tabs[i].request_render(page, zoom, max_texture_side, true);
-                ui.centered_and_justified(|ui| {
-                    if let Some(tid) = self.tabs[i].display_texture_for(page) {
-                        let (w_pt, h_pt) = self.tabs[i].doc.page_size_pt(page);
-                        let w = w_pt * px_per_pt / ppp;
-                        let h = h_pt * px_per_pt / ppp;
-                        ui.image(SizedTexture::new(tid, Vec2::new(w, h)));
-                    }
-                });
+                self.tabs[i].request_render(page, zoom, true, RenderLayer::Document, &ctx);
+                let (w_pt, h_pt) = self.tabs[i].doc.page_size_pt(page);
+                let size = Vec2::new(w_pt * px_per_pt / ppp, h_pt * px_per_pt / ppp);
+                ScrollArea::both()
+                    .id_salt(("single", self.tabs[i].path.clone(), page))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_min_width(size.x.max(avail_w));
+                        ui.vertical_centered(|ui| {
+                            if let Some(tid) = self.tabs[i].display_texture_for(page) {
+                                ui.image(SizedTexture::new(tid, size));
+                            } else {
+                                page_placeholder(
+                                    ui,
+                                    size,
+                                    self.tabs[i].page_render_failed(page, zoom),
+                                );
+                            }
+                        });
+                    });
             }
             ViewMode::Continuous => {
-                let offsets = cumulative_page_offsets((0..page_count).map(|p| {
-                    self.tabs[i].doc.page_size_pt(p).1 * px_per_pt / ppp + gap
-                }));
+                let scale = px_per_pt / ppp;
+                let offsets = cumulative_page_offsets(
+                    (0..page_count).map(|p| self.tabs[i].doc.page_size_pt(p).1 * scale + gap),
+                );
                 let total_height = offsets.last().copied().unwrap_or_default();
                 self.doc_total_height = total_height;
 
-                let mut scroll = ScrollArea::vertical().id_salt("doc").auto_shrink([false, false]);
-                // 跳页（缩略图点击/翻页/标签切换）：仅在此一次性强制主区到目标页，其余帧主区完全自由滚动。
-                if let Some(p) = self.scroll_target.take() {
-                    if let Some(offset) = offsets.get(p) {
-                        self.doc_scroll_y = *offset;
-                        scroll = scroll.vertical_scroll_offset(self.doc_scroll_y);
-                    }
-                }
-                // 悬停缩略图栏滚轮：一次性强制主区到换算后的新位置，消费即清空。
-                if let Some(f) = self.doc_scroll_force.take() {
-                    self.doc_scroll_y = f;
-                    scroll = scroll.vertical_scroll_offset(f);
+                let content_width = self.tabs[i]
+                    .doc
+                    .page_sizes
+                    .iter()
+                    .map(|size| size.0 * scale)
+                    .fold(avail_w, f32::max);
+                let mut scroll = ScrollArea::both()
+                    .id_salt(("doc", self.tabs[i].path.clone()))
+                    .auto_shrink([false, false]);
+                let previous_y = self.doc_scroll_y;
+                let previous_page = self.tabs[i].page;
+                let scale_changed = self
+                    .doc_layout_scale
+                    .replace(scale)
+                    .is_some_and(|old| old != scale);
+                let target = self.scroll_target.take();
+                let forced_offset = self.doc_scroll_force.take();
+                let anchor = target.or(scale_changed.then_some(previous_page));
+                if let Some(page) = anchor.filter(|&page| page < page_count) {
+                    let progress = if target.is_some() {
+                        0.0
+                    } else {
+                        self.doc_page_progress
+                    };
+                    let page_height = (offsets[page + 1] - offsets[page] - gap).max(0.0);
+                    scroll = scroll.vertical_scroll_offset(offsets[page] + progress * page_height);
+                } else if let Some(offset) = forced_offset {
+                    scroll = scroll.vertical_scroll_offset(offset);
                 }
 
-                scroll.show_viewport(ui, |ui, viewport| {
+                let output = scroll.show_viewport(ui, |ui, viewport| {
+                    ui.set_width(content_width);
                     ui.set_height(total_height);
                     let content_top = ui.max_rect().top();
-                    // 回灌：用户拖动主滚动条时，把主区实际偏移写回共享位置，驱动缩略图栏跟随。
-                    self.doc_scroll_y = viewport.min.y;
                     let center_page = page_at_offset(&offsets, viewport.center().y);
-                    if let Some(current) = center_page {
-                        self.tabs[i].page = current;
-                    }
 
                     for p in visible_page_range(&offsets, viewport) {
                         let (w_pt, h_pt) = self.tabs[i].doc.page_size_pt(p);
                         let w = w_pt * px_per_pt / ppp;
                         let h = h_pt * px_per_pt / ppp;
-                        // 请求渲染（未缓存/未在途才发送）：视线中心页优先，
-                        // 其余可见页（含上下预取）普通优先级，保证跳页目标最快出图。
-                        let is_center = center_page == Some(p);
-                        self.tabs[i].request_render(p, zoom, max_texture_side, is_center);
+                        // 跳转目标优先；平常滚动时优先渲染视线中心页。
+                        let priority = anchor.or(center_page) == Some(p);
+                        self.tabs[i].request_render(p, zoom, priority, RenderLayer::Document, &ctx);
                         let row_rect = egui::Rect::from_min_size(
                             egui::pos2(ui.max_rect().left(), content_top + offsets[p]),
-                            Vec2::new(avail_w, h),
+                            Vec2::new(content_width, h),
                         );
                         ui.scope_builder(
                             egui::UiBuilder::new()
                                 .id_salt(("page", p))
                                 .max_rect(row_rect)
-                                .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+                                .layout(Layout::centered_and_justified(
+                                    egui::Direction::LeftToRight,
+                                )),
                             |ui| {
                                 if let Some(tid) = self.tabs[i].display_texture_for(p) {
                                     ui.image(SizedTexture::new(tid, Vec2::new(w, h)));
                                 } else {
-                                    ui.allocate_space(Vec2::new(w, h));
+                                    page_placeholder(
+                                        ui,
+                                        Vec2::new(w, h),
+                                        self.tabs[i].page_render_failed(p, zoom),
+                                    );
                                 }
                             },
                         );
                     }
                 });
+                self.doc_scroll_y = output.state.offset.y;
+                self.doc_viewport_height = output.inner_rect.height();
+                // 页顶可能因为视口到达底部而无法对齐。保留明确选择的页，
+                // 等用户继续滚动时再按实际视口更新页码。
+                if let Some(page) = anchor.filter(|&page| page < page_count) {
+                    self.tabs[i].goto(page);
+                } else if self.doc_scroll_y != previous_y {
+                    let max_offset = (output.content_size.y - self.doc_viewport_height).max(0.0);
+                    let at_bottom =
+                        self.doc_scroll_y > 0.0 && self.doc_scroll_y >= max_offset - 0.5;
+                    let page = if at_bottom {
+                        page_count.checked_sub(1)
+                    } else {
+                        page_at_offset(&offsets, self.doc_scroll_y)
+                    };
+                    if let Some(page) = page {
+                        self.tabs[i].goto(page);
+                    }
+                }
+                let page = self.tabs[i].page;
+                if page < page_count {
+                    let height = (offsets[page + 1] - offsets[page] - gap).max(1.0);
+                    self.doc_page_progress =
+                        ((self.doc_scroll_y - offsets[page]) / height).clamp(0.0, 1.0);
+                }
+                if self.doc_scroll_y != previous_y || page != previous_page {
+                    ctx.request_repaint();
+                }
             }
         }
     }
@@ -869,12 +1020,15 @@ impl SmartPdfApp {
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         // 状态消息 5 秒后自动清除，避免旧消息常驻状态栏
-        if !self.status.is_empty()
-            && self.status_at.elapsed() > std::time::Duration::from_secs(5)
-        {
-            self.status.clear();
+        if !self.status.is_empty() {
+            if let Some(remaining) = STATUS_DURATION.checked_sub(self.status_at.elapsed()) {
+                ui.ctx().request_repaint_after(remaining);
+            } else {
+                self.status.clear();
+            }
         }
         let Some(i) = self.active_idx() else {
+            ui.label(&self.status);
             return;
         };
         let page = self.tabs[i].page;
@@ -898,9 +1052,7 @@ impl SmartPdfApp {
         if self.presenting {
             // 退出：Esc 或 ⌘句点 (.)
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-                || ctx.input_mut(|i| {
-                    i.consume_key(Modifiers::COMMAND, Key::Period)
-                })
+                || ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Period))
             {
                 self.exit_presentation(ctx);
             }
@@ -928,9 +1080,7 @@ impl SmartPdfApp {
         // 进入演示：⇧⌘Return 从头开始；⌘Return 从当前页。
         // 必须先判带 SHIFT 的：consume_key 的修饰键匹配会忽略多余的 Shift，
         // 若先判 ⌘Return，⇧⌘Return 会被它抢先消费。
-        if ctx.input_mut(|i| {
-            i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Enter)
-        }) {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Enter)) {
             self.start_presentation_from_beginning(ctx);
         } else if ctx.input_mut(|i| i.consume_key(cmd, Key::Enter)) {
             self.start_presentation(ctx);
@@ -941,7 +1091,9 @@ impl SmartPdfApp {
         if ctx.input_mut(|i| i.consume_key(cmd, Key::W)) {
             self.close_active();
         }
-        if ctx.input_mut(|i| i.consume_key(cmd, Key::Equals)) || ctx.input_mut(|i| i.consume_key(cmd, Key::Plus)) {
+        if ctx.input_mut(|i| i.consume_key(cmd, Key::Equals))
+            || ctx.input_mut(|i| i.consume_key(cmd, Key::Plus))
+        {
             self.zoom(1.25);
         }
         if ctx.input_mut(|i| i.consume_key(cmd, Key::Minus)) {
@@ -950,23 +1102,31 @@ impl SmartPdfApp {
         if ctx.input_mut(|i| i.consume_key(cmd, Key::Num0)) {
             self.zoom_percent(100.0);
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown)) {
-            self.navigate(1);
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp)) {
-            self.navigate(-1);
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
-            self.navigate(1);
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
-            self.navigate(-1);
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home)) {
-            self.goto(0);
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End)) {
-            self.goto(usize::MAX);
+        // 字体设置窗口打开时把方向键/翻页键留给窗口内的列表，
+        // 否则全局导航会抢走焦点输入。
+        if !self.show_settings {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown)) {
+                self.navigate(1);
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp)) {
+                self.navigate(-1);
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+                self.navigate(1);
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+                self.navigate(-1);
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home)) {
+                self.goto(0);
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End)) {
+                self.goto(usize::MAX);
+            }
+            // README 承诺的 F5 放映快捷键（此前未实现）
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5)) {
+                self.start_presentation(ctx);
+            }
         }
     }
 
@@ -986,8 +1146,8 @@ impl SmartPdfApp {
                         self.set_status("没有可打印的文档".to_string());
                         continue;
                     };
-                    match crate::printing::print_tab(&self.tabs[i]) {
-                        Ok(()) => self.set_status("已发送打印任务".to_string()),
+                    match crate::printing::print_tab(&self.tabs[i], ctx) {
+                        Ok(()) => self.set_status("正在准备打印…".to_string()),
                         Err(e) => {
                             log::error!("打印失败：{e}");
                             self.set_status(format!("打印失败：{e}"));
@@ -999,9 +1159,12 @@ impl SmartPdfApp {
                         self.set_status("没有可预览的文档".to_string());
                         continue;
                     };
-                    if let Err(e) = crate::printing::print_preview(&self.tabs[i]) {
-                        log::error!("打印预览失败：{e}");
-                        self.set_status(format!("打印预览失败：{e}"));
+                    match crate::printing::print_preview(&self.tabs[i], ctx) {
+                        Ok(()) => self.set_status("正在准备打印预览…".to_string()),
+                        Err(e) => {
+                            log::error!("打印预览失败：{e}");
+                            self.set_status(format!("打印预览失败：{e}"));
+                        }
                     }
                 }
                 crate::sysmenu::SysCmd::Close => self.close_active(),
@@ -1014,8 +1177,8 @@ impl SmartPdfApp {
                 crate::sysmenu::SysCmd::ZoomReset => self.zoom_percent(100.0),
                 crate::sysmenu::SysCmd::ZoomPercent(p) => self.zoom_percent(p as f32),
                 crate::sysmenu::SysCmd::FitWidth => self.toggle_fit_width(),
-                crate::sysmenu::SysCmd::Single => self.view_mode = ViewMode::Single,
-                crate::sysmenu::SysCmd::Continuous => self.view_mode = ViewMode::Continuous,
+                crate::sysmenu::SysCmd::Single => self.set_view_mode(ViewMode::Single),
+                crate::sysmenu::SysCmd::Continuous => self.set_view_mode(ViewMode::Continuous),
                 crate::sysmenu::SysCmd::Presentation => self.start_presentation(ctx),
                 crate::sysmenu::SysCmd::PresentationFromBeginning => {
                     self.start_presentation_from_beginning(ctx)
@@ -1032,6 +1195,7 @@ impl SmartPdfApp {
             return;
         }
         self.presenting = true;
+        self.presentation_went_fullscreen = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
     }
 
@@ -1071,7 +1235,6 @@ impl SmartPdfApp {
 
         // 高清渲染缩放：渲染像素 ≈ 显示像素
         let ppp = ui.ctx().pixels_per_point();
-        let max_texture_side = ui.ctx().input(|input| input.max_texture_side);
         let pres_zoom = ((disp_w * ppp) / pw / scale_px_per_pt(1.0)).clamp(0.1, 4.0);
         // 预渲染当前页与相邻页（翻页时高清图已就绪，避免先模糊）
         let lo = page.saturating_sub(1);
@@ -1079,7 +1242,7 @@ impl SmartPdfApp {
         for np in lo..=hi {
             // 演示模式当前页优先，相邻页普通优先级。
             let is_current = np == page;
-            self.tabs[i].request_render(np, pres_zoom, max_texture_side, is_current);
+            self.tabs[i].request_render(np, pres_zoom, is_current, RenderLayer::Document, ui.ctx());
         }
 
         // 黑底
@@ -1099,13 +1262,17 @@ impl SmartPdfApp {
                 Color32::WHITE,
             );
         } else {
-            // 高清图尚未就绪：显示占位提示（保持黑底，渲染完成即清晰）
+            let failed = self.tabs[i].page_render_failed(page, pres_zoom);
             ui.painter().text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                "…",
+                if failed { "页面渲染失败" } else { "…" },
                 FontId::proportional(28.0),
-                Color32::from_gray(90),
+                if failed {
+                    Color32::WHITE
+                } else {
+                    Color32::from_gray(90)
+                },
             );
         }
 
@@ -1153,13 +1320,37 @@ impl eframe::App for SmartPdfApp {
         }
         self.titlebar_double_consumed = false;
         self.poll(&ctx);
+        if let Some(error) = crate::printing::poll(&ctx) {
+            self.set_status(error);
+            self.status_is_print_error = true;
+        }
+        // 系统原生方式退出全屏（绿灯 / ⌃⌘F）时同步演示状态，
+        // 否则会以窗口尺寸继续画黑底幻灯片，常规界面不可见。
+        if self.presenting {
+            match ctx.input(|i| i.viewport().fullscreen) {
+                Some(true) => self.presentation_went_fullscreen = true,
+                Some(false) if self.presentation_went_fullscreen => self.exit_presentation(&ctx),
+                _ => {}
+            }
+        }
         self.poll_sys_commands(&ctx);
         self.handle_shortcuts(&ctx);
 
         if self.presenting {
+            // 打印错误也能在演示中读到，并在超时后恢复全屏画面。
+            if self.status_is_print_error {
+                if let Some(remaining) = STATUS_DURATION.checked_sub(self.status_at.elapsed()) {
+                    egui::Panel::bottom("presentation-status")
+                        .show(ui, |ui| ui.label(&self.status));
+                    ctx.request_repaint_after(remaining);
+                }
+            }
             // 演示模式：全屏单页（类 PPT）
             egui::CentralPanel::default().show(ui, |ui| self.presentation_panel(ui));
-            self.keep_repainting_while_rendering(&ctx);
+            // 演示中菜单打开「字体设置」时仍要绘制窗口，否则命令看似无响应。
+            if self.show_settings {
+                self.settings_window(&ctx);
+            }
             return;
         }
 
@@ -1181,7 +1372,8 @@ impl eframe::App for SmartPdfApp {
         if clicked {
             if let Some(p) = click_pos {
                 if panel_resp.response.rect.contains(p) && !self.titlebar_double_consumed {
-                    if now - self.titlebar_dbl_time < 0.5 && self.titlebar_dbl_pos.distance(p) < 6.0 {
+                    if now - self.titlebar_dbl_time < 0.5 && self.titlebar_dbl_pos.distance(p) < 6.0
+                    {
                         crate::sysmenu::zoom_key_window();
                         self.titlebar_dbl_time = -1.0;
                     } else {
@@ -1207,7 +1399,6 @@ impl eframe::App for SmartPdfApp {
         if self.show_settings {
             self.settings_window(&ctx);
         }
-        self.keep_repainting_while_rendering(&ctx);
     }
 }
 
@@ -1405,15 +1596,15 @@ impl SmartPdfApp {
             .show(ctx, |ui| {
                 ui.vertical(|ui| {
                     ui.heading("字体设置");
+                    if let Some(error) = &self.settings_error {
+                        ui.colored_label(Color32::RED, error);
+                    }
                     ui.label("默认使用 macOS 自带苹方（PingFang）；也可选择其他系统字体：");
                     ui.add_space(6.0);
 
                     // CoreText 枚举只跑一次，之后复用缓存（克隆出来避免与
                     // 闭包内对 self 的可变借用冲突）。
-                    let fonts = self
-                        .font_list
-                        .get_or_insert_with(list_system_fonts)
-                        .clone();
+                    let fonts = self.font_list.get_or_insert_with(list_system_fonts).clone();
 
                     egui::ScrollArea::vertical()
                         .max_height(280.0)
@@ -1439,9 +1630,7 @@ impl SmartPdfApp {
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.label("当前：");
-                        ui.label(
-                            display.as_deref().unwrap_or("默认（系统苹方 PingFang）"),
-                        );
+                        ui.label(display.as_deref().unwrap_or("默认（系统苹方 PingFang）"));
                     });
                     ui.add_space(6.0);
                     // 确认/取消：点选已存到 self.settings_pending，这里记录按钮动作
@@ -1461,28 +1650,42 @@ impl SmartPdfApp {
         // 点「确认」才应用并持久化；点「取消」或直接关闭则放弃（不改当前字体）
         if confirmed {
             if let Some(new_font) = self.settings_pending.take() {
-                self.apply_ui_font(ctx, new_font.as_deref());
+                if let Err(error) = self.apply_ui_font(ctx, new_font.as_deref()) {
+                    self.settings_error = Some(error);
+                    self.settings_pending = Some(new_font);
+                    return;
+                }
                 save_font_config(new_font.as_deref());
             }
             self.settings_pending = None;
+            self.settings_error = None;
             self.show_settings = false;
         } else if cancelled {
             // 放弃待确认选择，保持当前字体；关闭窗口
             self.settings_pending = None;
+            self.settings_error = None;
             self.show_settings = false;
         } else {
             // 用户还没点确认/取消：保持窗口打开（除非用户点了 × 关闭，此时 open 已被置 false）
             if !open {
                 self.settings_pending = None;
+                self.settings_error = None;
             }
             self.show_settings = open;
         }
     }
 
     /// 应用界面字体并持久化。
-    fn apply_ui_font(&mut self, ctx: &egui::Context, path: Option<&str>) {
-        self.ui_font = path.map(|p| p.to_string());
+    fn apply_ui_font(&mut self, ctx: &egui::Context, path: Option<&str>) -> Result<(), String> {
+        if let Some(path) = path {
+            let bytes = std::fs::read(path).map_err(|e| format!("无法读取字体：{e}"))?;
+            if !font_is_renderable(&bytes) {
+                return Err("该字体无法显示所需的中英文字符，请选择其他字体。".into());
+            }
+        }
         setup_cjk_fonts(ctx, path);
+        self.ui_font = path.map(|p| p.to_string());
+        Ok(())
     }
 }
 
@@ -1499,10 +1702,11 @@ fn load_font_config() -> Option<String> {
     let path = font_config_path();
     let s = std::fs::read_to_string(&path).ok()?;
     let s = s.trim().to_string();
-    if s.is_empty() || !Path::new(&s).exists() {
+    if s.is_empty() {
         return None;
     }
-    Some(s)
+    let bytes = std::fs::read(&s).ok()?;
+    font_is_renderable(&bytes).then_some(s)
 }
 
 /// 保存字体偏好（None 表示系统默认，删除配置）。
@@ -1527,6 +1731,261 @@ mod tests {
         cumulative_page_offsets, family_path, find_system_pingfang, font_is_renderable,
         list_system_fonts, page_at_offset, visible_page_range,
     };
+
+    fn reader_frame(app: &mut super::SmartPdfApp, ctx: &egui::Context, time: f64) {
+        reader_frame_with_events(app, ctx, time, vec![]);
+    }
+
+    fn reader_frame_with_events(
+        app: &mut super::SmartPdfApp,
+        ctx: &egui::Context,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1100.0, 800.0),
+            )),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::Panel::left("thumbnails")
+                .default_size(170.0)
+                .show(ui, |ui| app.thumb_panel(ui));
+            egui::CentralPanel::default().show(ui, |ui| app.doc_panel(ui));
+        });
+        output.textures_delta.clear();
+    }
+
+    fn reader_with_pdf() -> (super::SmartPdfApp, egui::Context) {
+        let mut app = super::SmartPdfApp::empty(None);
+        app.open_path(std::path::Path::new("samples/demo.pdf"));
+        assert_eq!(app.tabs.len(), 1);
+        // 确保页面大于视口，末页页顶可滚动到达。
+        app.zoom_percent(200.0);
+        (app, egui::Context::default())
+    }
+
+    #[test]
+    fn continuous_navigation_selects_pages_that_cannot_align_with_the_top() {
+        let (mut app, ctx) = reader_with_pdf();
+        app.zoom_percent(25.0);
+        reader_frame(&mut app, &ctx, 0.0);
+        let last = app.tabs[0].doc.page_count - 1;
+        app.goto(last);
+        reader_frame(&mut app, &ctx, 1.0);
+        reader_frame(&mut app, &ctx, 2.0);
+        assert_eq!(app.tabs[0].page, last);
+
+        app.navigate(-1);
+        reader_frame(&mut app, &ctx, 3.0);
+        reader_frame(&mut app, &ctx, 4.0);
+        assert_eq!(app.tabs[0].page, last - 1);
+        app.navigate(1);
+        reader_frame(&mut app, &ctx, 5.0);
+        assert_eq!(app.tabs[0].page, last);
+    }
+
+    #[test]
+    fn continuous_zoom_keeps_the_page_and_reading_position() {
+        let (mut app, ctx) = reader_with_pdf();
+        app.zoom_percent(100.0);
+        reader_frame(&mut app, &ctx, 0.0);
+        app.goto(3);
+        reader_frame(&mut app, &ctx, 1.0);
+        app.doc_scroll_force = Some(app.doc_scroll_y + 100.0);
+        reader_frame(&mut app, &ctx, 2.0);
+        let progress = app.doc_page_progress;
+        assert!(progress > 0.0);
+
+        app.zoom_percent(200.0);
+        reader_frame(&mut app, &ctx, 3.0);
+        assert_eq!(app.tabs[0].page, 3);
+        assert!((app.doc_page_progress - progress).abs() < 0.001);
+    }
+
+    #[test]
+    fn closing_an_inactive_tab_leaves_the_current_document_and_scroll_position() {
+        let (mut app, ctx) = reader_with_pdf();
+        app.open_path(std::path::Path::new("samples/demo.cbz"));
+        app.open_path(std::path::Path::new("samples/sample.ofd"));
+        assert_eq!(app.tabs.len(), 3);
+        app.zoom_percent(200.0);
+        app.goto(1);
+        reader_frame(&mut app, &ctx, 0.0);
+        let y = app.doc_scroll_y;
+        assert!(y > 0.0);
+        let path = app.tabs[2].path.clone();
+
+        app.close_tab(0);
+        reader_frame(&mut app, &ctx, 1.0);
+        let tab = &app.tabs[app.active_idx().unwrap()];
+        assert_eq!(tab.path, path);
+        assert_eq!(tab.page, 1);
+        assert_eq!(app.doc_scroll_y, y);
+    }
+
+    #[test]
+    fn wheel_over_thumbnails_scrolls_the_document_even_when_thumbnails_fit() {
+        let (mut app, ctx) = reader_with_pdf();
+        app.tabs[0].doc.page_count = 2;
+        app.tabs[0].doc.page_sizes.truncate(2);
+        reader_frame(&mut app, &ctx, 0.0);
+        reader_frame_with_events(
+            &mut app,
+            &ctx,
+            1.0,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(50.0, 300.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    phase: egui::TouchPhase::Move,
+                    delta: egui::vec2(0.0, -100.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(app.doc_scroll_y > 0.0);
+    }
+
+    #[test]
+    fn thumbnail_boundary_does_not_pull_document_back() {
+        let (mut app, ctx) = reader_with_pdf();
+        for n in 0..3 {
+            reader_frame(&mut app, &ctx, n as f64);
+        }
+        let last = app.tabs[0].doc.page_count - 1;
+        app.goto(last);
+        for n in 3..10 {
+            reader_frame(&mut app, &ctx, n as f64);
+            assert_eq!(app.tabs[0].page, last);
+        }
+    }
+
+    #[test]
+    fn new_document_and_reopened_document_start_at_top() {
+        let (mut app, ctx) = reader_with_pdf();
+        for n in 0..3 {
+            reader_frame(&mut app, &ctx, n as f64);
+        }
+        app.goto(app.tabs[0].doc.page_count - 1);
+        reader_frame(&mut app, &ctx, 3.0);
+        app.open_path(std::path::Path::new("samples/demo.cbz"));
+        assert_eq!(app.tabs.len(), 2);
+        for n in 4..7 {
+            reader_frame(&mut app, &ctx, n as f64);
+            assert_eq!(app.tabs[1].page, 0);
+        }
+        app.close_active();
+        app.close_active();
+        app.open_path(std::path::Path::new("samples/demo.pdf"));
+        for n in 7..10 {
+            reader_frame(&mut app, &ctx, n as f64);
+            assert_eq!(app.tabs[0].page, 0);
+        }
+    }
+
+    #[test]
+    fn changing_view_mode_preserves_current_page() {
+        let (mut app, ctx) = reader_with_pdf();
+        reader_frame(&mut app, &ctx, 0.0);
+        app.set_view_mode(super::ViewMode::Single);
+        let last = app.tabs[0].doc.page_count - 1;
+        app.goto(last);
+        reader_frame(&mut app, &ctx, 1.0);
+        app.set_view_mode(super::ViewMode::Continuous);
+        for n in 2..6 {
+            reader_frame(&mut app, &ctx, n as f64);
+            assert_eq!(app.tabs[0].page, last);
+        }
+    }
+
+    #[test]
+    fn fit_width_tracks_single_page_width_and_stays_stable_in_continuous_mode() {
+        let mut app = super::SmartPdfApp::empty(None);
+        app.open_path(std::path::Path::new("samples/sample.ofd"));
+        assert_eq!(app.tabs.len(), 1);
+        let ctx = egui::Context::default();
+        app.set_view_mode(super::ViewMode::Single);
+        reader_frame(&mut app, &ctx, 0.0);
+        let zoom = app.tabs[0].zoom;
+        let first_width = app.tabs[0].doc.page_size_pt(0).0;
+        let next_width = app.tabs[0].doc.page_size_pt(1).0;
+        app.goto(1);
+        reader_frame(&mut app, &ctx, 1.0);
+        assert!((app.tabs[0].zoom - zoom * first_width / next_width).abs() < 0.001);
+        app.set_view_mode(super::ViewMode::Continuous);
+        reader_frame(&mut app, &ctx, 2.0);
+        let zoom = app.tabs[0].zoom;
+        app.goto(0);
+        reader_frame(&mut app, &ctx, 3.0);
+        assert_eq!(app.tabs[0].zoom, zoom);
+    }
+
+    #[test]
+    fn enlarged_pages_can_pan_in_both_directions() {
+        let (mut app, ctx) = reader_with_pdf();
+        for mode in [super::ViewMode::Single, super::ViewMode::Continuous] {
+            app.set_view_mode(mode);
+            app.scroll_target = None;
+            let mut offset = egui::Vec2::ZERO;
+            for frame in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let path = app.tabs[0].path.clone();
+                        let id = match mode {
+                            super::ViewMode::Single => {
+                                ui.make_persistent_id(egui::IdSalt::new(("single", path, 0usize)))
+                            }
+                            super::ViewMode::Continuous => {
+                                ui.make_persistent_id(egui::IdSalt::new(("doc", path)))
+                            }
+                        };
+                        if frame == 1 {
+                            let mut state = egui::scroll_area::State::load(&ctx, id).unwrap();
+                            state.offset = egui::vec2(100.0, 200.0);
+                            state.store(&ctx, id);
+                        }
+                        app.doc_panel(ui);
+                        offset = egui::scroll_area::State::load(&ctx, id).unwrap().offset;
+                    });
+                });
+                output.textures_delta.clear();
+            }
+            assert_eq!(offset, egui::vec2(100.0, 200.0));
+        }
+    }
+
+    #[test]
+    fn open_error_is_visible_without_an_active_tab() {
+        let mut app = super::SmartPdfApp::empty(None);
+        app.set_status("无法打开 TEST".into());
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| app.status_bar(ui));
+        assert!(output.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::epaint::Shape::Text(text)
+            if text.galley.text().contains("无法打开 TEST")
+        )));
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn invalid_font_does_not_replace_current_selection() {
+        let mut app = super::SmartPdfApp::empty(None);
+        let ctx = egui::Context::default();
+        assert!(app.apply_ui_font(&ctx, Some("samples/demo.pdf")).is_err());
+        assert_eq!(app.ui_font, None);
+    }
 
     #[test]
     fn variable_page_offsets_preserve_real_heights() {
@@ -1588,13 +2047,9 @@ mod tests {
     #[test]
     fn system_pingfang_is_renderable() {
         // 系统自带苹方应能被定位且可渲染（否则界面文字会消失）
-        let path = find_system_pingfang()
-            .expect("macOS 应自带苹方字体 PingFang.ttc");
+        let path = find_system_pingfang().expect("macOS 应自带苹方字体 PingFang.ttc");
         let bytes = std::fs::read(&path).expect("应能读取苹方字体文件");
-        assert!(
-            font_is_renderable(&bytes),
-            "系统苹方应可渲染：{path}"
-        );
+        assert!(font_is_renderable(&bytes), "系统苹方应可渲染：{path}");
         println!("系统苹方: {path}");
     }
 

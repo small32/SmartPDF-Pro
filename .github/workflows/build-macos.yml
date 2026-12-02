@@ -34,11 +34,14 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
+      - name: Run regression tests
+        run: cargo test --locked --release --target "$(rustc --print host-tuple)"
+
       # 一次构建产出 x86_64 / arm64 两个 .app
       - name: Build app bundles (all archs)
         run: ./build_app.sh release all
 
-      # 分别打包三个 zip，保留 .app 包结构
+      # 分别打包两个 zip，保留 .app 包结构
       - name: Zip x86_64
         run: ditto -c -k --sequesterRsrc --keepParent "dist/x86_64/SmartPDF Pro.app" "SmartPDF-Pro-macOS-x86_64.zip"
       - name: Zip arm64

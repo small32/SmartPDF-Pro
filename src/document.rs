@@ -3,13 +3,13 @@
 //! - 对 ofd-core 的封装：OFD（GB/T 33190—2016）格式。
 //! 统一对外暴露页数、页尺寸（pt）与按缩放渲染页面像素的接口。
 
-use std::fs::File;
-use std::path::Path;
-use std::sync::Mutex;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use mupdf::{Colorspace, Document as MuDocument, Matrix};
 use ofd_core::render::RenderOptions;
-use ofd_core::{LoadedDocument, OfdReader, StBox};
+use ofd_core::{LoadedDocument, OfdPackage, OfdReader, StBox};
 
 /// 屏幕逻辑 DPI（egui 以逻辑像素为单位）。
 pub const SCREEN_DPI: f32 = 96.0;
@@ -49,15 +49,43 @@ enum DocumentInner {
     Ofd(OfdDoc),
 }
 
-/// OFD 分支持有的状态：读取器 + 已装载的版式文档。
+/// OFD 中的各个文档单元按包内顺序组成一个全局页序列。
+type OfdArchive = OfdReader<Cursor<Arc<[u8]>>>;
+
 struct OfdDoc {
-    reader: Mutex<OfdReader<File>>,
-    loaded: LoadedDocument,
+    reader: Mutex<OfdArchive>,
+    bodies: Vec<LoadedDocument>,
+}
+
+/// 标签页所打开的源文件快照。渲染线程和打印任务共用同一份字节。
+#[derive(Clone)]
+pub struct DocumentSource {
+    path: PathBuf,
+    bytes: Arc<[u8]>,
+}
+
+impl DocumentSource {
+    pub fn read(path: &Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            bytes: bytes.into(),
+        })
+    }
+
+    pub fn open(&self) -> Result<Document, String> {
+        if is_ofd(&self.path) {
+            Document::open_ofd(self.clone())
+        } else {
+            Document::open_mu(self.clone())
+        }
+    }
 }
 
 /// 一个已打开的文档。
 pub struct Document {
     inner: DocumentInner,
+    source: DocumentSource,
     pub title: String,
     pub page_count: usize,
     /// 每页尺寸（单位：pt，即 1/72 英寸）。
@@ -72,24 +100,31 @@ fn default_title(path: &Path) -> String {
 
 impl Document {
     pub fn open(path: &Path) -> Result<Self, String> {
-        if is_ofd(path) {
-            Self::open_ofd(path)
-        } else {
-            Self::open_mu(path)
+        DocumentSource::read(path)?.open()
+    }
+
+    pub fn source(&self) -> DocumentSource {
+        self.source.clone()
+    }
+
+    pub fn original_pdf(&self) -> Option<Arc<[u8]>> {
+        match &self.inner {
+            DocumentInner::Mu(doc) if doc.is_pdf() => Some(Arc::clone(&self.source.bytes)),
+            _ => None,
         }
     }
 
-    fn open_mu(path: &Path) -> Result<Self, String> {
-        let inner = MuDocument::open(path).map_err(|e| e.to_string())?;
-        let page_count =
-            inner.page_count().map_err(|e| e.to_string())? as usize;
+    fn open_mu(source: DocumentSource) -> Result<Self, String> {
+        let magic = source.path.to_string_lossy();
+        let inner = MuDocument::from_bytes(&source.bytes, &magic).map_err(|e| e.to_string())?;
+        let page_count = inner.page_count().map_err(|e| e.to_string())? as usize;
 
         let title = inner
             .metadata(mupdf::document::MetadataName::Title)
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| default_title(path));
+            .unwrap_or_else(|| default_title(&source.path));
 
         // 预读所有页尺寸（供"适应宽度"计算用）；体积很小，一次读完。
         let mut page_sizes = Vec::with_capacity(page_count);
@@ -101,45 +136,48 @@ impl Document {
 
         Ok(Self {
             inner: DocumentInner::Mu(inner),
+            source,
             title,
             page_count,
             page_sizes,
         })
     }
 
-    fn open_ofd(path: &Path) -> Result<Self, String> {
-        let mut reader = OfdReader::open(path).map_err(|e| e.to_string())?;
-        let bodies = reader.ofd().doc_bodies.clone();
-        let body = bodies
+    fn open_ofd(source: DocumentSource) -> Result<Self, String> {
+        let package =
+            OfdPackage::new(Cursor::new(Arc::clone(&source.bytes))).map_err(|e| e.to_string())?;
+        let mut reader = OfdReader::new(package).map_err(|e| e.to_string())?;
+        let body_refs = reader.ofd().doc_bodies.clone();
+        let first = body_refs
             .first()
-            .ok_or_else(|| "OFD 文档不包含任何版式文档".to_string())?
-            .clone();
-        let loaded = reader.load_document(&body).map_err(|e| e.to_string())?;
+            .ok_or_else(|| "OFD 文档不包含任何版式文档".to_string())?;
+        let title = first
+            .doc_info
+            .title
+            .as_ref()
+            .map(|title| title.trim().to_string())
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| default_title(&source.path));
 
-        let page_count = loaded.pages().len();
-        // 预读页尺寸（毫米 → pt），复用与渲染相同的页面物理区域选择逻辑。
-        let mut page_sizes = Vec::with_capacity(page_count);
-        for i in 0..page_count {
-            let area = ofd_page_area(&mut reader, &loaded, i)?;
-            page_sizes.push((mm_to_pt(area.width), mm_to_pt(area.height)));
+        let mut bodies = Vec::with_capacity(body_refs.len());
+        let mut page_sizes = Vec::new();
+        for body in &body_refs {
+            let loaded = reader.load_document(body).map_err(|e| e.to_string())?;
+            for page in 0..loaded.pages().len() {
+                let area = ofd_page_area(&mut reader, &loaded, page)?;
+                page_sizes.push((mm_to_pt(area.width), mm_to_pt(area.height)));
+            }
+            bodies.push(loaded);
         }
-
-        let title = reader
-            .ofd()
-            .doc_bodies
-            .first()
-            .and_then(|b| b.doc_info.title.as_ref())
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| default_title(path));
 
         Ok(Self {
             inner: DocumentInner::Ofd(OfdDoc {
                 reader: Mutex::new(reader),
-                loaded,
+                bodies,
             }),
+            source,
             title,
-            page_count,
+            page_count: page_sizes.len(),
             page_sizes,
         })
     }
@@ -166,7 +204,7 @@ impl Document {
 /// OFD 页面物理区域（毫米）。优先本页 Area，其次文档默认 PageArea，否则 A4。
 /// 与 ofd-core 渲染时的选择保持一致，保证页尺寸与渲染结果吻合。
 fn ofd_page_area(
-    reader: &mut OfdReader<File>,
+    reader: &mut OfdArchive,
     loaded: &LoadedDocument,
     page_idx: usize,
 ) -> Result<StBox, String> {
@@ -175,7 +213,9 @@ fn ofd_page_area(
         .get(page_idx)
         .ok_or_else(|| format!("页码 {page_idx} 越界"))?
         .clone();
-    let page = reader.load_page(loaded, &page_ref).map_err(|e| e.to_string())?;
+    let page = reader
+        .load_page(loaded, &page_ref)
+        .map_err(|e| e.to_string())?;
     Ok(page
         .area
         .as_ref()
@@ -184,15 +224,13 @@ fn ofd_page_area(
         .unwrap_or(StBox::A4_MM))
 }
 
-fn render_mu_page(
-    inner: &MuDocument,
-    page_idx: usize,
-    scale: f32,
-) -> Result<RenderedPage, String> {
-    let page = inner.load_page(page_idx as i32).map_err(|e| e.to_string())?;
+fn render_mu_page(inner: &MuDocument, page_idx: usize, scale: f32) -> Result<RenderedPage, String> {
+    let page = inner
+        .load_page(page_idx as i32)
+        .map_err(|e| e.to_string())?;
     let matrix = Matrix::new_scale(scale, scale);
     let pixmap = page
-        .to_pixmap(&matrix, &Colorspace::device_rgb(), true, false)
+        .to_pixmap(&matrix, &Colorspace::device_rgb(), true, true)
         .map_err(|e| e.to_string())?;
 
     let width = pixmap.width() as usize;
@@ -225,11 +263,7 @@ fn render_mu_page(
     })
 }
 
-fn render_ofd_page(
-    ofd: &OfdDoc,
-    page_idx: usize,
-    scale: f32,
-) -> Result<RenderedPage, String> {
+fn render_ofd_page(ofd: &OfdDoc, page_idx: usize, scale: f32) -> Result<RenderedPage, String> {
     let mut reader = ofd
         .reader
         .lock()
@@ -237,10 +271,23 @@ fn render_ofd_page(
     // SmartPDF 的 scale 是像素/点；ofd-core 按 DPI（像素/英寸）渲染，
     // 而 1 英寸 = 72 点，故 dpi = scale × 72。白底保证透明处不透底色。
     let dpi = scale * PDF_PT_PER_INCH;
-    let opts =
-        RenderOptions::with_dpi(dpi as f64).background(Some([255, 255, 255, 255]));
+    let opts = RenderOptions::with_dpi(dpi as f64).background(Some([255, 255, 255, 255]));
+    let mut local_page = page_idx;
+    let body = ofd
+        .bodies
+        .iter()
+        .find(|body| {
+            let count = body.pages().len();
+            if local_page < count {
+                true
+            } else {
+                local_page -= count;
+                false
+            }
+        })
+        .ok_or_else(|| format!("页码 {page_idx} 越界"))?;
     let img = reader
-        .render_page_to_image(&ofd.loaded, page_idx, &opts)
+        .render_page_to_image(body, local_page, &opts)
         .map_err(|e| e.to_string())?;
     let (width, height) = (img.width() as usize, img.height() as usize);
     Ok(RenderedPage {
@@ -261,8 +308,7 @@ fn is_ofd(path: &Path) -> bool {
 // 注意：不含 djvu（捆绑的 MuPDF 1.27.2 无 DjVu 解码器）；
 // 不含 cbr/cb7（RAR/7z 需 mupdf-sys 的 libarchive 特性，未启用），仅 zip 系 cbz 可开。
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
-    "pdf", "epub", "mobi", "azw", "azw3", "fb2", "cbz", "xps", "oxps",
-    "svg", "ofd",
+    "pdf", "epub", "mobi", "azw", "azw3", "fb2", "cbz", "xps", "oxps", "svg", "ofd",
 ];
 
 #[cfg(test)]
@@ -294,5 +340,34 @@ mod tests {
         let rendered = doc.render_page(0, 1.5).expect("渲染 OFD 第 0 页");
         assert!(rendered.width > 0 && rendered.height > 0);
         assert_eq!(rendered.rgba.len(), rendered.width * rendered.height * 4);
+    }
+
+    #[test]
+    fn reads_and_renders_across_ofd_document_bodies() {
+        let doc = Document::open(Path::new("samples/multi-document.ofd")).unwrap();
+        assert_eq!(doc.page_count, 4);
+        let (width, height) = doc.page_size_pt(2);
+        assert!((width - mm_to_pt(148.0)).abs() < 0.1);
+        assert!((height - mm_to_pt(210.0)).abs() < 0.1);
+        let rendered = doc.render_page(2, 1.0).unwrap();
+        assert_eq!(rendered.width, width.round() as usize);
+        assert_eq!(rendered.height, height.round() as usize);
+        assert!(doc.render_page(4, 1.0).is_err());
+    }
+
+    #[test]
+    fn reopening_a_snapshot_ignores_replacement_at_the_original_path() {
+        let path =
+            std::env::temp_dir().join(format!("smartpdf-snapshot-{}.ofd", std::process::id()));
+        let original = std::fs::read("samples/multi-document.ofd").unwrap();
+        let replacement = std::fs::read("samples/sample.ofd").unwrap();
+        std::fs::write(&path, original).unwrap();
+        let result = (|| {
+            let source = DocumentSource::read(&path)?;
+            std::fs::write(&path, replacement).map_err(|e| e.to_string())?;
+            Ok::<_, String>((source.open()?.page_count, Document::open(&path)?.page_count))
+        })();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(result.unwrap(), (4, 2));
     }
 }

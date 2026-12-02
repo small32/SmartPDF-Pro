@@ -17,8 +17,21 @@ fn main() {
     // Finder 的打开请求可能在第一个 egui 帧之前到达，命令通道必须先就绪。
     sysmenu::init_channel();
 
-    // 命令行传入的文档
-    let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    // 仅保留存在且扩展名受支持的路径。LaunchServices 的 -psn_xxx 参数自然被排除。
+    let files: Vec<PathBuf> = std::env::args_os()
+        .skip(1)
+        .map(PathBuf::from)
+        .filter(|p| {
+            if !p.is_file() {
+                return false;
+            }
+            p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                crate::document::SUPPORTED_EXTENSIONS
+                    .iter()
+                    .any(|ext| e.eq_ignore_ascii_case(ext))
+            })
+        })
+        .collect();
 
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -28,9 +41,9 @@ fn main() {
             .with_title("")
             // 不显式设置时 eframe 会用自己的默认图标覆盖 macOS Dock 图标
             .with_icon(Arc::new(icon::egui_icon())),
-            // 注意：不要在这里用 with_fullsize_content_view / with_movable_by_background ——
-            // eframe 0.36 的 winit 集成不会转发到原生窗口。统一标题栏由
-            // sysmenu::setup_unified_titlebar() 在首帧用 objc2 直接设置 NSWindow 样式。
+        // 注意：不要在这里用 with_fullsize_content_view / with_movable_by_background ——
+        // eframe 0.36 的 winit 集成不会转发到原生窗口。统一标题栏由
+        // sysmenu::setup_unified_titlebar() 在首帧用 objc2 直接设置 NSWindow 样式。
         ..Default::default()
     };
 

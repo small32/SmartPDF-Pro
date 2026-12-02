@@ -25,6 +25,16 @@ case "$MODE" in
   *) echo "未知模式: ${MODE}（应为 release|dev）" >&2; exit 1 ;;
 esac
 
+# 用 Cargo 解析实际产物目录，兼容环境变量及 .cargo/config.toml。
+TARGET_DIR="$(cargo metadata --locked --no-deps --format-version 1 | plutil -extract target_directory raw -o - -)"
+
+# 与 src/icon.rs 内嵌的图标同源，先生成 PNG 再编译引用它的应用。
+ICON=assets/icon-1024.png
+if [ ! -f "$ICON" ]; then
+  mkdir -p "$(dirname "$ICON")"
+  cargo run --locked --quiet --target "$(rustc --print host-tuple)" --example gen_icon -- "$ICON"
+fi
+
 echo "==> 1/4 构建 $MODE 可执行文件（架构: ${ARCH}）"
 # 确保所需 Rust 目标已安装
 for t in $TARGETS; do
@@ -33,17 +43,13 @@ done
 
 for t in $TARGETS; do
   echo "    -- cargo build $CARGO_FLAGS --target $t"
-  cargo build $CARGO_FLAGS --target "$t"
+  cargo build --locked $CARGO_FLAGS --target "$t"
 done
 
-# 与 src/icon.rs 内嵌的图标同源，保证 Dock 图标、窗口图标与 App 图标一致
-ICON=assets/icon-1024.png
-
 echo "==> 2/4 生成应用图标"
-[ -f "$ICON" ] || cargo run --quiet --example gen_icon -- "$ICON"
 # macOS 26 的 iconutil 会把工作区内带 com.apple.provenance 扩展属性的
 # .iconset 误判为 Invalid Iconset。在系统临时目录生成可避开该属性，
-# 完成后只把最终 .icns 写回 target。
+# 完成后只把最终 .icns 写入 Cargo 产物目录。
 ICON_WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$ICON_WORK_DIR"' EXIT
 ICONSET="$ICON_WORK_DIR/AppIcon.iconset"
@@ -53,7 +59,7 @@ for sz in 16 32 128 256 512; do
     d=$((sz * 2))
     sips -z "$d" "$d" "$ICON" --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
 done
-iconutil -c icns "$ICONSET" -o target/AppIcon.icns
+iconutil -c icns "$ICONSET" -o "$TARGET_DIR/AppIcon.icns"
 
 # 组装单个 .app：$1=输出路径，$2=二进制路径。
 # 应用包本身始终命名为 SmartPDF Pro.app；all 模式仅通过父目录区分架构。
@@ -63,7 +69,7 @@ assemble_app() {
   rm -rf "$app"
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
   cp "$bin" "$app/Contents/MacOS/SmartPDF Pro"
-  cp target/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
+  cp "$TARGET_DIR/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
   cp packaging/Info.plist "$app/Contents/Info.plist"
   plutil -lint "$app/Contents/Info.plist" >/dev/null
 
@@ -72,24 +78,30 @@ assemble_app() {
   codesign --verify --verbose=2 "$app"
 }
 
-echo "==> 3/5 组装应用包"
+echo "==> 3/4 组装应用包"
 case "$ARCH" in
   x86_64)
-    assemble_app "dist/SmartPDF Pro.app" "target/x86_64-apple-darwin/$SUBDIR/smartpdf-pro"
+    assemble_app "dist/SmartPDF Pro.app" "$TARGET_DIR/x86_64-apple-darwin/$SUBDIR/smartpdf-pro"
     ;;
   arm64)
-    assemble_app "dist/SmartPDF Pro.app" "target/aarch64-apple-darwin/$SUBDIR/smartpdf-pro"
+    assemble_app "dist/SmartPDF Pro.app" "$TARGET_DIR/aarch64-apple-darwin/$SUBDIR/smartpdf-pro"
     ;;
   all)
-    assemble_app "dist/x86_64/SmartPDF Pro.app" "target/x86_64-apple-darwin/$SUBDIR/smartpdf-pro"
-    assemble_app "dist/arm64/SmartPDF Pro.app" "target/aarch64-apple-darwin/$SUBDIR/smartpdf-pro"
+    assemble_app "dist/x86_64/SmartPDF Pro.app" "$TARGET_DIR/x86_64-apple-darwin/$SUBDIR/smartpdf-pro"
+    assemble_app "dist/arm64/SmartPDF Pro.app" "$TARGET_DIR/aarch64-apple-darwin/$SUBDIR/smartpdf-pro"
     ;;
 esac
 
-echo "==> 4/5 完成"
+echo "==> 4/4 完成"
 find dist -maxdepth 3 -name 'SmartPDF Pro.app' -print
 case "$ARCH" in
   x86_64|arm64) LAUNCH_APP="dist/SmartPDF Pro.app" ;;
-  all)          LAUNCH_APP="dist/arm64/SmartPDF Pro.app" ;;
+  all)
+    # 提示本机可直接启动的架构；arm64 应用无法在 Intel Mac 上运行。
+    case "$(uname -m)" in
+      arm64|aarch64) LAUNCH_APP="dist/arm64/SmartPDF Pro.app" ;;
+      *)             LAUNCH_APP="dist/x86_64/SmartPDF Pro.app" ;;
+    esac
+    ;;
 esac
 echo "启动方式：open \"$LAUNCH_APP\""
