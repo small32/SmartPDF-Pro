@@ -7,6 +7,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use mupdf::pdf::PdfDocument;
 use mupdf::{Colorspace, Document as MuDocument, Matrix};
 use ofd_core::render::RenderOptions;
 use ofd_core::{LoadedDocument, OfdPackage, OfdReader, StBox};
@@ -19,6 +20,41 @@ pub const PDF_PT_PER_INCH: f32 = 72.0;
 /// 缩放换算：逻辑缩放 1.0 => 屏幕上 1.333 px/pt。
 pub fn scale_px_per_pt(zoom: f32) -> f32 {
     zoom * SCREEN_DPI / PDF_PT_PER_INCH
+}
+
+pub(crate) fn clamp_render_scale(
+    width_pt: f32,
+    height_pt: f32,
+    requested: f32,
+    max_side: usize,
+    max_pixels: u64,
+) -> f32 {
+    let width = f64::from(width_pt.abs());
+    let height = f64::from(height_pt.abs());
+    let longest = width.max(height);
+    if longest <= 0.0 || !longest.is_finite() {
+        return requested;
+    }
+
+    // MuPDF rounds the page's pixel bounds. Leave a pixel at either edge.
+    let safe_side = max_side.saturating_sub(2).max(1) as f64;
+    let scale = f64::from(requested).min(safe_side / longest);
+    let fits = |scale: f64| {
+        ((width * scale).ceil() + 2.0) * ((height * scale).ceil() + 2.0) <= max_pixels as f64
+    };
+    if fits(scale) {
+        return scale as f32;
+    }
+    let (mut low, mut high) = (0.0, scale);
+    for _ in 0..24 {
+        let guess = (low + high) * 0.5;
+        if fits(guess) {
+            low = guess;
+        } else {
+            high = guess;
+        }
+    }
+    low as f32
 }
 
 /// 渲染输出：RGBA 非预乘像素 + 宽高。
@@ -43,6 +79,7 @@ fn mm_to_pt(mm: f64) -> f32 {
 
 /// 底层引擎差异：内存/指针模型不同，互不通用。
 enum DocumentInner {
+    Pdf(PdfDocument),
     /// MuPDF 负责的多格式文档。
     Mu(MuDocument),
     /// ofd-core 负责的 OFD 文档。渲染需 `&mut self`，用互斥锁做内部可变。
@@ -107,11 +144,15 @@ impl Document {
         self.source.clone()
     }
 
-    pub fn original_pdf(&self) -> Option<Arc<[u8]>> {
+    pub(crate) fn mupdf_pdf(&self) -> Option<&PdfDocument> {
         match &self.inner {
-            DocumentInner::Mu(doc) if doc.is_pdf() => Some(Arc::clone(&self.source.bytes)),
+            DocumentInner::Pdf(doc) => Some(doc),
             _ => None,
         }
+    }
+
+    pub fn original_pdf(&self) -> Option<Arc<[u8]>> {
+        self.mupdf_pdf().map(|_| Arc::clone(&self.source.bytes))
     }
 
     fn open_mu(source: DocumentSource) -> Result<Self, String> {
@@ -135,7 +176,11 @@ impl Document {
         }
 
         Ok(Self {
-            inner: DocumentInner::Mu(inner),
+            inner: if inner.is_pdf() {
+                DocumentInner::Pdf(PdfDocument::try_from(inner).map_err(|e| e.to_string())?)
+            } else {
+                DocumentInner::Mu(inner)
+            },
             source,
             title,
             page_count,
@@ -188,6 +233,7 @@ impl Document {
     /// 避免在 app 里（特别是深色主题下）背景透出深色面板导致文字看不清。
     pub fn render_page(&self, page_idx: usize, scale: f32) -> Result<RenderedPage, String> {
         match &self.inner {
+            DocumentInner::Pdf(pdf) => render_mu_page(pdf, page_idx, scale),
             DocumentInner::Mu(inner) => render_mu_page(inner, page_idx, scale),
             DocumentInner::Ofd(ofd) => render_ofd_page(ofd, page_idx, scale),
         }
@@ -224,7 +270,11 @@ fn ofd_page_area(
         .unwrap_or(StBox::A4_MM))
 }
 
-fn render_mu_page(inner: &MuDocument, page_idx: usize, scale: f32) -> Result<RenderedPage, String> {
+pub(crate) fn render_mu_page(
+    inner: &MuDocument,
+    page_idx: usize,
+    scale: f32,
+) -> Result<RenderedPage, String> {
     let page = inner
         .load_page(page_idx as i32)
         .map_err(|e| e.to_string())?;

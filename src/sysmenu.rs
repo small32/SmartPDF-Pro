@@ -36,6 +36,21 @@ pub enum SysCmd {
     /// 打开打印预览窗口（⌥⌘P），显示与打印输出完全一致的 PDF。
     PrintPreview,
     Close,
+    Quit,
+    ToggleAnnotations,
+    AddAnnotationNote,
+    AddAnnotationRectangle,
+    SelectPdfText,
+    AddAnnotationHighlight,
+    AddAnnotationUnderline,
+    AddAnnotationStrikeOut,
+    AddAnnotationInk,
+    AddAnnotationFreeText,
+    UndoAnnotation,
+    RedoAnnotation,
+    SaveAnnotatedPdf,
+    ImportSkimNotes,
+    TogglePageEditor,
     Prev,
     Next,
     First,
@@ -130,6 +145,81 @@ define_class!(
             if !crate::printing::close_key_preview() {
                 send(SysCmd::Close);
             }
+        }
+
+        #[unsafe(method(quitApplication:))]
+        fn quit_application(&self, _sender: &AnyObject) {
+            send(SysCmd::Quit);
+        }
+
+        #[unsafe(method(toggleAnnotations:))]
+        fn toggle_annotations(&self, _sender: &AnyObject) {
+            send(SysCmd::ToggleAnnotations);
+        }
+
+        #[unsafe(method(addAnnotationNote:))]
+        fn add_annotation_note(&self, _sender: &AnyObject) {
+            send(SysCmd::AddAnnotationNote);
+        }
+
+        #[unsafe(method(addAnnotationRectangle:))]
+        fn add_annotation_rectangle(&self, _sender: &AnyObject) {
+            send(SysCmd::AddAnnotationRectangle);
+        }
+
+        #[unsafe(method(selectPdfText:))]
+        fn select_pdf_text(&self, _sender: &AnyObject) {
+            send(SysCmd::SelectPdfText);
+        }
+
+        #[unsafe(method(addAnnotationHighlight:))]
+        fn add_annotation_highlight(&self, _sender: &AnyObject) {
+            send(SysCmd::AddAnnotationHighlight);
+        }
+
+        #[unsafe(method(addAnnotationUnderline:))]
+        fn add_annotation_underline(&self, _sender: &AnyObject) {
+            send(SysCmd::AddAnnotationUnderline);
+        }
+
+        #[unsafe(method(addAnnotationStrikeOut:))]
+        fn add_annotation_strike_out(&self, _sender: &AnyObject) {
+            send(SysCmd::AddAnnotationStrikeOut);
+        }
+
+        #[unsafe(method(addAnnotationInk:))]
+        fn add_annotation_ink(&self, _sender: &AnyObject) {
+            send(SysCmd::AddAnnotationInk);
+        }
+
+        #[unsafe(method(addAnnotationFreeText:))]
+        fn add_annotation_free_text(&self, _sender: &AnyObject) {
+            send(SysCmd::AddAnnotationFreeText);
+        }
+
+        #[unsafe(method(undoAnnotation:))]
+        fn undo_annotation(&self, _sender: &AnyObject) {
+            send(SysCmd::UndoAnnotation);
+        }
+
+        #[unsafe(method(redoAnnotation:))]
+        fn redo_annotation(&self, _sender: &AnyObject) {
+            send(SysCmd::RedoAnnotation);
+        }
+
+        #[unsafe(method(saveAnnotatedPdf:))]
+        fn save_annotated_pdf(&self, _sender: &AnyObject) {
+            send(SysCmd::SaveAnnotatedPdf);
+        }
+
+        #[unsafe(method(importSkimNotes:))]
+        fn import_skim_notes(&self, _sender: &AnyObject) {
+            send(SysCmd::ImportSkimNotes);
+        }
+
+        #[unsafe(method(togglePageEditor:))]
+        fn toggle_page_editor(&self, _sender: &AnyObject) {
+            send(SysCmd::TogglePageEditor);
         }
 
         #[unsafe(method(prevPage:))]
@@ -547,7 +637,7 @@ pub fn install() {
     ));
     app_menu.addItem(&menu_item(mtm, Some(&target), "字体设置…", "openSettings:", ","));
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    // 标准隐藏/退出动作：hide:/hideOtherApplications:/unhideAllApplications: 走响应链，由 AppKit 处理。
+    // 系统隐藏动作走 AppKit 响应链。退出先交给阅读器检查未保存的批注。
     app_menu.addItem(&menu_item(mtm, None, "隐藏 SmartPDF Pro", "hide:", "h"));
     app_menu.addItem(&menu_item_mods(
         mtm,
@@ -559,12 +649,26 @@ pub fn install() {
     ));
     app_menu.addItem(&menu_item(mtm, None, "全部显示", "unhideAllApplications:", ""));
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    app_menu.addItem(&menu_item(mtm, None, "退出 SmartPDF Pro", "terminate:", "q"));
+    app_menu.addItem(&menu_item(
+        mtm,
+        Some(&target),
+        "退出 SmartPDF Pro",
+        "quitApplication:",
+        "q",
+    ));
     menu_bar.addItem(&top_menu(mtm, "SmartPDF Pro", &app_menu));
 
     // 文件
     let file_menu = NSMenu::new(mtm);
     file_menu.addItem(&menu_item(mtm, Some(&target), "打开…", "openDocument:", "o"));
+    file_menu.addItem(&menu_item_mods(
+        mtm,
+        Some(&target),
+        "另存为 PDF 副本…",
+        "saveAnnotatedPdf:",
+        "s",
+        NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+    ));
     file_menu.addItem(&menu_item(mtm, Some(&target), "打印…", "printDocument:", "p"));
     file_menu.addItem(&menu_item_mods(
         mtm,
@@ -576,8 +680,63 @@ pub fn install() {
     ));
     file_menu.addItem(&menu_item(mtm, Some(&target), "关闭", "closeDocument:", "w"));
     file_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    file_menu.addItem(&menu_item(mtm, None, "退出", "terminate:", "q"));
+    file_menu.addItem(&menu_item(
+        mtm,
+        Some(&target),
+        "退出",
+        "quitApplication:",
+        "",
+    ));
     menu_bar.addItem(&top_menu(mtm, "文件", &file_menu));
+
+    // 批注撤销/重做的键盘事件由 egui 处理，使文本框保留自身的编辑历史。
+    let annotation_menu = NSMenu::new(mtm);
+    for (title, selector) in [
+        ("批注列表", "toggleAnnotations:"),
+        ("添加便笺", "addAnnotationNote:"),
+        ("绘制矩形框", "addAnnotationRectangle:"),
+        ("选择文字", "selectPdfText:"),
+        ("高亮文字", "addAnnotationHighlight:"),
+        ("添加下划线", "addAnnotationUnderline:"),
+        ("添加删除线", "addAnnotationStrikeOut:"),
+        ("自由画笔", "addAnnotationInk:"),
+        ("添加文本框", "addAnnotationFreeText:"),
+    ] {
+        annotation_menu.addItem(&menu_item(mtm, Some(&target), title, selector, ""));
+    }
+    annotation_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    annotation_menu.addItem(&menu_item(
+        mtm,
+        Some(&target),
+        "导入 Skim 批注…",
+        "importSkimNotes:",
+        "",
+    ));
+    annotation_menu.addItem(&menu_item(
+        mtm,
+        Some(&target),
+        "撤销批注操作",
+        "undoAnnotation:",
+        "",
+    ));
+    annotation_menu.addItem(&menu_item(
+        mtm,
+        Some(&target),
+        "重做批注操作",
+        "redoAnnotation:",
+        "",
+    ));
+    menu_bar.addItem(&top_menu(mtm, "批注", &annotation_menu));
+
+    let page_menu = NSMenu::new(mtm);
+    page_menu.addItem(&menu_item(
+        mtm,
+        Some(&target),
+        "管理页面…",
+        "togglePageEditor:",
+        "",
+    ));
+    menu_bar.addItem(&top_menu(mtm, "页面", &page_menu));
 
     // 视图
     let view_menu = NSMenu::new(mtm);

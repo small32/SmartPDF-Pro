@@ -31,6 +31,10 @@ image = "0.25.10"
 objc2-core-text = "0.3.2"
 objc2-core-foundation = "0.3.2"
 ab_glyph = "0.2.32"
+# 同目录临时文件，原子另存且不覆盖已存在的文件。
+tempfile = "3.27"
+# .skim 批注列表及便笺正文。
+plist = { version = "1", default-features = false }
 
 # mupdf 是巨型 C 代码，debug 模式下也关掉 debug 信息以显著加快增量编译
 [profile.dev]

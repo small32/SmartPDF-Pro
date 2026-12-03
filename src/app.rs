@@ -22,8 +22,14 @@ use objc2_core_text::{
     kCTFontURLAttribute,
 };
 
+use crate::annotations::AnnotationCommand;
 use crate::document::scale_px_per_pt;
 use crate::tab::{DocTab, RenderLayer};
+
+mod annotation_ui;
+mod page_ui;
+use self::annotation_ui::{AnnotationTool, AnnotationUi, CloseTarget};
+use self::page_ui::PageEditor;
 
 /// 页面浏览模式。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -297,6 +303,8 @@ pub struct SmartPdfApp {
     status_is_print_error: bool,
     /// 状态栏消息的设置时刻（5 秒后自动清除，避免旧消息常驻）。
     status_at: std::time::Instant,
+    annotations: AnnotationUi,
+    page_editor: PageEditor,
     /// 连续模式下需要滚动到的页（翻页/缩略图跳页后置位，下一帧应用）。
     scroll_target: Option<usize>,
     /// 是否处于演示模式（类 PPT 全屏单页）。
@@ -372,6 +380,8 @@ impl SmartPdfApp {
             status: String::new(),
             status_is_print_error: false,
             status_at: std::time::Instant::now(),
+            annotations: AnnotationUi::default(),
+            page_editor: PageEditor::default(),
             scroll_target: None,
             presenting: false,
             presentation_went_fullscreen: false,
@@ -407,7 +417,13 @@ impl SmartPdfApp {
             return;
         }
         self.active = Some(idx);
-        self.scroll_target = Some(self.tabs[idx].page);
+        self.page_editor.activate_tab(self.tabs[idx].page);
+        self.reset_page_view(self.tabs[idx].page);
+    }
+
+    fn reset_page_view(&mut self, page: usize) {
+        self.annotations.reset_selection();
+        self.scroll_target = Some(page);
         self.doc_scroll_force = None;
         self.doc_scroll_y = 0.0;
         self.doc_total_height = 0.0;
@@ -477,16 +493,34 @@ impl SmartPdfApp {
 
     /// 关闭指定索引的标签页（参照 SumatraPDF 的 WindowTab）。
     fn close_tab(&mut self, idx: usize) {
-        if idx >= self.tabs.len() {
+        let Some(tab) = self.tabs.get(idx) else {
+            return;
+        };
+        if self.annotations.close_target.is_some() {
             return;
         }
+        if tab.annotation_busy() {
+            self.set_status("请等待当前 PDF 操作完成后再关闭".to_owned());
+        } else if tab.annotation_state().is_some_and(|state| state.dirty)
+            || self.annotations.has_draft_for(&tab.path)
+        {
+            self.annotations.close_target = Some(CloseTarget::Tab(tab.path.clone()));
+        } else {
+            self.close_tab_now(idx);
+        }
+    }
+
+    fn close_tab_now(&mut self, idx: usize) {
         let active = self.active_idx();
         let removed = self.tabs.remove(idx);
         self.set_status(format!("已关闭「{}」", removed.title));
         match active {
             Some(active) if active < idx => {}
             Some(active) if active > idx => self.active = Some(active - 1),
-            _ if self.tabs.is_empty() => self.active = None,
+            _ if self.tabs.is_empty() => {
+                self.active = None;
+                self.page_editor.close();
+            }
             _ => self.activate_tab(idx.min(self.tabs.len() - 1)),
         }
     }
@@ -517,7 +551,13 @@ impl SmartPdfApp {
             .tabs
             .iter()
             .enumerate()
-            .map(|(i, t)| (i, strip_extension(&t.title), self.active == Some(i)))
+            .map(|(i, t)| {
+                let mut title = strip_extension(&t.title);
+                if t.annotation_state().is_some_and(|state| state.dirty) {
+                    title.push_str(" •");
+                }
+                (i, title, self.active == Some(i))
+            })
             .collect();
         let titles: Vec<String> = items.iter().map(|(_, t, _)| t.clone()).collect();
 
@@ -708,8 +748,39 @@ impl SmartPdfApp {
 
     fn poll(&mut self, ctx: &egui::Context) {
         let mut any = false;
-        for tab in &mut self.tabs {
+        let mut message = None;
+        let active = self.active_idx();
+        let mut active_layout_change = None;
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
             any |= tab.poll_render(ctx);
+            let layout_change = tab.take_page_layout_change();
+            if Some(index) == active {
+                active_layout_change = layout_change;
+            }
+            let result = tab.take_annotation_message();
+            if !tab.annotation_busy() {
+                let error = result
+                    .as_ref()
+                    .and_then(|outcome| outcome.as_ref().err())
+                    .map(String::as_str);
+                self.annotations.finish_draft_submission(&tab.path, error);
+            }
+            if let Some(result) = result {
+                message = Some(match result {
+                    Ok(text) => text,
+                    Err(error) => format!("PDF 操作失败：{error}"),
+                });
+            }
+        }
+        if let Some((mapping, index)) = active_layout_change.zip(active) {
+            let page = self.tabs[index].page;
+            self.page_editor.remap_selection(&mapping, page);
+            self.reset_page_view(page);
+            message.get_or_insert_with(|| "已更新页面".to_owned());
+            any = true;
+        }
+        if let Some(text) = message {
+            self.set_status(text);
         }
         if any {
             ctx.request_repaint();
@@ -820,8 +891,20 @@ impl SmartPdfApp {
                     // 点选缩略图：goto 直接改写当前页，scroll_target 让 doc_panel 在本帧
                     // 一次性把主区强制到该页偏移（不等任何动画/惯性），再补一次重绘，
                     // 保证跳转与目标页出图都不必等下一次输入事件。
+                    if !self.tabs[i].annotation_busy() {
+                        self.page_editor
+                            .select_from_preview(p, ui.input(|input| input.modifiers));
+                    }
                     self.goto(p);
                     ui.ctx().request_repaint();
+                }
+                if self.page_editor_visible() && self.page_editor.is_selected(p) {
+                    ui.painter().rect_stroke(
+                        resp.rect,
+                        0.0,
+                        egui::Stroke::new(2.0, ui.visuals().selection.stroke.color),
+                        egui::StrokeKind::Inside,
+                    );
                 }
             }
         });
@@ -880,6 +963,14 @@ impl SmartPdfApp {
         let page_count = self.tabs[i].doc.page_count;
         let px_per_pt = scale_px_per_pt(zoom);
         let gap = PAGE_GAP;
+        let scroll_source = if self.page_editor.crop_active() {
+            ScrollSource {
+                mouse_wheel: true,
+                ..ScrollSource::SCROLL_BAR
+            }
+        } else {
+            ScrollSource::default()
+        };
 
         match self.view_mode {
             ViewMode::Single => {
@@ -893,18 +984,11 @@ impl SmartPdfApp {
                 ScrollArea::both()
                     .id_salt(("single", self.tabs[i].path.clone(), page))
                     .auto_shrink([false, false])
+                    .scroll_source(scroll_source)
                     .show(ui, |ui| {
                         ui.set_min_width(size.x.max(avail_w));
                         ui.vertical_centered(|ui| {
-                            if let Some(tid) = self.tabs[i].display_texture_for(page) {
-                                ui.image(SizedTexture::new(tid, size));
-                            } else {
-                                page_placeholder(
-                                    ui,
-                                    size,
-                                    self.tabs[i].page_render_failed(page, zoom),
-                                );
-                            }
+                            self.annotated_page(ui, i, page, zoom, size);
                         });
                     });
             }
@@ -924,7 +1008,8 @@ impl SmartPdfApp {
                     .fold(avail_w, f32::max);
                 let mut scroll = ScrollArea::both()
                     .id_salt(("doc", self.tabs[i].path.clone()))
-                    .auto_shrink([false, false]);
+                    .auto_shrink([false, false])
+                    .scroll_source(scroll_source);
                 let previous_y = self.doc_scroll_y;
                 let previous_page = self.tabs[i].page;
                 let scale_changed = self
@@ -971,15 +1056,7 @@ impl SmartPdfApp {
                                     egui::Direction::LeftToRight,
                                 )),
                             |ui| {
-                                if let Some(tid) = self.tabs[i].display_texture_for(p) {
-                                    ui.image(SizedTexture::new(tid, Vec2::new(w, h)));
-                                } else {
-                                    page_placeholder(
-                                        ui,
-                                        Vec2::new(w, h),
-                                        self.tabs[i].page_render_failed(p, zoom),
-                                    );
-                                }
+                                self.annotated_page(ui, i, p, zoom, Vec2::new(w, h));
                             },
                         );
                     }
@@ -1048,6 +1125,9 @@ impl SmartPdfApp {
     // ---- 快捷键 ----
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.annotations.dialog_open() {
+            return;
+        }
         // ---- 演示模式快捷键 ----
         if self.presenting {
             // 退出：Esc 或 ⌘句点 (.)
@@ -1077,6 +1157,41 @@ impl SmartPdfApp {
         }
 
         let cmd = Modifiers::COMMAND;
+        if !ctx.text_edit_focused() {
+            if self.page_editor.crop_active()
+                && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+            {
+                self.page_editor.cancel_crop();
+            }
+            if self.has_pdf_text_selection() {
+                let copy = ctx.input_mut(|input| {
+                    let key = input.consume_key(cmd, Key::C);
+                    let event = input
+                        .events
+                        .iter()
+                        .any(|event| matches!(event, egui::Event::Copy));
+                    if event {
+                        input
+                            .events
+                            .retain(|event| !matches!(event, egui::Event::Copy));
+                    }
+                    key || event
+                });
+                if copy {
+                    self.copy_pdf_text(ctx);
+                }
+            }
+            if self.can_cancel_pdf_gesture()
+                && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+            {
+                self.clear_pdf_text_selection();
+            }
+            if ctx.input_mut(|i| i.consume_key(cmd | Modifiers::SHIFT, Key::Z)) {
+                self.send_annotation_command(AnnotationCommand::Redo, ctx);
+            } else if ctx.input_mut(|i| i.consume_key(cmd, Key::Z)) {
+                self.send_annotation_command(AnnotationCommand::Undo, ctx);
+            }
+        }
         // 进入演示：⇧⌘Return 从头开始；⌘Return 从当前页。
         // 必须先判带 SHIFT 的：consume_key 的修饰键匹配会忽略多余的 Shift，
         // 若先判 ⌘Return，⇧⌘Return 会被它抢先消费。
@@ -1104,7 +1219,7 @@ impl SmartPdfApp {
         }
         // 字体设置窗口打开时把方向键/翻页键留给窗口内的列表，
         // 否则全局导航会抢走焦点输入。
-        if !self.show_settings {
+        if !self.show_settings && !ctx.text_edit_focused() {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown)) {
                 self.navigate(1);
             }
@@ -1168,6 +1283,41 @@ impl SmartPdfApp {
                     }
                 }
                 crate::sysmenu::SysCmd::Close => self.close_active(),
+                crate::sysmenu::SysCmd::Quit => self.request_quit(ctx),
+                crate::sysmenu::SysCmd::ToggleAnnotations => self.toggle_annotations(ctx),
+                crate::sysmenu::SysCmd::AddAnnotationNote => {
+                    self.set_annotation_tool(AnnotationTool::Note, ctx)
+                }
+                crate::sysmenu::SysCmd::AddAnnotationRectangle => {
+                    self.set_annotation_tool(AnnotationTool::Rectangle, ctx)
+                }
+                crate::sysmenu::SysCmd::SelectPdfText => {
+                    self.set_annotation_tool(AnnotationTool::TextSelect, ctx)
+                }
+                crate::sysmenu::SysCmd::AddAnnotationHighlight => {
+                    self.set_annotation_tool(AnnotationTool::Highlight, ctx)
+                }
+                crate::sysmenu::SysCmd::AddAnnotationUnderline => {
+                    self.set_annotation_tool(AnnotationTool::Underline, ctx)
+                }
+                crate::sysmenu::SysCmd::AddAnnotationStrikeOut => {
+                    self.set_annotation_tool(AnnotationTool::StrikeOut, ctx)
+                }
+                crate::sysmenu::SysCmd::AddAnnotationInk => {
+                    self.set_annotation_tool(AnnotationTool::Ink, ctx)
+                }
+                crate::sysmenu::SysCmd::AddAnnotationFreeText => {
+                    self.set_annotation_tool(AnnotationTool::FreeText, ctx)
+                }
+                crate::sysmenu::SysCmd::UndoAnnotation => {
+                    self.send_annotation_command(AnnotationCommand::Undo, ctx)
+                }
+                crate::sysmenu::SysCmd::RedoAnnotation => {
+                    self.send_annotation_command(AnnotationCommand::Redo, ctx)
+                }
+                crate::sysmenu::SysCmd::SaveAnnotatedPdf => self.save_annotations(ctx),
+                crate::sysmenu::SysCmd::ImportSkimNotes => self.import_skim_notes(ctx),
+                crate::sysmenu::SysCmd::TogglePageEditor => self.toggle_page_editor(ctx),
                 crate::sysmenu::SysCmd::Prev => self.navigate(-1),
                 crate::sysmenu::SysCmd::Next => self.navigate(1),
                 crate::sysmenu::SysCmd::First => self.goto(0),
@@ -1194,6 +1344,7 @@ impl SmartPdfApp {
         if self.active_idx().is_none() {
             return;
         }
+        self.page_editor.cancel_crop();
         self.presenting = true;
         self.presentation_went_fullscreen = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
@@ -1333,7 +1484,9 @@ impl eframe::App for SmartPdfApp {
                 _ => {}
             }
         }
+        self.check_viewport_close(&ctx);
         self.poll_sys_commands(&ctx);
+        self.poll_pdf_text_selection(&ctx);
         self.handle_shortcuts(&ctx);
 
         if self.presenting {
@@ -1351,6 +1504,7 @@ impl eframe::App for SmartPdfApp {
             if self.show_settings {
                 self.settings_window(&ctx);
             }
+            self.annotation_dialogs(&ctx);
             return;
         }
 
@@ -1393,12 +1547,30 @@ impl eframe::App for SmartPdfApp {
             .min_size(110.0)
             .max_size(200.0)
             .show(ui, |ui| self.thumb_panel(ui));
+        self.load_active_annotations(&ctx);
+        self.load_active_page_editor(&ctx);
+        if self.annotation_panel_visible() {
+            egui::Panel::right("annotations")
+                .resizable(true)
+                .default_size(230.0)
+                .min_size(175.0)
+                .max_size(360.0)
+                .show(ui, |ui| self.annotation_panel(ui));
+        } else if self.page_editor_visible() {
+            egui::Panel::right("page-editor")
+                .resizable(true)
+                .default_size(275.0)
+                .min_size(220.0)
+                .max_size(360.0)
+                .show(ui, |ui| self.page_editor_panel(ui));
+        }
         egui::CentralPanel::default().show(ui, |ui| self.doc_panel(ui));
 
         // 设置窗口（菜单栏「设置… ⌘,」打开）
         if self.show_settings {
             self.settings_window(&ctx);
         }
+        self.annotation_dialogs(&ctx);
     }
 }
 

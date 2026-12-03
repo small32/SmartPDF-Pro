@@ -1,7 +1,7 @@
 //! macOS 原生打印（⌘P）。
 //!
-//! - PDF：直接把原始文件交给 PDFKit 的 `PDFDocument`，矢量输出、支持打印面板的页码范围与缩放。
-//! - EPUB/CBZ/OFD 等非 PDF：按 144 DPI 逐页渲染成位图，用仓库已有的 MuPDF 合成内存中的 PDF，
+//! - PDF：从标签页请求当前 PDF 快照，交给 PDFKit 矢量打印，包含页面编辑和批注。
+//! - EPUB/CBZ/OFD 等非 PDF：按位图预算逐页渲染，用 MuPDF 合成内存中的 PDF，
 //!   再走同一条 PDFKit 打印链路（这些格式本身没有可交给系统的 PDF 数据流）。
 //!
 //! 准备打印数据（非 PDF 的整本栅格化）在后台线程完成，避免阻塞 egui UI；
@@ -27,11 +27,13 @@ use objc2_app_kit::{
 use objc2_foundation::{NSData, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString};
 use objc2_pdf_kit::{PDFDocument, PDFPrintScalingMode, PDFView};
 
-use crate::document::{Document, DocumentSource, RenderedPage};
+use crate::document::{Document, RenderedPage, clamp_render_scale};
 use crate::tab::DocTab;
 
-/// 非 PDF 格式打印时的渲染倍率：2 px/pt = 144 DPI，兼顾清晰度与内存。
+/// 非 PDF 格式常规页面用 144 DPI，超大页面按位图预算降低分辨率。
 const PRINT_SCALE: f32 = 2.0;
+const MAX_PRINT_SIDE: usize = 8192;
+const MAX_PRINT_PIXELS: u64 = 16_000_000;
 
 struct PreviewWindow {
     window: Retained<NSWindow>,
@@ -77,11 +79,6 @@ fn remove_closed_previews() {
     });
 }
 
-enum PrintSource {
-    Pdf(Arc<[u8]>),
-    Raster(DocumentSource),
-}
-
 /// 后台准备中的打印任务（仅主线程访问）。
 struct PrintTask {
     rx: Receiver<Result<Arc<[u8]>, String>>,
@@ -104,24 +101,37 @@ pub fn print_preview(tab: &DocTab, ctx: &Context) -> Result<(), String> {
 }
 
 fn start_print(tab: &DocTab, preview: bool, ctx: &Context) -> Result<(), String> {
-    let source = match tab.doc.original_pdf() {
-        Some(pdf) => PrintSource::Pdf(pdf),
-        None => PrintSource::Raster(tab.doc.source()),
-    };
+    let rx = request_print_data(tab, ctx)?;
     let title = tab.title.clone();
+    PENDING_PRINT.with(|p| p.borrow_mut().push_back(PrintTask { rx, preview, title }));
+    ctx.request_repaint();
+    Ok(())
+}
+
+fn request_print_data(
+    tab: &DocTab,
+    ctx: &Context,
+) -> Result<Receiver<Result<Arc<[u8]>, String>>, String> {
+    if tab.doc.original_pdf().is_some() {
+        // 由同一个 worker 按提交顺序处理编辑和快照，刚提交的修改也会被打印。
+        return tab.request_pdf_snapshot();
+    }
+
+    let source = tab.doc.source();
     let (tx, rx) = channel();
     let worker_ctx = ctx.clone();
     thread::Builder::new()
         .name("print-prepare".into())
         .spawn(move || {
-            let result = prepare_bytes(source);
+            let result = source
+                .open()
+                .and_then(|doc| raster_pdf(&doc))
+                .map(Into::into);
             let _ = tx.send(result);
             worker_ctx.request_repaint();
         })
         .map_err(|e| format!("创建打印任务失败：{e}"))?;
-    PENDING_PRINT.with(|p| p.borrow_mut().push_back(PrintTask { rx, preview, title }));
-    ctx.request_repaint();
-    Ok(())
+    Ok(rx)
 }
 
 /// 每帧由 UI 调用：数据准备好后在主线程弹出打印面板或预览窗口。
@@ -156,13 +166,6 @@ pub fn poll(ctx: &Context) -> Option<String> {
         log::error!("{action}失败：{error}");
         format!("{action}「{}」失败：{error}", task.title)
     })
-}
-
-fn prepare_bytes(source: PrintSource) -> Result<Arc<[u8]>, String> {
-    match source {
-        PrintSource::Pdf(bytes) => Ok(bytes),
-        PrintSource::Raster(source) => raster_pdf(&source.open()?).map(Into::into),
-    }
 }
 
 fn pdf_document(bytes: &[u8]) -> Result<Retained<PDFDocument>, String> {
@@ -251,16 +254,23 @@ fn raster_pdf(doc: &Document) -> Result<Vec<u8>, String> {
     }
     let mut pdf = PdfDocument::new();
     for page_idx in 0..doc.page_count {
+        let (w_pt, h_pt) = doc.page_size_pt(page_idx);
+        if ![w_pt, h_pt]
+            .iter()
+            .all(|size| size.is_finite() && *size > 0.0)
+        {
+            return Err(format!("第 {} 页的纸张尺寸无效", page_idx + 1));
+        }
+        let scale = clamp_render_scale(w_pt, h_pt, PRINT_SCALE, MAX_PRINT_SIDE, MAX_PRINT_PIXELS);
         let RenderedPage {
             rgba,
             width,
             height,
-        } = doc.render_page(page_idx, PRINT_SCALE)?;
+        } = doc.render_page(page_idx, scale)?;
         let mut pixmap =
             Pixmap::new_with_w_h(&Colorspace::device_rgb(), width as i32, height as i32, true)
                 .map_err(|e| e.to_string())?;
         pixmap.samples_mut().copy_from_slice(&rgba);
-        let (w_pt, h_pt) = doc.page_size_pt(page_idx);
         let mut page = pdf
             .new_page(Size::new(w_pt, h_pt))
             .map_err(|e| e.to_string())?;
@@ -348,6 +358,81 @@ mod tests {
     }
 
     #[test]
+    fn pdf_print_uses_unsaved_annotations_queued_before_the_request() {
+        use crate::annotations::{AnnotationCommand, AnnotationKind};
+        use mupdf::pdf::AnnotationFlags;
+        use std::time::Duration;
+
+        let mut tab = DocTab::open(Path::new("samples/demo.pdf")).unwrap();
+        let ctx = Context::default();
+        let note = "Unsaved note for printing";
+        tab.edit_annotation(
+            AnnotationCommand::Add {
+                page: 0,
+                kind: AnnotationKind::Note,
+                rect: [50.0, 60.0, 70.0, 80.0],
+                text: note.into(),
+            },
+            &ctx,
+        )
+        .unwrap();
+
+        // UI 尚未取走编辑结果，快照也必须包含刚提交的批注。
+        let bytes = request_print_data(&tab, &ctx)
+            .unwrap()
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap()
+            .unwrap();
+        let pdf = PdfDocument::from_bytes(&bytes).unwrap();
+        let page = pdf.load_pdf_page(0).unwrap();
+        let annotation = page
+            .annotations()
+            .find(|annotation| annotation.contents().ok().flatten() == Some(note))
+            .expect("打印快照应包含未另存的便笺");
+        assert!(
+            annotation
+                .flags()
+                .unwrap()
+                .contains(AnnotationFlags::IS_PRINT)
+        );
+    }
+
+    #[test]
+    fn pdf_print_uses_the_current_page_layout() {
+        use crate::page_edit::PageEdit;
+        use std::time::Duration;
+
+        let mut source = PdfDocument::new();
+        source.new_page(Size::new(100.0, 200.0)).unwrap();
+        source.new_page(Size::new(150.0, 250.0)).unwrap();
+        let mut bytes = Vec::new();
+        source.write_to(&mut bytes).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original.pdf");
+        std::fs::write(&path, &bytes).unwrap();
+        let mut tab = DocTab::open(&path).unwrap();
+        let ctx = Context::default();
+
+        // The pending rotation already applies to printing before the UI is updated.
+        tab.request_page_edit(
+            PageEdit::Rotate {
+                pages: vec![1],
+                clockwise: true,
+            },
+            &ctx,
+        )
+        .unwrap();
+        let bytes = request_print_data(&tab, &ctx)
+            .unwrap()
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap()
+            .unwrap();
+        let pdf = PdfDocument::from_bytes(&bytes).unwrap();
+        let bounds = pdf.load_pdf_page(1).unwrap().bounds().unwrap();
+        assert_eq!((bounds.width(), bounds.height()), (250.0, 150.0));
+    }
+
+    #[test]
     fn raster_print_pdf_preserves_page_sizes_and_embeds_each_image() {
         let doc = Document::open(Path::new("samples/sample.ofd")).unwrap();
         let bytes = raster_pdf(&doc).unwrap();
@@ -361,5 +446,31 @@ mod tests {
             assert!((bounds.height() - height).abs() < 0.1);
             assert_eq!(page.images().unwrap().len(), 1);
         }
+    }
+
+    #[test]
+    fn oversized_svg_print_keeps_paper_size_and_bounds_the_bitmap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("poster.svg");
+        std::fs::write(
+            &path,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20000pt" height="10000pt">
+            <rect width="100%" height="100%" fill="navy"/>
+            </svg>"#,
+        )
+        .unwrap();
+        let doc = Document::open(&path).unwrap();
+        assert!(doc.original_pdf().is_none());
+        let (width, height) = doc.page_size_pt(0);
+        assert!(f64::from(width * height * PRINT_SCALE.powi(2)) > MAX_PRINT_PIXELS as f64);
+
+        let bytes = raster_pdf(&doc).unwrap();
+        let pdf = PdfDocument::from_bytes(&bytes).unwrap();
+        let page = pdf.load_pdf_page(0).unwrap();
+        let bounds = page.bounds().unwrap();
+        assert_eq!((bounds.width(), bounds.height()), (width, height));
+        let image = &page.images().unwrap()[0];
+        assert!(image.width.max(image.height) as usize <= MAX_PRINT_SIDE);
+        assert!(u64::from(image.width) * u64::from(image.height) <= MAX_PRINT_PIXELS);
     }
 }

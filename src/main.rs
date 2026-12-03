@@ -1,11 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod annotations;
 mod app;
 mod document;
 mod icon;
+mod page_edit;
 mod printing;
+mod skim_notes;
 mod sysmenu;
 mod tab;
+mod text_selection;
 
 use std::path::PathBuf;
 use std::sync::Arc;
