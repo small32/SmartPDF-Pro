@@ -2234,12 +2234,28 @@ mod tests {
     }
 
     #[test]
-    fn system_pingfang_is_renderable() {
-        // 系统自带苹方应能被定位且可渲染（否则界面文字会消失）
-        let path = find_system_pingfang().expect("macOS 应自带苹方字体 PingFang.ttc");
-        let bytes = std::fs::read(&path).expect("应能读取苹方字体文件");
-        assert!(font_is_renderable(&bytes), "系统苹方应可渲染：{path}");
-        println!("系统苹方: {path}");
+    fn system_cjk_font_is_renderable() {
+        // 界面必须有可渲染的 CJK 字体，否则中文会消失。
+        // 优先校验苹方；但 GitHub Actions 的全新 macOS runner 上 CoreText 枚举到的
+        // 字体文件名与本机（AssetsV2 缓存）不同，找不到苹方时改用 setup_cjk_fonts
+        // 同一套 fallback 链校验，避免测试因平台字体差异误报失败。
+        if let Some(path) = find_system_pingfang() {
+            let bytes = std::fs::read(&path).expect("应能读取苹方字体文件");
+            assert!(font_is_renderable(&bytes), "系统苹方应可渲染：{path}");
+            println!("系统苹方: {path}");
+            return;
+        }
+        let fallbacks = [
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        ];
+        let usable = fallbacks
+            .iter()
+            .filter_map(|path| std::fs::read(path).ok())
+            .find(|bytes| font_is_renderable(bytes));
+        assert!(usable.is_some(), "系统应有可渲染的 CJK 兜底字体");
     }
 
     #[test]
