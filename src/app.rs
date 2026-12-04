@@ -16,11 +16,12 @@ use eframe::egui::{
     Vec2,
 };
 // CoreText：枚举系统字体供「设置」选择；ab_glyph 校验所选字体可渲染
-use objc2_core_foundation::{CFString, CFURL, CFURLPathStyle};
+use objc2_core_foundation::{CFRetained, CFString, CFURL, CFURLPathStyle};
 use objc2_core_text::{
     CTFont, CTFontManagerCopyAvailableFontFamilyNames, CTFontManagerCopyAvailableFontURLs,
     kCTFontURLAttribute,
 };
+use std::ptr::NonNull;
 
 use crate::annotations::AnnotationCommand;
 use crate::document::scale_px_per_pt;
@@ -1373,6 +1374,11 @@ impl SmartPdfApp {
         };
         let page = self.tabs[i].page;
         let page_count = self.tabs[i].doc.page_count;
+        // 空文档或当前页码越界时退出演示，避免对不存在的页发起渲染并显示"渲染失败"。
+        if page_count == 0 || page >= page_count {
+            self.exit_presentation(ui.ctx());
+            return;
+        }
         let (pw, ph) = self.tabs[i].doc.page_size_pt(page);
         if pw <= 0.0 || ph <= 0.0 {
             return;
@@ -1703,8 +1709,19 @@ fn list_system_fonts() -> Vec<(String, String)> {
 /// 家族名 → 字体文件路径（经 `CTFont` 的 URL 属性）。
 fn family_path(family: &str) -> Option<String> {
     unsafe {
+        // 不用 `CTFont::with_name`：该便捷包装内部对 C 返回值直接 expect，
+        // 某个家族名无法解析时会 panic，导致整个字体设置窗口崩溃。
+        // 这里直接调用底层 C 函数并判空。
+        unsafe extern "C-unwind" {
+            fn CTFontCreateWithName(
+                name: &CFString,
+                size: f64,
+                matrix: *const std::ffi::c_void,
+            ) -> Option<NonNull<CTFont>>;
+        }
         let cf_name = CFString::from_str(family);
-        let font = CTFont::with_name(&cf_name, 12.0, std::ptr::null());
+        let font = CTFontCreateWithName(&cf_name, 12.0, std::ptr::null())?;
+        let font: CFRetained<CTFont> = CFRetained::from_raw(font);
         let attr = font.attribute(&kCTFontURLAttribute)?;
         let url = attr.downcast_ref::<CFURL>()?;
         let cf_path = url.file_system_path(CFURLPathStyle::CFURLPOSIXPathStyle)?;

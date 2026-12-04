@@ -15,6 +15,46 @@ use tempfile::TempPath;
 use crate::page_edit::{self, PageEdit};
 use crate::skim_notes::{SkimGeometry, SkimImport, SkimNote};
 
+/// mupdf-sys 构建时固定启用 TOFU_CJK，内置 CJK 字体没有编入库中。MuPDF 合成
+/// FreeText 外观流遇到汉字时找不到字形，会静默放弃（只留下 warning），另存后
+/// 批注没有 /AP，文字不可见。注册字体加载器，让 MuPDF 从系统字体取得字形。
+struct SystemCjkFontLoader;
+
+const CJK_FONT_PATHS: &[&str] = &[
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/STHeiti Light.ttc",
+    "/System/Library/Fonts/Supplemental/Songti.ttc",
+    "/Library/Fonts/Arial Unicode.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+];
+
+static CJK_FONT_DATA: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+
+impl mupdf::FontLoader for SystemCjkFontLoader {
+    fn load_cjk_font(
+        &self,
+        _name: &str,
+        _ordering: mupdf::CjkFontOrdering,
+        _serif: bool,
+    ) -> Option<mupdf::Font> {
+        // 逐个尝试：某些路径可能是 0 字节占位文件或损坏字体，读取成功不等于能解析。
+        CJK_FONT_DATA
+            .get_or_init(|| {
+                CJK_FONT_PATHS
+                    .iter()
+                    .filter_map(|path| std::fs::read(path).ok())
+                    .find(|data| mupdf::Font::from_bytes("SmartPdfCjk", data).is_ok())
+            })
+            .as_ref()
+            .and_then(|data| mupdf::Font::from_bytes("SmartPdfCjk", data).ok())
+    }
+}
+
+fn ensure_cjk_font_loader() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| mupdf::set_font_loader(SystemCjkFontLoader));
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AnnotationKind {
     Note,
@@ -176,6 +216,7 @@ impl PdfEditor {
     }
 
     pub(crate) fn open_shared(original: Arc<[u8]>) -> Result<Self, String> {
+        ensure_cjk_font_loader();
         let document = EditableDocument::open(&original)?;
         // 已有批注和新批注使用同一递增序列，在工作会话中维持独立于 xref 的 ID。
         let sequence = document.entries.len() as u64;

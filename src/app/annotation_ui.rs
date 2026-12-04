@@ -55,7 +55,7 @@ struct PendingTextSelection {
     response: Receiver<Result<TextSelection, String>>,
 }
 
-struct AnnotationDraft {
+pub(super) struct AnnotationDraft {
     path: PathBuf,
     id: Option<u64>,
     page: usize,
@@ -117,6 +117,11 @@ impl AnnotationUi {
 
     pub(super) fn has_draft_for(&self, path: &std::path::Path) -> bool {
         self.draft.as_ref().is_some_and(|draft| draft.path == path)
+    }
+
+    /// 把取出的草稿放回（目标 tab 找不到时避免丢失用户输入）。
+    pub(super) fn restore_draft(&mut self, draft: AnnotationDraft) {
+        self.draft = Some(draft);
     }
 
     pub(super) fn finish_draft_submission(&mut self, path: &std::path::Path, error: Option<&str>) {
@@ -994,6 +999,8 @@ impl SmartPdfApp {
             return;
         };
         let Some(index) = self.tabs.iter().position(|tab| tab.path == draft.path) else {
+            // 对应 tab 已关闭/路径变化：把草稿放回去，别静默丢弃用户输入。
+            self.annotations.restore_draft(draft);
             return;
         };
         let (page_width, page_height) = self.tabs[index].doc.page_size_pt(draft.page);

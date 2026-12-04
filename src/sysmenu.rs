@@ -73,6 +73,10 @@ pub enum SysCmd {
 static TX: OnceLock<Mutex<Sender<SysCmd>>> = OnceLock::new();
 static RX: OnceLock<Mutex<Receiver<SysCmd>>> = OnceLock::new();
 
+/// 最近一次文件交付的路径与时间窗，用于抑制同一打开请求经多个 selector 重复投递。
+static LAST_DELIVERY: Mutex<(Option<std::time::Instant>, Vec<std::path::PathBuf>)> =
+    Mutex::new((None, Vec::new()));
+
 /// egui 上下文：供原生 resize 回调在「实时缩放」期间直接请求重绘（见 [`register_resize_watcher`]）。
 static CTX: OnceLock<Context> = OnceLock::new();
 
@@ -96,10 +100,20 @@ pub fn init_channel() {
     let _ = RX.set(Mutex::new(rx));
 }
 
+/// 从 Mutex 中恢复锁：即使之前持锁期间发生过 panic 也不让后续每次菜单点击/每帧取命令连锁崩溃。
+fn recover_lock<'a, T>(
+    guard: std::sync::LockResult<std::sync::MutexGuard<'a, T>>,
+) -> std::sync::MutexGuard<'a, T> {
+    match guard {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
 /// 系统菜单触发后发送命令。
 fn send(cmd: SysCmd) {
     if let Some(tx) = TX.get() {
-        let _ = tx.lock().unwrap().send(cmd);
+        let _ = recover_lock(tx.lock()).send(cmd);
     }
     if let Some(ctx) = CTX.get() {
         ctx.request_repaint();
@@ -110,7 +124,8 @@ fn send(cmd: SysCmd) {
 pub fn take() -> Vec<SysCmd> {
     let mut out = Vec::new();
     if let Some(rx) = RX.get() {
-        while let Ok(c) = rx.lock().unwrap().try_recv() {
+        let rx = recover_lock(rx.lock());
+        while let Ok(c) = rx.try_recv() {
             out.push(c);
         }
     }
@@ -355,6 +370,26 @@ unsafe extern "C-unwind" fn application_open_files(
     }
 }
 
+/// 路径是否可交付给应用：非空、存在、扩展名受支持。
+/// `application:openFile:` 的返回值须如实反映是否接受，否则 LaunchServices
+/// 会认为交付成功而不再尝试其它处理器或回退路径。
+fn deliverable_path(text: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let path = std::path::Path::new(text);
+    if !path.is_file() {
+        return false;
+    }
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            crate::document::SUPPORTED_EXTENSIONS
+                .iter()
+                .any(|supported| ext.eq_ignore_ascii_case(supported))
+        })
+}
+
 /// 兼容系统回退到单文件 selector 的情况；返回 YES 表示已接受。
 unsafe extern "C-unwind" fn application_open_file(
     _delegate: &AnyObject,
@@ -363,17 +398,38 @@ unsafe extern "C-unwind" fn application_open_file(
     filename: &AnyObject,
 ) -> Bool {
     let text = unsafe { (&*(filename as *const AnyObject as *const NSString)).to_string() };
-    if !text.is_empty() {
-        enqueue_open_paths(vec![text]);
+    if !deliverable_path(&text) {
+        return Bool::NO;
     }
+    enqueue_open_paths(vec![text]);
     Bool::YES
 }
 
 fn enqueue_open_paths(paths: Vec<String>) {
-    if !paths.is_empty() {
-        log::info!("收到 Finder 打开请求：{} 个文件", paths.len());
-        send(SysCmd::OpenFiles(paths));
+    if paths.is_empty() {
+        return;
     }
+    // 三个文件打开 selector 可能被系统依次调用；同一批路径在短时间窗内只投递一次。
+    let canonical: Vec<std::path::PathBuf> = paths
+        .iter()
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| std::path::PathBuf::from(p)))
+        .collect();
+    let now = std::time::Instant::now();
+    let mut last = recover_lock(LAST_DELIVERY.lock());
+    let is_duplicate = last
+        .0
+        .is_some_and(|at| now.duration_since(at) < std::time::Duration::from_secs(1))
+        && last.1 == canonical;
+    if is_duplicate {
+        log::debug!("忽略重复的文件打开投递（{} 个文件）", paths.len());
+        return;
+    }
+    last.0 = Some(now);
+    last.1 = canonical;
+    drop(last);
+
+    log::info!("收到 Finder 打开请求：{} 个文件", paths.len());
+    send(SysCmd::OpenFiles(paths));
 }
 
 /// 为 winit 的 `NSApplicationDelegate` 安装 Finder/LaunchServices 文件打开入口。
@@ -589,17 +645,17 @@ pub fn zoom_key_window() {
     // 目标 frame：已放大→还原保存值；否则→屏幕可见区（并记录当前 frame 供还原）
     let cur = win.frame();
     let cur_tuple = (cur.origin.x, cur.origin.y, cur.size.width, cur.size.height);
-    let target = ZOOM_RESTORE.with(|z| z.borrow_mut().take());
-    let (tx, ty, tw, th) = match target {
-        Some(saved) => saved,
-        None => {
-            let Some(screen) = win.screen().or_else(|| NSScreen::mainScreen(mtm)) else {
-                return;
-            };
-            let f = screen.visibleFrame();
-            ZOOM_RESTORE.with(|z| *z.borrow_mut() = Some(cur_tuple));
-            (f.origin.x, f.origin.y, f.size.width, f.size.height)
-        }
+    // 先只读判断是否有可还原值；确认需要屏幕时才取用，避免提前 return 丢失还原 frame。
+    let has_saved = ZOOM_RESTORE.with(|z| z.borrow().is_some());
+    let (tx, ty, tw, th) = if has_saved {
+        ZOOM_RESTORE.with(|z| z.borrow_mut().take()).unwrap()
+    } else {
+        let Some(screen) = win.screen().or_else(|| NSScreen::mainScreen(mtm)) else {
+            return;
+        };
+        let f = screen.visibleFrame();
+        ZOOM_RESTORE.with(|z| *z.borrow_mut() = Some(cur_tuple));
+        (f.origin.x, f.origin.y, f.size.width, f.size.height)
     };
 
     // 异步动画：animator 代理让 setFrame 走 Core Animation（不阻塞事件循环）
@@ -870,4 +926,45 @@ fn top_menu(mtm: MainThreadMarker, title: &str, submenu: &NSMenu) -> Retained<NS
     item.setTitle(&NSString::from_str(title));
     item.setSubmenu(Some(submenu));
     item
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deliverable_path_rejects_empty_missing_and_unsupported_files() {
+        assert!(!deliverable_path(""));
+        assert!(!deliverable_path("/definitely/not/a/real/file.pdf"));
+        // 存在但扩展名不受支持
+        assert!(!deliverable_path(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/README.md"
+        )));
+    }
+
+    #[test]
+    fn deliverable_path_accepts_supported_files() {
+        assert!(deliverable_path(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/samples/demo.pdf"
+        )));
+        assert!(deliverable_path(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/samples/sample.ofd"
+        )));
+    }
+
+    #[test]
+    fn supported_extension_check_is_case_insensitive() {
+        // 扩展名匹配部分与文件系统无关，单独验证大小写不敏感。
+        let ext_supported = |ext: &str| {
+            crate::document::SUPPORTED_EXTENSIONS
+                .iter()
+                .any(|supported| ext.eq_ignore_ascii_case(supported))
+        };
+        assert!(ext_supported("PDF"));
+        assert!(ext_supported("OfD"));
+        assert!(!ext_supported("md"));
+    }
 }

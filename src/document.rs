@@ -158,7 +158,9 @@ impl Document {
     fn open_mu(source: DocumentSource) -> Result<Self, String> {
         let magic = source.path.to_string_lossy();
         let inner = MuDocument::from_bytes(&source.bytes, &magic).map_err(|e| e.to_string())?;
-        let page_count = inner.page_count().map_err(|e| e.to_string())? as usize;
+        // page_count 是 i32：负页数转 usize 会变成天文数字并触发巨量分配。
+        let page_count = usize::try_from(inner.page_count().map_err(|e| e.to_string())?)
+            .map_err(|_| "文档页数无效".to_string())?;
 
         let title = inner
             .metadata(mupdf::document::MetadataName::Title)
@@ -232,6 +234,10 @@ impl Document {
     /// 输出**始终是预合成白底的 RGBA**：透明的页面背景会被填成白色，
     /// 避免在 app 里（特别是深色主题下）背景透出深色面板导致文字看不清。
     pub fn render_page(&self, page_idx: usize, scale: f32) -> Result<RenderedPage, String> {
+        // 越界页码直接拒绝，避免 `page_idx as i32` 回绕成负数传给 MuPDF。
+        if page_idx >= self.page_count {
+            return Err(format!("页码 {page_idx} 越界"));
+        }
         match &self.inner {
             DocumentInner::Pdf(pdf) => render_mu_page(pdf, page_idx, scale),
             DocumentInner::Mu(inner) => render_mu_page(inner, page_idx, scale),
