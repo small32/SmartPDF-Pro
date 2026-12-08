@@ -183,15 +183,30 @@ fn update_form_appearances(doc: &PdfDocument, pages: &[usize]) -> Result<(), Err
 fn extract(source: &PdfDocument, pages: &[usize]) -> Result<Vec<u8>, Error> {
     check_pages(pages, source.page_count()? as usize)?;
     let mut destination = PdfDocument::new();
+    // 只有在待提取的页确实含 widget 时才需要副本：page.update() 会写回文档，
+    // 不能直接改只读的 source。AcroForm 字典存在但 Fields 为空的文档很常见，
+    // 此时整本序列化再反序列化纯属浪费（P2-6）。
+    let mut source_copy = None;
     if source.catalog()?.get_dict("AcroForm")?.is_some() {
-        let mut source_bytes = Vec::new();
-        source.write_to(&mut source_bytes)?;
-        let copy = PdfDocument::from_bytes(&source_bytes)?;
-        update_form_appearances(&copy, pages)?;
-        copy_pages(&mut destination, &copy, pages, 0)?;
-    } else {
-        copy_pages(&mut destination, source, pages, 0)?;
+        let mut has_widget = false;
+        for &index in pages {
+            let page = source.load_pdf_page(index as i32)?;
+            if page.widgets().next().is_some() {
+                has_widget = true;
+                break;
+            }
+        }
+        if has_widget {
+            let mut source_bytes = Vec::new();
+            source.write_to(&mut source_bytes)?;
+            source_copy = Some(PdfDocument::from_bytes(&source_bytes)?);
+        }
     }
+    if let Some(copy) = source_copy.as_ref() {
+        update_form_appearances(copy, pages)?;
+    }
+    let page_source = source_copy.as_ref().unwrap_or(source);
+    copy_pages(&mut destination, page_source, pages, 0)?;
     let mut bytes = Vec::new();
     destination.write_to(&mut bytes)?;
     Ok(bytes)

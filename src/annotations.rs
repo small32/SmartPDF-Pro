@@ -944,7 +944,13 @@ fn input_quads(quads: Vec<[f32; 8]>) -> Result<Vec<Quad>, String> {
         .map(|quad| {
             let [ulx, uly, urx, ury, llx, lly, lrx, lry] = quad;
             let area = (urx - ulx) * (lly - uly) - (ury - uly) * (llx - ulx);
-            if !quad.into_iter().all(f32::is_finite) || !area.is_finite() || area == 0.0 {
+            // 与 text_selection::usable_quad 同口径：退化或近似退化的
+            // 四边形不能交给 MuPDF 生成标记外观。方向翻转仍描述同一凸
+            // 多边形，MuPDF 按顶点顺序绘制，不受方向影响，故不校验符号。
+            if !quad.into_iter().all(f32::is_finite)
+                || !area.is_finite()
+                || area.abs() < 0.01
+            {
                 return Err("文字选区的坐标无效".into());
             }
             Ok(Quad::new(
@@ -1063,6 +1069,20 @@ mod tests {
         let mut bytes = Vec::new();
         pdf.write_to(&mut bytes).unwrap();
         bytes
+    }
+
+    #[test]
+    fn input_quads_rejects_degenerate_areas() {
+        // 正常四边形（左上→右上→左下→右下）面积为正。
+        assert!(input_quads(vec![[0.0, 0.0, 10.0, 0.0, 0.0, 10.0, 10.0, 10.0]]).is_ok());
+        // 方向翻转仍描述同一凸四边形，MuPDF 按顶点顺序绘制，结果不变。
+        assert!(input_quads(vec![[10.0, 0.0, 0.0, 0.0, 10.0, 10.0, 0.0, 10.0]]).is_ok());
+        // 退化成一条线：面积为零。
+        assert!(input_quads(vec![[0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 10.0, 0.0]]).is_err());
+        // 近似退化：与 text_selection::usable_quad 的 0.01 阈值对齐。
+        assert!(input_quads(vec![[0.0, 0.0, 0.001, 0.0, 0.0, 0.001, 0.001, 0.001]]).is_err());
+        // NaN 坐标必须在有限性检查处被拒绝。
+        assert!(input_quads(vec![[f32::NAN, 0.0, 10.0, 0.0, 0.0, 10.0, 10.0, 10.0]]).is_err());
     }
 
     #[test]

@@ -11,9 +11,10 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use eframe::egui::Context;
@@ -21,7 +22,7 @@ use mupdf::pdf::{InsertImageOptions, PageImageSource, PdfDocument, PdfWriteOptio
 use mupdf::{Colorspace, Pixmap, Rect, Size};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSPrintInfo, NSPrintOperation, NSWindow, NSWindowStyleMask,
     NSWindowWillCloseNotification,
@@ -190,7 +191,7 @@ define_class!(
         #[unsafe(method(printOperationDidRun:success:contextInfo:))]
         fn did_run(&self, _operation: &NSPrintOperation, success: Bool, _context: *mut c_void) {
             // canSpawnSeparateThread=false 保证本回调在主线程执行。
-            PRINT_IN_PROGRESS.store(false, Ordering::SeqCst);
+            mark_print_finished();
             let message = if success.as_bool() {
                 "打印完成".to_owned()
             } else {
@@ -213,8 +214,33 @@ thread_local! {
 
 /// P1-4：系统同一时刻只允许一个进行中的打印操作；重复创建会抛
 /// NSPrintOperationExistsException（objc2 默认让 ObjC 异常 abort），
-/// 用该标志拒绝重入：发起时置 true，did_run/同步回退结束时置 false。
-static PRINT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+/// 用该状态拒绝重入：发起时记录开始时刻，did_run/同步回退结束时清除。
+/// 若 did_run 因异常路径未触发，超时后自动视为结束，避免打印功能永久不可用。
+static PRINT_IN_PROGRESS: Mutex<Option<Instant>> = Mutex::new(None);
+/// sheet 异常销毁未回调时的兜底时限；正常打印会话远短于此。
+const PRINT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// 从毒化锁中恢复（打印回调若曾 panic，不应让后续每次打印都失败）。
+fn print_lock() -> std::sync::MutexGuard<'static, Option<Instant>> {
+    PRINT_IN_PROGRESS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 标记打印开始；已有未超时的进行中会话时返回 false（拒绝重入）。
+fn mark_print_started() -> bool {
+    let mut guard = print_lock();
+    if guard.is_some_and(|started| started.elapsed() < PRINT_TIMEOUT) {
+        return false;
+    }
+    *guard = Some(Instant::now());
+    true
+}
+
+/// 打印结束（含失败/取消）时清除标志。
+fn mark_print_finished() {
+    *print_lock() = None;
+}
 
 thread_local! {
     /// did_run 的结果反馈（打印完成/失败/取消），由 UI 每帧取用（D-4）。
@@ -244,7 +270,7 @@ fn print_document(pdf_doc: &PDFDocument) -> Result<(), String> {
     // P1-4：打印操作进行中时再创建 NSPrintOperation 会抛
     // NSPrintOperationExistsException（objc2 默认让 ObjC 异常 abort），
     // 这里直接拒绝。did_run 在操作结束（含取消）时清除标志。
-    if PRINT_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+    if !mark_print_started() {
         return Err("已有打印操作正在进行，请等待其完成".into());
     }
     let mtm = unsafe { MainThreadMarker::new_unchecked() };
@@ -260,7 +286,7 @@ fn print_document(pdf_doc: &PDFDocument) -> Result<(), String> {
             mtm,
         )
     }) else {
-        PRINT_IN_PROGRESS.store(false, Ordering::SeqCst);
+        mark_print_finished();
         return Err("系统无法创建打印操作".into());
     };
     // D-1：委托回调必须留在主线程（objc2 MainThreadOnly 类契约与 thread_local
@@ -285,7 +311,7 @@ fn print_document(pdf_doc: &PDFDocument) -> Result<(), String> {
         // 没有可用窗口时退回同步打印，保证功能仍可用。
         // D-2：检查返回值，失败/取消时上报而不是静默吞掉。
         let ok = operation.runOperation();
-        PRINT_IN_PROGRESS.store(false, Ordering::SeqCst);
+        mark_print_finished();
         if !ok {
             return Err("打印未完成（可能被取消或失败）".into());
         }
@@ -392,6 +418,17 @@ fn raster_pdf(doc: &Document) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn print_reentry_rejects_and_timeout_recovers() {
+        mark_print_finished();
+        assert!(mark_print_started());
+        assert!(!mark_print_started(), "进行中的打印应拒绝重入");
+        // 模拟 did_run 因异常路径未触发：把开始时刻回拨到超时之前。
+        *print_lock() = Some(Instant::now() - PRINT_TIMEOUT - Duration::from_secs(1));
+        assert!(mark_print_started(), "超时后应允许重新发起打印");
+        mark_print_finished();
+    }
 
     #[test]
     fn polling_preserves_all_queued_print_tasks_and_wakes_the_ui() {

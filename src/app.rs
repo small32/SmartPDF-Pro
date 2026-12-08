@@ -50,18 +50,29 @@ fn clamp_zoom(zoom: f32) -> f32 {
     zoom.clamp(0.05, 8.0)
 }
 
-/// 模态窗口（设置／批注对话框）打开时，原生菜单命令是否应被忽略。
-/// 例外：Settings 保持窗口可再次唤出，Quit 允许用户正常退出；OpenFiles
-/// 是 Finder 文件交付（双击/拖入）而非菜单动作，模态期间也必须放行，
-/// 否则打开请求被静默丢弃（P1-3）。
-fn defer_sys_command(cmd: &crate::sysmenu::SysCmd, modal: bool) -> bool {
-    modal
-        && !matches!(
-            cmd,
-            crate::sysmenu::SysCmd::Settings
-                | crate::sysmenu::SysCmd::Quit
-                | crate::sysmenu::SysCmd::OpenFiles(_)
-        )
+/// 模态窗口（设置／批注对话框）或演示模式下，原生菜单命令是否应被忽略。
+///
+/// - 模态窗口：忽略除 Settings／Quit／OpenFiles 外的全部命令，避免操作后台文档。
+/// - 演示模式：忽略会改动后台文档状态的命令（关闭/打开、批注编辑、视图与缩放、
+///   重复放映）；保留 Quit／Settings／OpenFiles（Finder 交付非菜单动作）、
+///   打印，以及 Prev／Next／First／Last 翻页——演示中翻页与打印是合理操作。
+fn defer_sys_command(
+    cmd: &crate::sysmenu::SysCmd,
+    modal: bool,
+    presenting: bool,
+) -> bool {
+    use crate::sysmenu::SysCmd::*;
+    // 两类状态都必须放行：设置窗口可再次唤出、退出不被卡死、Finder 交付不能丢。
+    if matches!(cmd, Settings | Quit | OpenFiles(_)) {
+        return false;
+    }
+    if modal {
+        return true;
+    }
+    if presenting {
+        return !matches!(cmd, Print | PrintPreview | Prev | Next | First | Last);
+    }
+    false
 }
 
 fn cumulative_page_offsets(heights: impl IntoIterator<Item = f32>) -> Vec<f32> {
@@ -1293,10 +1304,27 @@ impl SmartPdfApp {
         }
     }
 
+    /// 模态窗口拦下保存/撤销类命令时给出的提示；其余命令无需提示。
+    fn deferred_command_hint(cmd: &crate::sysmenu::SysCmd, modal: bool) -> Option<&'static str> {
+        use crate::sysmenu::SysCmd::*;
+        if !modal {
+            return None;
+        }
+        match cmd {
+            SaveAnnotatedPdf | UndoAnnotation | RedoAnnotation => {
+                Some("请先关闭对话框，再保存或撤销批注")
+            }
+            _ => None,
+        }
+    }
+
     fn poll_sys_commands(&mut self, ctx: &egui::Context) {
         let modal = self.show_settings || self.annotations.dialog_open();
         for cmd in crate::sysmenu::take() {
-            if defer_sys_command(&cmd, modal) {
+            if defer_sys_command(&cmd, modal, self.presenting) {
+                if let Some(hint) = Self::deferred_command_hint(&cmd, modal) {
+                    self.set_status(hint.to_owned());
+                }
                 continue;
             }
             match cmd {
@@ -1679,16 +1707,23 @@ fn setup_cjk_fonts(ctx: &egui::Context, font_path: Option<&str>) {
         "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
     ];
     for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("cjk".into(), Arc::new(FontData::from_owned(bytes)));
-            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                fonts.families.entry(family).or_default().push("cjk".into());
-            }
-            log::info!("已加载系统 CJK 字体：{path}");
-            break;
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        // 与 try_install_ui_font 同口径：0 字节占位文件（如某些系统上的
+        // Arial Unicode.ttf）虽能读出但无法渲染，不能装入 fallback 链。
+        if !font_is_renderable(&bytes) {
+            log::warn!("系统 CJK 字体不可渲染，跳过：{path}");
+            continue;
         }
+        fonts
+            .font_data
+            .insert("cjk".into(), Arc::new(FontData::from_owned(bytes)));
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts.families.entry(family).or_default().push("cjk".into());
+        }
+        log::info!("已加载系统 CJK 字体：{path}");
+        break;
     }
     ctx.set_fonts(fonts);
 }
@@ -1979,6 +2014,7 @@ mod tests {
     use super::{
         cumulative_page_offsets, defer_sys_command, family_path, find_system_pingfang,
         font_is_renderable, list_system_fonts, page_at_offset, visible_page_range,
+        SmartPdfApp,
     };
 
     fn reader_frame(app: &mut super::SmartPdfApp, ctx: &egui::Context, time: f64) {
@@ -2148,17 +2184,98 @@ mod tests {
             SysCmd::Next,
             SysCmd::ToggleAnnotations,
         ] {
-            assert!(defer_sys_command(&cmd, true), "{cmd:?} 应在模态窗口下忽略");
-            assert!(!defer_sys_command(&cmd, false), "{cmd:?} 正常状态应生效");
+            assert!(
+                defer_sys_command(&cmd, true, false),
+                "{cmd:?} 应在模态窗口下忽略"
+            );
+            assert!(
+                !defer_sys_command(&cmd, false, false),
+                "{cmd:?} 正常状态应生效"
+            );
         }
         // 设置窗口仍可通过菜单再次打开；退出也不应被模态窗口卡死。
-        assert!(!defer_sys_command(&SysCmd::Settings, true));
-        assert!(!defer_sys_command(&SysCmd::Quit, true));
+        assert!(!defer_sys_command(&SysCmd::Settings, true, false));
+        assert!(!defer_sys_command(&SysCmd::Quit, true, false));
         // Finder 文件交付不是菜单命令，模态期间也不应被丢弃（P1-3）。
         assert!(!defer_sys_command(
             &SysCmd::OpenFiles(vec!["a.pdf".to_owned()]),
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn deferred_save_commands_explain_why_they_were_ignored() {
+        use crate::sysmenu::SysCmd;
+        for cmd in [
+            SysCmd::SaveAnnotatedPdf,
+            SysCmd::UndoAnnotation,
+            SysCmd::RedoAnnotation,
+        ] {
+            assert!(
+                SmartPdfApp::deferred_command_hint(&cmd, true).is_some(),
+                "{cmd:?} 被模态窗口拦下时应给出提示"
+            );
+            assert!(
+                SmartPdfApp::deferred_command_hint(&cmd, false).is_none(),
+                "{cmd:?} 正常状态无需提示"
+            );
+        }
+        assert!(SmartPdfApp::deferred_command_hint(&SysCmd::Close, true).is_none());
+    }
+
+    #[test]
+    fn presentation_defers_background_system_commands() {
+        use crate::sysmenu::SysCmd;
+        // 演示中这些命令会关闭/切换后台文档或改动编辑状态，必须忽略。
+        for cmd in [
+            SysCmd::Open,
+            SysCmd::Close,
+            SysCmd::Presentation,
+            SysCmd::PresentationFromBeginning,
+            SysCmd::ToggleAnnotations,
+            SysCmd::AddAnnotationNote,
+            SysCmd::UndoAnnotation,
+            SysCmd::SaveAnnotatedPdf,
+            SysCmd::ImportSkimNotes,
+            SysCmd::TogglePageEditor,
+            SysCmd::ZoomIn,
+            SysCmd::FitWidth,
+            SysCmd::Single,
+            SysCmd::Continuous,
+        ] {
+            assert!(
+                defer_sys_command(&cmd, false, true),
+                "{cmd:?} 应在演示模式下忽略"
+            );
+            assert!(
+                !defer_sys_command(&cmd, false, false),
+                "{cmd:?} 正常状态应生效"
+            );
+        }
+        // 演示中翻页、打印、退出与 Finder 交付都应生效。
+        for cmd in [
+            SysCmd::Print,
+            SysCmd::PrintPreview,
+            SysCmd::Prev,
+            SysCmd::Next,
+            SysCmd::First,
+            SysCmd::Last,
+            SysCmd::Settings,
+            SysCmd::Quit,
+        ] {
+            assert!(
+                !defer_sys_command(&cmd, false, true),
+                "{cmd:?} 应在演示模式下生效"
+            );
+        }
+        assert!(!defer_sys_command(
+            &SysCmd::OpenFiles(vec!["a.pdf".to_owned()]),
+            false,
             true
         ));
+        // 模态优先于演示：演示中若设置窗口也开着，仍要拦下 Close。
+        assert!(defer_sys_command(&SysCmd::Close, true, true));
     }
 
     #[test]
