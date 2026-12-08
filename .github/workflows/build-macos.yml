@@ -15,7 +15,7 @@ permissions:
 jobs:
   build-macos:
     name: Build SmartPDF Pro (.app)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - name: Checkout
         uses: actions/checkout@v4
