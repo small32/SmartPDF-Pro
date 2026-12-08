@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
 
@@ -20,13 +21,13 @@ use mupdf::pdf::{InsertImageOptions, PageImageSource, PdfDocument, PdfWriteOptio
 use mupdf::{Colorspace, Pixmap, Rect, Size};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSPrintInfo, NSPrintOperation, NSWindow, NSWindowStyleMask,
     NSWindowWillCloseNotification,
 };
 use objc2_foundation::{NSData, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString};
-use objc2_pdf_kit::{PDFDocument, PDFView};
+use objc2_pdf_kit::{PDFDocument, PDFPrintScalingMode, PDFView};
 
 use crate::document::{Document, RenderedPage, clamp_render_scale};
 use crate::tab::DocTab;
@@ -187,7 +188,15 @@ define_class!(
 
     impl PrintDelegate {
         #[unsafe(method(printOperationDidRun:success:contextInfo:))]
-        fn did_run(&self, _operation: &NSPrintOperation, _success: Bool, _context: *mut c_void) {
+        fn did_run(&self, _operation: &NSPrintOperation, success: Bool, _context: *mut c_void) {
+            // canSpawnSeparateThread=false 保证本回调在主线程执行。
+            PRINT_IN_PROGRESS.store(false, Ordering::SeqCst);
+            let message = if success.as_bool() {
+                "打印完成".to_owned()
+            } else {
+                "打印失败或已取消".to_owned()
+            };
+            PRINT_RESULTS.with(|results| results.borrow_mut().push(message));
             PRINT_DELEGATES.with(|delegates| {
                 let finished = self as *const Self as *const ();
                 delegates
@@ -200,6 +209,22 @@ define_class!(
 
 thread_local! {
     static PRINT_DELEGATES: RefCell<Vec<Retained<PrintDelegate>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// P1-4：系统同一时刻只允许一个进行中的打印操作；重复创建会抛
+/// NSPrintOperationExistsException（objc2 默认让 ObjC 异常 abort），
+/// 用该标志拒绝重入：发起时置 true，did_run/同步回退结束时置 false。
+static PRINT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// did_run 的结果反馈（打印完成/失败/取消），由 UI 每帧取用（D-4）。
+    /// canSpawnSeparateThread=false 保证 did_run 在主线程，与取用同线程。
+    static PRINT_RESULTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// 取出最近一条打印结果反馈（无则 None）。仅主线程（egui 回调）调用。
+pub fn take_result_message() -> Option<String> {
+    PRINT_RESULTS.with(|results| results.borrow_mut().pop())
 }
 
 impl PrintDelegate {
@@ -216,15 +241,31 @@ fn print_document(pdf_doc: &PDFDocument) -> Result<(), String> {
     if !unsafe { pdf_doc.allowsPrinting() } {
         return Err("该 PDF 禁止打印".into());
     }
-    let mtm = unsafe { MainThreadMarker::new_unchecked() };
-    let view = unsafe { PDFView::new(mtm) };
-    unsafe {
-        view.setDocument(Some(pdf_doc));
-        view.setAutoScales(true);
+    // P1-4：打印操作进行中时再创建 NSPrintOperation 会抛
+    // NSPrintOperationExistsException（objc2 默认让 ObjC 异常 abort），
+    // 这里直接拒绝。did_run 在操作结束（含取消）时清除标志。
+    if PRINT_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+        return Err("已有打印操作正在进行，请等待其完成".into());
     }
+    let mtm = unsafe { MainThreadMarker::new_unchecked() };
     let info = NSPrintInfo::sharedPrintInfo();
-    let operation = NSPrintOperation::printOperationWithView_printInfo(&view, &info);
-    operation.setCanSpawnSeparateThread(true);
+    // D-3：用 PDFDocument 的打印操作工厂保留自动旋转与「缩放ToFit 纸张」
+    // （原 printWithInfo_autoRotate_pageScaling 的能力，9bdc262 改裸
+    // NSPrintOperation 时丢失）。
+    let Some(operation) = (unsafe {
+        pdf_doc.printOperationForPrintInfo_scalingMode_autoRotate(
+            Some(&info),
+            PDFPrintScalingMode::PageScaleToFit,
+            true,
+            mtm,
+        )
+    }) else {
+        PRINT_IN_PROGRESS.store(false, Ordering::SeqCst);
+        return Err("系统无法创建打印操作".into());
+    };
+    // D-1：委托回调必须留在主线程（objc2 MainThreadOnly 类契约与 thread_local
+    // 委托注册表）；派生独立线程会让 did_run 在后台线程执行导致委托泄漏。
+    operation.setCanSpawnSeparateThread(false);
 
     // 打印面板以 sheet 方式异步显示，避免 runOperation 阻塞 egui 的帧循环。
     let app = NSApplication::sharedApplication(mtm);
@@ -242,7 +283,12 @@ fn print_document(pdf_doc: &PDFDocument) -> Result<(), String> {
         }
     } else {
         // 没有可用窗口时退回同步打印，保证功能仍可用。
-        operation.runOperation();
+        // D-2：检查返回值，失败/取消时上报而不是静默吞掉。
+        let ok = operation.runOperation();
+        PRINT_IN_PROGRESS.store(false, Ordering::SeqCst);
+        if !ok {
+            return Err("打印未完成（可能被取消或失败）".into());
+        }
     }
     Ok(())
 }

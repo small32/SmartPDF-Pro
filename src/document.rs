@@ -47,7 +47,11 @@ pub(crate) fn clamp_render_scale(
     let longest = width.max(height);
     // 兜底尺寸已保证有限且为正；这里的防御分支在正常流程不会走到。
     if longest <= 0.0 || !longest.is_finite() {
-        return if requested.is_finite() { requested } else { 1.0 };
+        return if requested.is_finite() {
+            requested
+        } else {
+            1.0
+        };
     }
 
     // MuPDF rounds the page's pixel bounds. Leave a pixel at either edge.
@@ -226,7 +230,12 @@ impl Document {
             let loaded = reader.load_document(body).map_err(|e| e.to_string())?;
             for page in 0..loaded.pages().len() {
                 let area = ofd_page_area(&mut reader, &loaded, page)?;
-                page_sizes.push((mm_to_pt(area.width), mm_to_pt(area.height)));
+                // 与 MuPDF 路径一致兜底：OFD PhysicalBox 可能携带 NaN/Inf
+                // 或经 mm_to_pt 下溢为 0（D-5）。
+                page_sizes.push(finite_page_size(
+                    mm_to_pt(area.width),
+                    mm_to_pt(area.height),
+                ));
             }
             bodies.push(loaded);
         }
@@ -260,10 +269,14 @@ impl Document {
     }
 
     pub fn page_size_pt(&self, page_idx: usize) -> (f32, f32) {
-        self.page_sizes
+        // 唯一出口兜底：页编辑/撤销等路径会写回 raw bounds，这里统一保证
+        // 有限且为正，使「永不返回 ≤0/NaN」的契约对所有格式成立（D-5）。
+        let (width, height) = self
+            .page_sizes
             .get(page_idx)
             .copied()
-            .unwrap_or((612.0, 792.0)) // A4 兜底
+            .unwrap_or((FALLBACK_PAGE_WIDTH_PT, FALLBACK_PAGE_HEIGHT_PT));
+        finite_page_size(width, height)
     }
 }
 

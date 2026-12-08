@@ -204,11 +204,13 @@ impl<'a> NoteValues<'a> {
             .or_else(|| get("string"))
             .and_then(|v| self.string(v))
             .unwrap_or("");
+        // Markup/Ink 的几何本身就是笔记内容，这类空文本笔记仍需导入（E-2）。
+        let has_geometry = !matches!(geometry, SkimGeometry::Bounds);
         let body = match get("text").map_or(Ok(None), |value| self.note_body(value)) {
             Ok(body) => body,
             Err(()) => {
                 *unreadable_bodies += 1;
-                if title.trim().is_empty() {
+                if title.trim().is_empty() && !has_geometry {
                     return None;
                 }
                 None
@@ -219,9 +221,10 @@ impl<'a> NoteValues<'a> {
             Some(body) if body.trim() != title.trim() => format!("{title}\n\n{body}"),
             _ => title.to_owned(),
         };
-        // 无任何内容的笔记（标题与正文均空/缺失）不导入，与正文解析失败
-        // 分支的语义对齐；含 NUL 的笔记同样跳过。
-        if text.trim().is_empty() || text.contains('\0') {
+        // 无任何内容的笔记不导入：标题与正文均空的文本笔记（与正文解析失败
+        // 分支语义对齐），以及无文本且仅有矩形 bounds 的几何笔记；含 NUL 的
+        // 笔记同样跳过。
+        if text.contains('\0') || (text.trim().is_empty() && !has_geometry) {
             return None;
         }
         Some(SkimNote {
@@ -465,6 +468,30 @@ mod tests {
             panic!("expected ink geometry");
         };
         assert_eq!(strokes, &[vec![[62.0, -5.0], [90.0, 10.0]]]);
+    }
+
+    #[test]
+    fn geometry_only_notes_are_imported_without_text() {
+        let ink = dict([
+            ("type", string("Ink")),
+            ("pageIndex", Value::Integer(0.into())),
+            ("bounds", string("{{50, -20}, {80, 40}}")),
+            (
+                "pointLists",
+                Value::Array(vec![strings(&["{12, 15}", "{40, 30}"])]),
+            ),
+        ]);
+        let blank_note = dict([
+            ("type", string("Note")),
+            ("pageIndex", Value::Integer(0.into())),
+            ("bounds", string("{{0, 0}, {10, 10}}")),
+        ]);
+        let imported = parse_notes(&binary(Value::Array(vec![ink, blank_note]))).unwrap();
+        assert_eq!(imported.notes.len(), 1);
+        assert_eq!(imported.notes[0].kind, AnnotationKind::Ink);
+        assert_eq!(imported.notes[0].text, "");
+        // 空白便笺（无文本、仅矩形 bounds）仍被跳过。
+        assert_eq!(imported.skipped, 1);
     }
 
     #[test]

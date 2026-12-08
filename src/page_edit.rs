@@ -32,13 +32,11 @@ fn edit_pages(doc: &mut PdfDocument, operation: PageEdit) -> Result<(), Error> {
             let angle = if clockwise { 90 } else { -90 };
             for page in pages {
                 let mut page = doc.load_pdf_page(page as i32)?;
-                // /Rotate 合法值必须是 90 的倍数；畸形值按 0 处理，不能吸附到最近的 90°。
+                // /Rotate 可能是非 90 倍数的畸形值；MuPDF 渲染会吸附到最近的
+                // 90°（pdf-page.c），叠加旋转前必须按同一规则吸附，否则旋转
+                // 结果会差一整档或不产生视觉效果（E-1）。
                 let existing = page.rotation()?;
-                let normalized = if existing % 90 == 0 {
-                    existing.rem_euclid(360)
-                } else {
-                    0
-                };
+                let normalized = (existing.rem_euclid(360) + 45) / 90 * 90 % 360;
                 page.set_rotation((normalized + angle).rem_euclid(360))?;
             }
         }
@@ -754,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_page_rotation_is_treated_as_zero() {
+    fn malformed_page_rotation_snaps_like_mupdf_rendering() {
         let mut doc = document(&[100.0]);
         doc.find_page(0)
             .unwrap()
@@ -776,7 +774,8 @@ mod tests {
             .unwrap()
             .as_int()
             .unwrap();
-        assert_eq!(rotation, 90);
+        // /Rotate=60 被 MuPDF 渲染为 90°；顺时针再转 90° → 180°。
+        assert_eq!(rotation, 180);
     }
 
     #[test]
@@ -863,7 +862,12 @@ mod tests {
         };
         let note = annots(&extracted, 0);
         let note_xref = note.as_indirect().unwrap();
-        let popup_xref = note.get_dict("Popup").unwrap().unwrap().as_indirect().unwrap();
+        let popup_xref = note
+            .get_dict("Popup")
+            .unwrap()
+            .unwrap()
+            .as_indirect()
+            .unwrap();
         let popup = extracted.xref_object(popup_xref).unwrap().unwrap();
         assert_eq!(
             popup

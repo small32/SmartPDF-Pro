@@ -868,17 +868,22 @@ impl SmartPdfApp {
                 self.annotations.selection = None;
             }
         }
-        // 孤儿清理：drag 创建于其他页且未被消费（如拖拽中切换页面），
-        // 立即清除，避免陈旧状态影响当前页的后续交互。
-        if self
-            .annotations
-            .drag
-            .as_ref()
-            .is_some_and(|drag| drag.page != page)
-        {
+        // 孤儿清理：drag 只在按住指针期间存在；指针完全空闲（未按住且不在
+        // 释放事件帧）时仍残留的 drag 一定是孤儿（如拖拽中切换页面、释放未被
+        // 起始页消费），直接清除。注意不能按 drag.page != page 清理——连续视图
+        // 下相邻页每帧也进入本处理器，那会误杀进行中的拖拽（P1-1）；释放帧由
+        // 起始页的 drag_stopped_by 消费，空闲判定必须排除它。
+        let pointer_idle =
+            !ui.input(|input| input.pointer.primary_down() || input.pointer.any_released());
+        if pointer_idle && self.annotations.drag.is_some() {
             self.annotations.drag = None;
         }
-        let Some(drag) = self.annotations.drag.as_mut() else {
+        let Some(drag) = self
+            .annotations
+            .drag
+            .as_mut()
+            .filter(|drag| drag.page == page)
+        else {
             return;
         };
         let pointer = pointer.or_else(|| ui.input(|input| input.pointer.interact_pos()));

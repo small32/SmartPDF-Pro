@@ -13,8 +13,8 @@ use std::sync::Arc;
 use eframe::egui::containers::scroll_area::ScrollSource;
 use eframe::egui::load::SizedTexture;
 use eframe::egui::{
-    self, Align2, Color32, FontData, FontDefinitions, FontId, Key, Layout, Modifiers,
-    PointerButton, ScrollArea, Vec2,
+    self, Align2, Color32, FontData, FontDefinitions, FontId, Key, Layout, Modifiers, ScrollArea,
+    Vec2,
 };
 // CoreText：枚举系统字体供「设置」选择；ab_glyph 校验所选字体可渲染
 use objc2_core_foundation::{CFRetained, CFString, CFURL, CFURLPathStyle};
@@ -51,12 +51,16 @@ fn clamp_zoom(zoom: f32) -> f32 {
 }
 
 /// 模态窗口（设置／批注对话框）打开时，原生菜单命令是否应被忽略。
-/// 例外：Settings 保持窗口可再次唤出，Quit 允许用户正常退出。
+/// 例外：Settings 保持窗口可再次唤出，Quit 允许用户正常退出；OpenFiles
+/// 是 Finder 文件交付（双击/拖入）而非菜单动作，模态期间也必须放行，
+/// 否则打开请求被静默丢弃（P1-3）。
 fn defer_sys_command(cmd: &crate::sysmenu::SysCmd, modal: bool) -> bool {
     modal
         && !matches!(
             cmd,
-            crate::sysmenu::SysCmd::Settings | crate::sysmenu::SysCmd::Quit
+            crate::sysmenu::SysCmd::Settings
+                | crate::sysmenu::SysCmd::Quit
+                | crate::sysmenu::SysCmd::OpenFiles(_)
         )
 }
 
@@ -459,7 +463,8 @@ impl SmartPdfApp {
                 self.tabs[i].fit_width_viewport = f32::INFINITY;
                 self.activate_tab(i);
             }
-            self.annotations.restore_pdf_text_state(text_state.0, text_state.1);
+            self.annotations
+                .restore_pdf_text_state(text_state.0, text_state.1);
         }
     }
 
@@ -958,10 +963,9 @@ impl SmartPdfApp {
         {
             let tab = &mut self.tabs[i];
             let pw = if self.view_mode == ViewMode::Continuous {
-                tab.doc
-                    .page_sizes
-                    .iter()
-                    .map(|size| size.0)
+                // 经 page_size_pt 出口兜底，避免畸形/OFD 页尺寸污染布局（D-5）。
+                (0..tab.doc.page_count)
+                    .map(|p| tab.doc.page_size_pt(p).0)
                     .fold(1.0_f32, f32::max)
             } else {
                 tab.page_size_pt().0.max(0.01)
@@ -1020,11 +1024,8 @@ impl SmartPdfApp {
                 let total_height = offsets.last().copied().unwrap_or_default();
                 self.doc_total_height = total_height;
 
-                let content_width = self.tabs[i]
-                    .doc
-                    .page_sizes
-                    .iter()
-                    .map(|size| size.0 * scale)
+                let content_width = (0..page_count)
+                    .map(|p| self.tabs[i].doc.page_size_pt(p).0 * scale)
                     .fold(avail_w, f32::max);
                 let mut scroll = ScrollArea::both()
                     .id_salt(("doc", self.tabs[i].path.clone()))
@@ -1404,7 +1405,8 @@ impl SmartPdfApp {
             return;
         }
         let (pw, ph) = self.tabs[i].doc.page_size_pt(page);
-        if pw <= 0.0 || ph <= 0.0 {
+        // page_size_pt 出口已保证有限且为正；保留有限性判断防御未来绕过兜底的新路径。
+        if !pw.is_finite() || !ph.is_finite() || pw <= 0.0 || ph <= 0.0 {
             // 页尺寸畸形（损坏的 PDF）：无法渲染，给出说明与退出按钮，避免永久黑屏。
             let rect = ui.max_rect();
             ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
@@ -1514,6 +1516,9 @@ impl eframe::App for SmartPdfApp {
         if let Some(error) = crate::printing::poll(&ctx) {
             self.set_status(error);
             self.status_is_print_error = true;
+        } else if let Some(message) = crate::printing::take_result_message() {
+            // 打印面板结束（完成/失败/取消）后的结果反馈（D-4）。
+            self.set_status(message);
         }
         // 系统原生方式退出全屏（绿灯 / ⌃⌘F）时同步演示状态，
         // 否则会以窗口尺寸继续画黑底幻灯片，常规界面不可见。
@@ -1559,10 +1564,12 @@ impl eframe::App for SmartPdfApp {
                 bottom: 0,
             }))
             .show(ui, |ui| self.tabs_panel(ui));
-        // 双击标题栏空白处放大（egui 无左键双击 API，这里手动检测 500ms 内两次左键按下）。
-        // 只认左键：右键用于上下文菜单，避免右键双击误触发缩放。
+        // 双击标题栏空白处放大（egui 无左键双击 API，这里手动检测 500ms 内两次左键点击）。
+        // 只认左键：右键用于上下文菜单，避免右键双击误触发缩放。必须用 release 帧的
+        // primary_clicked：标签栏/＋/× 的 click 回调同在 release 帧置 consumed，press 帧
+        // 检测会先缩放窗口再执行标签动作（P1-2）。
         let now = ctx.input(|i| i.time);
-        let clicked = ctx.input(|i| i.pointer.button_pressed(PointerButton::Primary));
+        let clicked = ctx.input(|i| i.pointer.primary_clicked());
         let click_pos = ctx.input(|i| i.pointer.interact_pos());
         if clicked {
             if let Some(p) = click_pos {
@@ -2147,6 +2154,11 @@ mod tests {
         // 设置窗口仍可通过菜单再次打开；退出也不应被模态窗口卡死。
         assert!(!defer_sys_command(&SysCmd::Settings, true));
         assert!(!defer_sys_command(&SysCmd::Quit, true));
+        // Finder 文件交付不是菜单命令，模态期间也不应被丢弃（P1-3）。
+        assert!(!defer_sys_command(
+            &SysCmd::OpenFiles(vec!["a.pdf".to_owned()]),
+            true
+        ));
     }
 
     #[test]
