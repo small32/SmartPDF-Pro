@@ -852,12 +852,17 @@ impl SmartPdfApp {
                 self.annotations.selection = None;
             }
         }
-        let Some(drag) = self
+        // 孤儿清理：drag 创建于其他页且未被消费（如拖拽中切换页面），
+        // 立即清除，避免陈旧状态影响当前页的后续交互。
+        if self
             .annotations
             .drag
-            .as_mut()
-            .filter(|drag| drag.page == page)
-        else {
+            .as_ref()
+            .is_some_and(|drag| drag.page != page)
+        {
+            self.annotations.drag = None;
+        }
+        let Some(drag) = self.annotations.drag.as_mut() else {
             return;
         };
         let pointer = pointer.or_else(|| ui.input(|input| input.pointer.interact_pos()));

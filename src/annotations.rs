@@ -669,7 +669,13 @@ fn has_signed_form_field(pdf: &PdfDocument) -> Result<bool, mupdf::Error> {
                 return Ok(true);
             }
             if let Some(kids) = field.get_dict("Kids")? {
-                pending.push(kids);
+                // 防御性去重：Kids 数组通常为直接对象，但间接 Kids 可能被
+                // 共享或成环引用；xref 编号全局唯一，与 field 共用同一
+                // visited 不会误伤。
+                let kids_xref = kids.as_indirect()?;
+                if kids_xref <= 0 || visited.insert(kids_xref) {
+                    pending.push(kids);
+                }
             }
         }
     }

@@ -7,13 +7,14 @@
 //! - 底部：状态栏（页码 / 缩放比例）
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use eframe::egui::containers::scroll_area::ScrollSource;
 use eframe::egui::load::SizedTexture;
 use eframe::egui::{
-    self, Align2, Color32, FontData, FontDefinitions, FontId, Key, Layout, Modifiers, ScrollArea,
-    Vec2,
+    self, Align2, Color32, FontData, FontDefinitions, FontId, Key, Layout, Modifiers,
+    PointerButton, ScrollArea, Vec2,
 };
 // CoreText：枚举系统字体供「设置」选择；ab_glyph 校验所选字体可渲染
 use objc2_core_foundation::{CFRetained, CFString, CFURL, CFURLPathStyle};
@@ -353,7 +354,7 @@ pub struct SmartPdfApp {
     settings_pending: Option<Option<String>>,
     /// 系统字体枚举缓存（首次打开「字体设置」时惰性填充）：
     /// CoreText 全量枚举开销大，不能在窗口打开期间每帧重算。
-    font_list: Option<Vec<(String, String)>>,
+    font_list: Option<Rc<Vec<(String, String)>>>,
 }
 
 impl SmartPdfApp {
@@ -1381,6 +1382,16 @@ impl SmartPdfApp {
         }
         let (pw, ph) = self.tabs[i].doc.page_size_pt(page);
         if pw <= 0.0 || ph <= 0.0 {
+            // 页尺寸畸形（损坏的 PDF）：无法渲染，给出说明与退出按钮，避免永久黑屏。
+            let rect = ui.max_rect();
+            ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
+            ui.vertical_centered(|ui| {
+                ui.colored_label(Color32::LIGHT_GRAY, "此文档页尺寸异常，无法进入演示模式。");
+                ui.add_space(12.0);
+                if ui.button("退出演示").clicked() {
+                    self.exit_presentation(ui.ctx());
+                }
+            });
             return;
         }
 
@@ -1525,9 +1536,10 @@ impl eframe::App for SmartPdfApp {
                 bottom: 0,
             }))
             .show(ui, |ui| self.tabs_panel(ui));
-        // 双击标题栏空白处放大（egui 无 any_double_click，这里手动检测 500ms 内两次单击）
+        // 双击标题栏空白处放大（egui 无左键双击 API，这里手动检测 500ms 内两次左键按下）。
+        // 只认左键：右键用于上下文菜单，避免右键双击误触发缩放。
         let now = ctx.input(|i| i.time);
-        let clicked = ctx.input(|i| i.pointer.any_click());
+        let clicked = ctx.input(|i| i.pointer.pressed(PointerButton::Primary));
         let click_pos = ctx.input(|i| i.pointer.interact_pos());
         if clicked {
             if let Some(p) = click_pos {
@@ -1791,9 +1803,13 @@ impl SmartPdfApp {
                     ui.label("默认使用 macOS 自带苹方（PingFang）；也可选择其他系统字体：");
                     ui.add_space(6.0);
 
-                    // CoreText 枚举只跑一次，之后复用缓存（克隆出来避免与
-                    // 闭包内对 self 的可变借用冲突）。
-                    let fonts = self.font_list.get_or_insert_with(list_system_fonts).clone();
+                    // CoreText 枚举只跑一次，之后复用缓存；克隆 Rc 只是指针拷贝
+                    //（原实现每帧克隆整个字体表）。克隆仍是为了避免与闭包内
+                    // 对 self 的可变借用冲突。
+                    let fonts = self
+                        .font_list
+                        .get_or_insert_with(|| Rc::new(list_system_fonts()))
+                        .clone();
 
                     egui::ScrollArea::vertical()
                         .max_height(280.0)
@@ -1844,7 +1860,12 @@ impl SmartPdfApp {
                     self.settings_pending = Some(new_font);
                     return;
                 }
-                save_font_config(new_font.as_deref());
+                if let Err(error) = save_font_config(new_font.as_deref()) {
+                    // 字体已应用但持久化失败：提示用户并保留窗口以便重试。
+                    self.settings_error = Some(format!("字体已应用，但保存设置失败：{error}"));
+                    self.settings_pending = Some(new_font);
+                    return;
+                }
             }
             self.settings_pending = None;
             self.settings_error = None;
@@ -1878,17 +1899,20 @@ impl SmartPdfApp {
     }
 }
 
-/// 字体偏好配置文件路径。
-fn font_config_path() -> PathBuf {
-    let dir = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(dir)
-        .join("Library/Application Support/SmartPDF Pro")
-        .join("font.conf")
+/// 字体偏好配置文件路径。HOME 未设置时返回 None，
+/// 不再回退到当前工作目录（配置会随 cwd 漂移且对用户不可见）。
+fn font_config_path() -> Option<PathBuf> {
+    let dir = std::env::var("HOME").ok()?;
+    Some(
+        PathBuf::from(dir)
+            .join("Library/Application Support/SmartPDF Pro")
+            .join("font.conf"),
+    )
 }
 
 /// 读取保存的字体偏好。
 fn load_font_config() -> Option<String> {
-    let path = font_config_path();
+    let path = font_config_path()?;
     let s = std::fs::read_to_string(&path).ok()?;
     let s = s.trim().to_string();
     if s.is_empty() {
@@ -1899,19 +1923,27 @@ fn load_font_config() -> Option<String> {
 }
 
 /// 保存字体偏好（None 表示系统默认，删除配置）。
-fn save_font_config(path: Option<&str>) {
-    let file = font_config_path();
+/// 失败时返回 Err（HOME 缺失、目录/文件操作失败等），由调用方提示用户——
+/// 否则设置会静默不持久化，重启后回退默认。
+fn save_font_config(path: Option<&str>) -> Result<(), String> {
+    let Some(file) = font_config_path() else {
+        return Err("无法确定配置目录（HOME 环境变量缺失）".into());
+    };
     if let Some(parent) = file.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent).map_err(|e| format!("无法创建配置目录：{e}"))?;
     }
     match path {
-        Some(p) => {
-            let _ = std::fs::write(&file, p);
-        }
+        Some(p) => std::fs::write(&file, p).map_err(|e| format!("无法写入字体配置：{e}"))?,
         None => {
-            let _ = std::fs::remove_file(&file);
+            // 配置本就不存在时视为已处于默认状态，不算错误。
+            if let Err(e) = std::fs::remove_file(&file) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(format!("无法删除字体配置：{e}"));
+                }
+            }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

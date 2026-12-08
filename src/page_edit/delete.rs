@@ -26,7 +26,10 @@ pub(super) fn delete_pages(doc: &mut PdfDocument, pages: Vec<usize>) -> Result<(
                 else {
                     continue;
                 };
-                let name = key.as_name()?;
+                // 损坏 PDF 可能存在非 Name 的字典键：跳过该键而非中止整个删页操作。
+                let Ok(name) = key.as_name() else {
+                    continue;
+                };
                 let has_removed_destination = match name.as_slice() {
                     b"Dest" => destination_removed(&value, &removed)?,
                     b"A" if is_go_to(&value)? => match value.get_dict("D")? {
@@ -63,6 +66,11 @@ fn removed_reference(object: &PdfObject, removed: &HashSet<i32>) -> Result<bool,
     Ok(xref > 0 && removed.contains(&xref))
 }
 
+/// 判断 GoTo 目标是否引用了被删除的页。
+/// 仅处理数组形式目标（[page_ref ...]）；名字字符串形式目标（命名目标）
+/// 无需在此清理：该名字若在 catalog /Dests 中有定义，上方数组分支已把
+/// 被删页引用置 null（点击解析为 no-op）；若名字无定义，删页前它本就
+/// 不可解析，不清理无害。
 fn destination_removed(destination: &PdfObject, removed: &HashSet<i32>) -> Result<bool, Error> {
     if let Some(target) = destination.get_array(0)? {
         return removed_reference(&target, removed);

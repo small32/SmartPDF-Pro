@@ -219,7 +219,9 @@ impl<'a> NoteValues<'a> {
             Some(body) if body.trim() != title.trim() => format!("{title}\n\n{body}"),
             _ => title.to_owned(),
         };
-        if text.contains('\0') {
+        // 无任何内容的笔记（标题与正文均空/缺失）不导入，与正文解析失败
+        // 分支的语义对齐；含 NUL 的笔记同样跳过。
+        if text.trim().is_empty() || text.contains('\0') {
             return None;
         }
         Some(SkimNote {

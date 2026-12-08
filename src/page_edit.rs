@@ -557,7 +557,14 @@ fn copy_action(
                 .transpose()?
                 .unwrap_or_else(|| "file://".to_owned());
             // Match MuPDF's original link target before the destination catalog supplies its own base.
-            copied.dict_put("URI", destination.new_string(&format!("{base}{uri}"))?)?;
+            // PDF 规范要求目录型 URI.Base 以 '/' 结尾；对缺失尾斜杠的畸形
+            // 文档补上斜杠，避免拼出 "https://host/docsguide.html" 式坏链接。
+            let joined = if base.is_empty() || base.ends_with('/') {
+                format!("{base}{uri}")
+            } else {
+                format!("{base}/{uri}")
+            };
+            copied.dict_put("URI", destination.new_string(&joined)?)?;
         }
     }
     Ok(Some(copied))

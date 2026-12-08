@@ -119,7 +119,9 @@ fn caret(lines: &[Vec<Glyph>], point: Point) -> Option<(usize, usize)> {
             }
             let distance = distance_to_quad_squared(point, &glyph.quad);
             let reach = (glyph.size * 0.72).clamp(4.0, 20.0);
-            if distance > reach * reach || !distance.is_finite() {
+            // NaN 的 size 会让 reach 为 NaN，两个比较条件都为 false（保护被
+            // 绕过）；先判有限性再比距离。
+            if !reach.is_finite() || !distance.is_finite() || distance > reach * reach {
                 continue;
             }
             if best.is_none_or(|(old, ..)| distance < old) {
