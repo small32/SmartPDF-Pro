@@ -48,7 +48,7 @@ struct AnnotationDrag {
     ink_points: Vec<Pos2>,
 }
 
-struct PendingTextSelection {
+pub(super) struct PendingTextSelection {
     path: PathBuf,
     page: usize,
     markup: Option<AnnotationKind>,
@@ -100,6 +100,22 @@ impl AnnotationUi {
         self.text_selection = None;
         self.pending_text = None;
         self.list_requested_for = None;
+    }
+
+    /// 文字选区使用页面坐标，切视图/布局时可以跨帧保留。
+    pub(super) fn take_pdf_text_state(
+        &mut self,
+    ) -> (Option<TextSelection>, Option<PendingTextSelection>) {
+        (self.text_selection.take(), self.pending_text.take())
+    }
+
+    pub(super) fn restore_pdf_text_state(
+        &mut self,
+        selection: Option<TextSelection>,
+        pending: Option<PendingTextSelection>,
+    ) {
+        self.text_selection = selection;
+        self.pending_text = pending;
     }
 
     fn select_tool(&mut self, tool: AnnotationTool) {

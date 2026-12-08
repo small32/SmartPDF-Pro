@@ -45,6 +45,21 @@ const STATUS_DURATION: std::time::Duration = std::time::Duration::from_secs(5);
 /// 中央文档页面的默认最大显示宽度，与 160px 缩略图保持 5 倍比例。
 const PAGE_MAX_WIDTH: f32 = 800.0;
 
+/// 缩放上下限：所有缩放入口共用，避免魔数散落。
+fn clamp_zoom(zoom: f32) -> f32 {
+    zoom.clamp(0.05, 8.0)
+}
+
+/// 模态窗口（设置／批注对话框）打开时，原生菜单命令是否应被忽略。
+/// 例外：Settings 保持窗口可再次唤出，Quit 允许用户正常退出。
+fn defer_sys_command(cmd: &crate::sysmenu::SysCmd, modal: bool) -> bool {
+    modal
+        && !matches!(
+            cmd,
+            crate::sysmenu::SysCmd::Settings | crate::sysmenu::SysCmd::Quit
+        )
+}
+
 fn cumulative_page_offsets(heights: impl IntoIterator<Item = f32>) -> Vec<f32> {
     let mut offsets = vec![0.0];
     for height in heights {
@@ -438,10 +453,13 @@ impl SmartPdfApp {
     fn set_view_mode(&mut self, mode: ViewMode) {
         if self.view_mode != mode {
             self.view_mode = mode;
+            // activate_tab 会重置页面视图；文字选区按页面坐标存储，与布局无关，应恢复。
+            let text_state = self.annotations.take_pdf_text_state();
             if let Some(i) = self.active_idx() {
                 self.tabs[i].fit_width_viewport = f32::INFINITY;
                 self.activate_tab(i);
             }
+            self.annotations.restore_pdf_text_state(text_state.0, text_state.1);
         }
     }
 
@@ -721,7 +739,7 @@ impl SmartPdfApp {
         let Some(i) = self.active_idx() else {
             return;
         };
-        self.tabs[i].zoom = (self.tabs[i].zoom * factor).clamp(0.05, 8.0);
+        self.tabs[i].zoom = clamp_zoom(self.tabs[i].zoom * factor);
         self.tabs[i].fit_width = false;
     }
 
@@ -729,7 +747,7 @@ impl SmartPdfApp {
         let Some(i) = self.active_idx() else {
             return;
         };
-        self.tabs[i].zoom = (pct / 100.0).clamp(0.05, 8.0);
+        self.tabs[i].zoom = clamp_zoom(pct / 100.0);
         self.tabs[i].fit_width = false;
     }
 
@@ -858,7 +876,7 @@ impl SmartPdfApp {
                 let (w_pt, h_pt) = self.tabs[i].doc.page_size_pt(p);
                 let h = live_w * h_pt / w_pt.max(0.01);
                 // 自适应缩放：渲染缩放使页面宽度铺满 zoom_base（egui 点），含 ppp 修正
-                let zoom = (zoom_base * ppp / (w_pt * scale_px_per_pt(1.0))).clamp(0.05, 8.0);
+                let zoom = clamp_zoom(zoom_base * ppp / (w_pt * scale_px_per_pt(1.0)));
                 // 只对可见缩略图发起渲染请求（低优先级：缩略图不与正文抢渲染队列）
                 self.tabs[i].request_render(p, zoom, false, RenderLayer::Thumbnail, ui.ctx());
                 // 按真实累计高度布置，避免不同尺寸页面导致虚拟滚动偏移。
@@ -953,8 +971,8 @@ impl SmartPdfApp {
                     || pw != tab.fit_width_page_width
                     || ppp != tab.fit_width_ppp)
             {
-                tab.zoom = (avail_w.min(PAGE_MAX_WIDTH) * ppp / (pw * scale_px_per_pt(1.0)))
-                    .clamp(0.05, 8.0);
+                tab.zoom =
+                    clamp_zoom(avail_w.min(PAGE_MAX_WIDTH) * ppp / (pw * scale_px_per_pt(1.0)));
                 tab.fit_width_viewport = avail_w;
                 tab.fit_width_page_width = pw;
                 tab.fit_width_ppp = ppp;
@@ -1127,7 +1145,7 @@ impl SmartPdfApp {
     // ---- 快捷键 ----
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.annotations.dialog_open() {
+        if self.show_settings || self.annotations.dialog_open() {
             return;
         }
         // ---- 演示模式快捷键 ----
@@ -1249,8 +1267,37 @@ impl SmartPdfApp {
 
     // ---- 系统菜单命令处理 ----
 
+    /// 打印与打印预览共用的准备流程：取活动标签、调用对应入口、统一记录状态。
+    fn prepare_print(&mut self, ctx: &egui::Context, preview: bool) {
+        let (none_msg, busy_msg, fail_msg) = if preview {
+            ("没有可预览的文档", "正在准备打印预览…", "打印预览失败")
+        } else {
+            ("没有可打印的文档", "正在准备打印…", "打印失败")
+        };
+        let Some(i) = self.active_idx() else {
+            self.set_status(none_msg.to_owned());
+            return;
+        };
+        let result = if preview {
+            crate::printing::print_preview(&self.tabs[i], ctx)
+        } else {
+            crate::printing::print_tab(&self.tabs[i], ctx)
+        };
+        match result {
+            Ok(()) => self.set_status(busy_msg.to_owned()),
+            Err(e) => {
+                log::error!("{fail_msg}：{e}");
+                self.set_status(format!("{fail_msg}：{e}"));
+            }
+        }
+    }
+
     fn poll_sys_commands(&mut self, ctx: &egui::Context) {
+        let modal = self.show_settings || self.annotations.dialog_open();
         for cmd in crate::sysmenu::take() {
+            if defer_sys_command(&cmd, modal) {
+                continue;
+            }
             match cmd {
                 crate::sysmenu::SysCmd::Open => self.pick_and_open(),
                 crate::sysmenu::SysCmd::OpenFiles(paths) => {
@@ -1258,32 +1305,8 @@ impl SmartPdfApp {
                         self.open_path(std::path::Path::new(&p));
                     }
                 }
-                crate::sysmenu::SysCmd::Print => {
-                    let Some(i) = self.active_idx() else {
-                        self.set_status("没有可打印的文档".to_string());
-                        continue;
-                    };
-                    match crate::printing::print_tab(&self.tabs[i], ctx) {
-                        Ok(()) => self.set_status("正在准备打印…".to_string()),
-                        Err(e) => {
-                            log::error!("打印失败：{e}");
-                            self.set_status(format!("打印失败：{e}"));
-                        }
-                    }
-                }
-                crate::sysmenu::SysCmd::PrintPreview => {
-                    let Some(i) = self.active_idx() else {
-                        self.set_status("没有可预览的文档".to_string());
-                        continue;
-                    };
-                    match crate::printing::print_preview(&self.tabs[i], ctx) {
-                        Ok(()) => self.set_status("正在准备打印预览…".to_string()),
-                        Err(e) => {
-                            log::error!("打印预览失败：{e}");
-                            self.set_status(format!("打印预览失败：{e}"));
-                        }
-                    }
-                }
+                crate::sysmenu::SysCmd::Print => self.prepare_print(ctx, false),
+                crate::sysmenu::SysCmd::PrintPreview => self.prepare_print(ctx, true),
                 crate::sysmenu::SysCmd::Close => self.close_active(),
                 crate::sysmenu::SysCmd::Quit => self.request_quit(ctx),
                 crate::sysmenu::SysCmd::ToggleAnnotations => self.toggle_annotations(ctx),
@@ -1539,7 +1562,7 @@ impl eframe::App for SmartPdfApp {
         // 双击标题栏空白处放大（egui 无左键双击 API，这里手动检测 500ms 内两次左键按下）。
         // 只认左键：右键用于上下文菜单，避免右键双击误触发缩放。
         let now = ctx.input(|i| i.time);
-        let clicked = ctx.input(|i| i.pointer.pressed(PointerButton::Primary));
+        let clicked = ctx.input(|i| i.pointer.button_pressed(PointerButton::Primary));
         let click_pos = ctx.input(|i| i.pointer.interact_pos());
         if clicked {
             if let Some(p) = click_pos {
@@ -1592,6 +1615,33 @@ impl eframe::App for SmartPdfApp {
     }
 }
 
+/// 读取并校验字体，可渲染则装为界面字体并置于 Proportional 首位。
+/// `success_log` 为成功时打印的日志前缀；失败时统一告警。
+fn try_install_ui_font(fonts: &mut FontDefinitions, path: &str, success_log: &str) -> bool {
+    match std::fs::read(path) {
+        Ok(bytes) if font_is_renderable(&bytes) => {
+            fonts
+                .font_data
+                .insert("ui".into(), Arc::new(FontData::from_owned(bytes)));
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "ui".into());
+            log::info!("{success_log}：{path}");
+            true
+        }
+        Ok(_) => {
+            log::warn!("字体无法渲染，忽略：{path}");
+            false
+        }
+        Err(e) => {
+            log::warn!("无法读取字体 {path}：{e}");
+            false
+        }
+    }
+}
+
 /// 加载界面字体：优先使用用户选择的字体（`font_path`），否则用系统 CJK 字体兜底。
 ///
 /// 选择的字体经 [`font_is_renderable`] 校验可渲染后才会应用，避免所选字体（如系统保留
@@ -1603,41 +1653,12 @@ fn setup_cjk_fonts(ctx: &egui::Context, font_path: Option<&str>) {
     // 均经 font_is_renderable 校验，避免所选字体无法渲染导致整个界面文字消失。
     let mut applied = false;
     if let Some(path) = font_path {
-        if let Ok(bytes) = std::fs::read(path) {
-            if font_is_renderable(&bytes) {
-                fonts
-                    .font_data
-                    .insert("ui".into(), Arc::new(FontData::from_owned(bytes)));
-                fonts
-                    .families
-                    .entry(egui::FontFamily::Proportional)
-                    .or_default()
-                    .insert(0, "ui".into());
-                log::info!("已应用界面字体：{path}");
-                applied = true;
-            } else {
-                log::warn!("所选字体无法渲染，忽略：{path}");
-            }
-        }
+        applied = try_install_ui_font(&mut fonts, path, "已应用界面字体");
     }
     if !applied {
         // 默认：macOS 自带的苹方（PingFang.ttc），运行时从系统读取，不内嵌
         if let Some(path) = find_system_pingfang() {
-            if let Ok(bytes) = std::fs::read(&path) {
-                if font_is_renderable(&bytes) {
-                    fonts
-                        .font_data
-                        .insert("ui".into(), Arc::new(FontData::from_owned(bytes)));
-                    fonts
-                        .families
-                        .entry(egui::FontFamily::Proportional)
-                        .or_default()
-                        .insert(0, "ui".into());
-                    log::info!("已应用系统苹方字体：{path}");
-                } else {
-                    log::warn!("系统苹方无法渲染，跳过：{path}");
-                }
-            }
+            try_install_ui_font(&mut fonts, &path, "已应用系统苹方字体");
         } else {
             log::warn!("未找到系统苹方字体，使用系统 CJK 兜底");
         }
@@ -1823,7 +1844,7 @@ impl SmartPdfApp {
                                 self.settings_pending = Some(None);
                             }
                             // 各系统字体
-                            for (name, path) in &fonts {
+                            for (name, path) in fonts.iter() {
                                 let selected = display.as_deref() == Some(path.as_str());
                                 if ui.selectable_label(selected, name).clicked() {
                                     self.settings_pending = Some(Some(path.clone()));
@@ -1949,8 +1970,8 @@ fn save_font_config(path: Option<&str>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        cumulative_page_offsets, family_path, find_system_pingfang, font_is_renderable,
-        list_system_fonts, page_at_offset, visible_page_range,
+        cumulative_page_offsets, defer_sys_command, family_path, find_system_pingfang,
+        font_is_renderable, list_system_fonts, page_at_offset, visible_page_range,
     };
 
     fn reader_frame(app: &mut super::SmartPdfApp, ctx: &egui::Context, time: f64) {
@@ -2107,6 +2128,44 @@ mod tests {
             reader_frame(&mut app, &ctx, n as f64);
             assert_eq!(app.tabs[0].page, 0);
         }
+    }
+
+    #[test]
+    fn modal_state_defers_background_system_commands() {
+        use crate::sysmenu::SysCmd;
+        for cmd in [
+            SysCmd::Open,
+            SysCmd::Close,
+            SysCmd::Print,
+            SysCmd::Presentation,
+            SysCmd::Next,
+            SysCmd::ToggleAnnotations,
+        ] {
+            assert!(defer_sys_command(&cmd, true), "{cmd:?} 应在模态窗口下忽略");
+            assert!(!defer_sys_command(&cmd, false), "{cmd:?} 正常状态应生效");
+        }
+        // 设置窗口仍可通过菜单再次打开；退出也不应被模态窗口卡死。
+        assert!(!defer_sys_command(&SysCmd::Settings, true));
+        assert!(!defer_sys_command(&SysCmd::Quit, true));
+    }
+
+    #[test]
+    fn changing_view_mode_preserves_pdf_text_selection() {
+        use crate::text_selection::TextSelection;
+
+        let (mut app, ctx) = reader_with_pdf();
+        reader_frame(&mut app, &ctx, 0.0);
+        let selection = TextSelection {
+            page: 0,
+            text: "留存选区".into(),
+            quads: vec![[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]],
+        };
+        app.annotations
+            .restore_pdf_text_state(Some(selection.clone()), None);
+        app.set_view_mode(super::ViewMode::Single);
+        let (restored, pending) = app.annotations.take_pdf_text_state();
+        assert_eq!(restored, Some(selection));
+        assert!(pending.is_none());
     }
 
     #[test]

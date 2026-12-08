@@ -374,20 +374,7 @@ unsafe extern "C-unwind" fn application_open_files(
 /// `application:openFile:` 的返回值须如实反映是否接受，否则 LaunchServices
 /// 会认为交付成功而不再尝试其它处理器或回退路径。
 fn deliverable_path(text: &str) -> bool {
-    if text.is_empty() {
-        return false;
-    }
-    let path = std::path::Path::new(text);
-    if !path.is_file() {
-        return false;
-    }
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            crate::document::SUPPORTED_EXTENSIONS
-                .iter()
-                .any(|supported| ext.eq_ignore_ascii_case(supported))
-        })
+    !text.is_empty() && crate::document::is_supported_file(std::path::Path::new(text))
 }
 
 /// 兼容系统回退到单文件 selector 的情况；返回 YES 表示已接受。
@@ -674,6 +661,147 @@ pub fn zoom_key_window() {
 }
 
 /// 安装系统菜单栏（在 egui 应用启动后调用一次，主线程）。
+/// 菜单项定义。用数据表描述整个菜单栏，避免逐条 addItem 样板。
+enum MenuEntry {
+    /// 普通动作项：`Some(target)` 表示由本应用处理，`None` 走 AppKit 响应链。
+    Action {
+        title: &'static str,
+        selector: &'static str,
+        key: &'static str,
+        app_action: bool,
+    },
+    /// 带修饰键的动作项。
+    Mods {
+        title: &'static str,
+        selector: &'static str,
+        key: &'static str,
+        app_action: bool,
+        mods: NSEventModifierFlags,
+    },
+    /// 带 tag 的动作项（缩放百分比）。
+    Tagged {
+        title: String,
+        selector: &'static str,
+        key: &'static str,
+        tag: isize,
+    },
+    Separator,
+}
+
+const COMMAND: NSEventModifierFlags = NSEventModifierFlags::Command;
+const COMMAND_SHIFT: NSEventModifierFlags =
+    NSEventModifierFlags::Command.union(NSEventModifierFlags::Shift);
+const COMMAND_OPTION: NSEventModifierFlags =
+    NSEventModifierFlags::Command.union(NSEventModifierFlags::Option);
+
+/// 整个菜单栏的静态定义。顺序即显示顺序。
+fn menu_definitions() -> Vec<(&'static str, Vec<MenuEntry>)> {
+    use MenuEntry::*;
+    // 批注撤销/重做的键盘事件由 egui 处理，使文本框保留自身的编辑历史。
+    // 演示：⌘↩ 从当前页；⇧⌘↩ 从头开始（Return 键的 keyEquivalent 是 "\r"）。
+    vec![
+        (
+            "SmartPDF Pro",
+            vec![
+                Action { title: "关于 SmartPDF Pro", selector: "orderFrontStandardAboutPanel:", key: "", app_action: false },
+                Action { title: "字体设置…", selector: "openSettings:", key: ",", app_action: true },
+                Separator,
+                // 系统隐藏动作走 AppKit 响应链；退出先交给阅读器检查未保存的批注。
+                Action { title: "隐藏 SmartPDF Pro", selector: "hide:", key: "h", app_action: false },
+                Mods { title: "隐藏其他", selector: "hideOtherApplications:", key: "h", app_action: false, mods: COMMAND_OPTION },
+                Action { title: "全部显示", selector: "unhideAllApplications:", key: "", app_action: false },
+                Separator,
+                Action { title: "退出 SmartPDF Pro", selector: "quitApplication:", key: "q", app_action: true },
+            ],
+        ),
+        (
+            "文件",
+            vec![
+                Action { title: "打开…", selector: "openDocument:", key: "o", app_action: true },
+                Mods { title: "另存为 PDF 副本…", selector: "saveAnnotatedPdf:", key: "s", app_action: true, mods: COMMAND_SHIFT },
+                Action { title: "打印…", selector: "printDocument:", key: "p", app_action: true },
+                Mods { title: "打印预览…", selector: "printPreviewDocument:", key: "p", app_action: true, mods: COMMAND_OPTION },
+                Action { title: "关闭", selector: "closeDocument:", key: "w", app_action: true },
+                Separator,
+                Action { title: "退出", selector: "quitApplication:", key: "", app_action: true },
+            ],
+        ),
+        (
+            "批注",
+            vec![
+                Action { title: "批注列表", selector: "toggleAnnotations:", key: "", app_action: true },
+                Action { title: "添加便笺", selector: "addAnnotationNote:", key: "", app_action: true },
+                Action { title: "绘制矩形框", selector: "addAnnotationRectangle:", key: "", app_action: true },
+                Action { title: "选择文字", selector: "selectPdfText:", key: "", app_action: true },
+                Action { title: "高亮文字", selector: "addAnnotationHighlight:", key: "", app_action: true },
+                Action { title: "添加下划线", selector: "addAnnotationUnderline:", key: "", app_action: true },
+                Action { title: "添加删除线", selector: "addAnnotationStrikeOut:", key: "", app_action: true },
+                Action { title: "自由画笔", selector: "addAnnotationInk:", key: "", app_action: true },
+                Action { title: "添加文本框", selector: "addAnnotationFreeText:", key: "", app_action: true },
+                Separator,
+                Action { title: "导入 Skim 批注…", selector: "importSkimNotes:", key: "", app_action: true },
+                Action { title: "撤销批注操作", selector: "undoAnnotation:", key: "", app_action: true },
+                Action { title: "重做批注操作", selector: "redoAnnotation:", key: "", app_action: true },
+            ],
+        ),
+        (
+            "页面",
+            vec![Action { title: "管理页面…", selector: "togglePageEditor:", key: "", app_action: true }],
+        ),
+        (
+            "视图",
+            vec![
+                Action { title: "单页", selector: "singlePageView:", key: "", app_action: true },
+                Action { title: "连续显示页面", selector: "continuousView:", key: "", app_action: true },
+                Separator,
+                Action { title: "统一页宽", selector: "toggleFitWidth:", key: "", app_action: true },
+                Separator,
+                Mods { title: "从当前页开始放映  ⌘↩", selector: "startPresentation:", key: "\r", app_action: true, mods: COMMAND },
+                Mods { title: "从头开始放映  ⇧⌘↩", selector: "startPresentationFromBeginning:", key: "\r", app_action: true, mods: COMMAND_SHIFT },
+            ],
+        ),
+        (
+            "前往",
+            vec![
+                Action { title: "下一页", selector: "nextPage:", key: "", app_action: true },
+                Action { title: "上一页", selector: "prevPage:", key: "", app_action: true },
+                Separator,
+                Action { title: "首页", selector: "firstPage:", key: "", app_action: true },
+                Action { title: "末页", selector: "lastPage:", key: "", app_action: true },
+            ],
+        ),
+        (
+            "缩放",
+            vec![
+                Action { title: "适应宽度", selector: "toggleFitWidth:", key: "", app_action: true },
+                Action { title: "实际大小", selector: "zoomReset:", key: "0", app_action: true },
+                Separator,
+                Action { title: "放大", selector: "zoomIn:", key: "+", app_action: true },
+                Action { title: "缩小", selector: "zoomOut:", key: "-", app_action: true },
+                Separator,
+            ]
+            .into_iter()
+            .chain([200isize, 150, 125, 100, 75, 50].map(|pct| Tagged {
+                title: format!("{pct}%"),
+                selector: "zoomToPercent:",
+                key: "",
+                tag: pct,
+            }))
+            .collect(),
+        ),
+        (
+            // 标准 macOS 窗口管理动作走响应链落到 key window，由 AppKit 处理。
+            "窗口",
+            vec![
+                Action { title: "最小化", selector: "performMiniaturize:", key: "m", app_action: false },
+                Mods { title: "最小化并缩放", selector: "performMiniaturize:", key: "m", app_action: false, mods: COMMAND_OPTION },
+                Action { title: "缩放", selector: "performZoom:", key: "", app_action: false },
+                Action { title: "全部置于前层", selector: "arrangeInFront:", key: "", app_action: false },
+            ],
+        ),
+    ]
+}
+
 pub fn install() {
     let mtm = unsafe { MainThreadMarker::new_unchecked() };
     let target = MenuTarget::new();
@@ -682,193 +810,34 @@ pub fn install() {
     // Finder 文件打开入口已在 main() 中扩展到 winit 的 delegate 上。
     let menu_bar = NSMenu::new(mtm);
 
-    // 应用菜单（关于 / 设置 / 退出）
-    let app_menu = NSMenu::new(mtm);
-    app_menu.addItem(&menu_item(
-        mtm,
-        None,
-        "关于 SmartPDF Pro",
-        "orderFrontStandardAboutPanel:",
-        "",
-    ));
-    app_menu.addItem(&menu_item(mtm, Some(&target), "字体设置…", "openSettings:", ","));
-    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    // 系统隐藏动作走 AppKit 响应链。退出先交给阅读器检查未保存的批注。
-    app_menu.addItem(&menu_item(mtm, None, "隐藏 SmartPDF Pro", "hide:", "h"));
-    app_menu.addItem(&menu_item_mods(
-        mtm,
-        None,
-        "隐藏其他",
-        "hideOtherApplications:",
-        "h",
-        NSEventModifierFlags::Command | NSEventModifierFlags::Option,
-    ));
-    app_menu.addItem(&menu_item(mtm, None, "全部显示", "unhideAllApplications:", ""));
-    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    app_menu.addItem(&menu_item(
-        mtm,
-        Some(&target),
-        "退出 SmartPDF Pro",
-        "quitApplication:",
-        "q",
-    ));
-    menu_bar.addItem(&top_menu(mtm, "SmartPDF Pro", &app_menu));
-
-    // 文件
-    let file_menu = NSMenu::new(mtm);
-    file_menu.addItem(&menu_item(mtm, Some(&target), "打开…", "openDocument:", "o"));
-    file_menu.addItem(&menu_item_mods(
-        mtm,
-        Some(&target),
-        "另存为 PDF 副本…",
-        "saveAnnotatedPdf:",
-        "s",
-        NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
-    ));
-    file_menu.addItem(&menu_item(mtm, Some(&target), "打印…", "printDocument:", "p"));
-    file_menu.addItem(&menu_item_mods(
-        mtm,
-        Some(&target),
-        "打印预览…",
-        "printPreviewDocument:",
-        "p",
-        NSEventModifierFlags::Command | NSEventModifierFlags::Option,
-    ));
-    file_menu.addItem(&menu_item(mtm, Some(&target), "关闭", "closeDocument:", "w"));
-    file_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    file_menu.addItem(&menu_item(
-        mtm,
-        Some(&target),
-        "退出",
-        "quitApplication:",
-        "",
-    ));
-    menu_bar.addItem(&top_menu(mtm, "文件", &file_menu));
-
-    // 批注撤销/重做的键盘事件由 egui 处理，使文本框保留自身的编辑历史。
-    let annotation_menu = NSMenu::new(mtm);
-    for (title, selector) in [
-        ("批注列表", "toggleAnnotations:"),
-        ("添加便笺", "addAnnotationNote:"),
-        ("绘制矩形框", "addAnnotationRectangle:"),
-        ("选择文字", "selectPdfText:"),
-        ("高亮文字", "addAnnotationHighlight:"),
-        ("添加下划线", "addAnnotationUnderline:"),
-        ("添加删除线", "addAnnotationStrikeOut:"),
-        ("自由画笔", "addAnnotationInk:"),
-        ("添加文本框", "addAnnotationFreeText:"),
-    ] {
-        annotation_menu.addItem(&menu_item(mtm, Some(&target), title, selector, ""));
+    for (title, entries) in menu_definitions() {
+        let menu = NSMenu::new(mtm);
+        for entry in entries {
+            let item = match entry {
+                MenuEntry::Action { title, selector, key, app_action } => menu_item(
+                    mtm,
+                    app_action.then_some(&target),
+                    title,
+                    selector,
+                    key,
+                ),
+                MenuEntry::Mods { title, selector, key, app_action, mods } => menu_item_mods(
+                    mtm,
+                    app_action.then_some(&target),
+                    title,
+                    selector,
+                    key,
+                    mods,
+                ),
+                MenuEntry::Tagged { title, selector, key, tag } => {
+                    menu_item_tag(mtm, Some(&target), &title, selector, key, tag)
+                }
+                MenuEntry::Separator => NSMenuItem::separatorItem(mtm),
+            };
+            menu.addItem(&item);
+        }
+        menu_bar.addItem(&top_menu(mtm, title, &menu));
     }
-    annotation_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    annotation_menu.addItem(&menu_item(
-        mtm,
-        Some(&target),
-        "导入 Skim 批注…",
-        "importSkimNotes:",
-        "",
-    ));
-    annotation_menu.addItem(&menu_item(
-        mtm,
-        Some(&target),
-        "撤销批注操作",
-        "undoAnnotation:",
-        "",
-    ));
-    annotation_menu.addItem(&menu_item(
-        mtm,
-        Some(&target),
-        "重做批注操作",
-        "redoAnnotation:",
-        "",
-    ));
-    menu_bar.addItem(&top_menu(mtm, "批注", &annotation_menu));
-
-    let page_menu = NSMenu::new(mtm);
-    page_menu.addItem(&menu_item(
-        mtm,
-        Some(&target),
-        "管理页面…",
-        "togglePageEditor:",
-        "",
-    ));
-    menu_bar.addItem(&top_menu(mtm, "页面", &page_menu));
-
-    // 视图
-    let view_menu = NSMenu::new(mtm);
-    view_menu.addItem(&menu_item(mtm, Some(&target), "单页", "singlePageView:", ""));
-    view_menu.addItem(&menu_item(mtm, Some(&target), "连续显示页面", "continuousView:", ""));
-    view_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    view_menu.addItem(&menu_item(mtm, Some(&target), "统一页宽", "toggleFitWidth:", ""));
-    view_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    // 演示：⌘↩ 从当前页；⇧⌘↩ 从头开始（Return 键的 keyEquivalent 是 "\r"）
-    view_menu.addItem(&menu_item_mods(
-        mtm,
-        Some(&target),
-        "从当前页开始放映  ⌘↩",
-        "startPresentation:",
-        "\r",
-        NSEventModifierFlags::Command,
-    ));
-    view_menu.addItem(&menu_item_mods(
-        mtm,
-        Some(&target),
-        "从头开始放映  ⇧⌘↩",
-        "startPresentationFromBeginning:",
-        "\r",
-        NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
-    ));
-    menu_bar.addItem(&top_menu(mtm, "视图", &view_menu));
-
-    // 前往
-    let goto_menu = NSMenu::new(mtm);
-    goto_menu.addItem(&menu_item(mtm, Some(&target), "下一页", "nextPage:", ""));
-    goto_menu.addItem(&menu_item(mtm, Some(&target), "上一页", "prevPage:", ""));
-    goto_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    goto_menu.addItem(&menu_item(mtm, Some(&target), "首页", "firstPage:", ""));
-    goto_menu.addItem(&menu_item(mtm, Some(&target), "末页", "lastPage:", ""));
-    menu_bar.addItem(&top_menu(mtm, "前往", &goto_menu));
-
-    // 缩放
-    let zoom_menu = NSMenu::new(mtm);
-    zoom_menu.addItem(&menu_item(mtm, Some(&target), "适应宽度", "toggleFitWidth:", ""));
-    zoom_menu.addItem(&menu_item(mtm, Some(&target), "实际大小", "zoomReset:", "0"));
-    zoom_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    zoom_menu.addItem(&menu_item(mtm, Some(&target), "放大", "zoomIn:", "+"));
-    zoom_menu.addItem(&menu_item(mtm, Some(&target), "缩小", "zoomOut:", "-"));
-    zoom_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    for pct in [200isize, 150, 125, 100, 75, 50] {
-        zoom_menu.addItem(&menu_item_tag(
-            mtm,
-            Some(&target),
-            &format!("{pct}%"),
-            "zoomToPercent:",
-            "",
-            pct,
-        ));
-    }
-    menu_bar.addItem(&top_menu(mtm, "缩放", &zoom_menu));
-
-    // 窗口（标准 macOS 窗口管理动作：最小化 ⌘M 等，走响应链落到 key window，由 AppKit 处理）
-    let window_menu = NSMenu::new(mtm);
-    window_menu.addItem(&menu_item(
-        mtm,
-        None,
-        "最小化",
-        "performMiniaturize:",
-        "m",
-    ));
-    window_menu.addItem(&menu_item_mods(
-        mtm,
-        None,
-        "最小化并缩放",
-        "performMiniaturize:",
-        "m",
-        NSEventModifierFlags::Command | NSEventModifierFlags::Option,
-    ));
-    window_menu.addItem(&menu_item(mtm, None, "缩放", "performZoom:", ""));
-    window_menu.addItem(&menu_item(mtm, None, "全部置于前层", "arrangeInFront:", ""));
-    menu_bar.addItem(&top_menu(mtm, "窗口", &window_menu));
 
     app.setMainMenu(Some(&menu_bar));
 }

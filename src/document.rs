@@ -16,10 +16,22 @@ use ofd_core::{LoadedDocument, OfdPackage, OfdReader, StBox};
 pub const SCREEN_DPI: f32 = 96.0;
 /// PDF 等文档使用的点（pt）与英寸换算：1in = 72pt。
 pub const PDF_PT_PER_INCH: f32 = 72.0;
+/// 页尺寸无效时使用的 A4 兜底尺寸（pt）。
+const FALLBACK_PAGE_WIDTH_PT: f32 = 612.0;
+const FALLBACK_PAGE_HEIGHT_PT: f32 = 792.0;
 
 /// 缩放换算：逻辑缩放 1.0 => 屏幕上 1.333 px/pt。
 pub fn scale_px_per_pt(zoom: f32) -> f32 {
     zoom * SCREEN_DPI / PDF_PT_PER_INCH
+}
+
+/// 只接受有限且为正的页尺寸，防止畸形 MediaBox 污染布局与渲染预算。
+pub(crate) fn finite_page_size(width: f32, height: f32) -> (f32, f32) {
+    if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
+        (width, height)
+    } else {
+        (FALLBACK_PAGE_WIDTH_PT, FALLBACK_PAGE_HEIGHT_PT)
+    }
 }
 
 pub(crate) fn clamp_render_scale(
@@ -29,11 +41,13 @@ pub(crate) fn clamp_render_scale(
     max_side: usize,
     max_pixels: u64,
 ) -> f32 {
+    let (width_pt, height_pt) = finite_page_size(width_pt, height_pt);
     let width = f64::from(width_pt.abs());
     let height = f64::from(height_pt.abs());
     let longest = width.max(height);
+    // 兜底尺寸已保证有限且为正；这里的防御分支在正常流程不会走到。
     if longest <= 0.0 || !longest.is_finite() {
-        return requested;
+        return if requested.is_finite() { requested } else { 1.0 };
     }
 
     // MuPDF rounds the page's pixel bounds. Leave a pixel at either edge.
@@ -174,7 +188,7 @@ impl Document {
         for i in 0..page_count {
             let page = inner.load_page(i as i32).map_err(|e| e.to_string())?;
             let bounds = page.bounds().map_err(|e| e.to_string())?;
-            page_sizes.push((bounds.width(), bounds.height()));
+            page_sizes.push(finite_page_size(bounds.width(), bounds.height()));
         }
 
         Ok(Self {
@@ -353,6 +367,20 @@ fn render_ofd_page(ofd: &OfdDoc, page_idx: usize, scale: f32) -> Result<Rendered
     })
 }
 
+/// 路径是否是可打开的文档：存在且扩展名受支持。
+/// 供 argv 过滤（main.rs）与 Apple Event 交付判断（sysmenu.rs）共用。
+pub fn is_supported_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                SUPPORTED_EXTENSIONS
+                    .iter()
+                    .any(|supported| ext.eq_ignore_ascii_case(supported))
+            })
+}
+
 /// 判断路径是否为 OFD 文档（按扩展名路由到 ofd-core，其余交给 MuPDF）。
 fn is_ofd(path: &Path) -> bool {
     path.extension()
@@ -370,6 +398,33 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finite_page_size_rejects_non_finite_and_non_positive_dimensions() {
+        assert_eq!(finite_page_size(612.0, 792.0), (612.0, 792.0));
+        for (width, height) in [
+            (f32::NAN, 792.0),
+            (612.0, f32::INFINITY),
+            (f32::NEG_INFINITY, 792.0),
+            (0.0, 792.0),
+            (612.0, -1.0),
+        ] {
+            assert_eq!(
+                finite_page_size(width, height),
+                (FALLBACK_PAGE_WIDTH_PT, FALLBACK_PAGE_HEIGHT_PT)
+            );
+        }
+    }
+
+    #[test]
+    fn non_finite_page_size_still_respects_render_budget() {
+        // 与 tab::RenderLayer::Document::max_page_pixels() 一致。
+        let max_pixels = 20_000_000 / 4;
+        let scale = clamp_render_scale(f32::NAN, f32::INFINITY, 10.0, 8192, max_pixels);
+        assert!(scale.is_finite() && scale > 0.0);
+        assert!(scale <= 8190.0 / 792.0);
+        assert!((612.0 * scale).ceil() as u64 * (792.0 * scale).ceil() as u64 <= max_pixels);
+    }
 
     #[test]
     fn composites_premultiplied_channels_on_white_without_multiplying_twice() {

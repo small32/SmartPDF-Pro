@@ -1404,7 +1404,8 @@ mod tests {
         let imported = PdfDocument::from_bytes(&snapshot(&tab)).unwrap();
         let page = imported.load_pdf_page(0).unwrap();
         let annotations: Vec<_> = page.annotations().collect();
-        assert_eq!(annotations.len(), 3);
+        // 无标题且无正文的 Square 被新规则跳过，只剩两条有内容的便笺。
+        assert_eq!(annotations.len(), 2);
         assert!(
             annotations
                 .iter()
@@ -1418,7 +1419,7 @@ mod tests {
         tab.poll_annotation_updates();
         assert_eq!(
             tab.take_annotation_message().unwrap().unwrap(),
-            "已导入 3 条 Skim 批注，跳过 1 条。1 条便笺的正文未能读取"
+            "已导入 2 条 Skim 批注，跳过 2 条。1 条便笺的正文未能读取"
         );
         assert!(tab.annotation_state().unwrap().dirty);
 

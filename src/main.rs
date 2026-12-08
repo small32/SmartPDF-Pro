@@ -25,16 +25,7 @@ fn main() {
     let files: Vec<PathBuf> = std::env::args_os()
         .skip(1)
         .map(PathBuf::from)
-        .filter(|p| {
-            if !p.is_file() {
-                return false;
-            }
-            p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                crate::document::SUPPORTED_EXTENSIONS
-                    .iter()
-                    .any(|ext| e.eq_ignore_ascii_case(ext))
-            })
-        })
+        .filter(|p| crate::document::is_supported_file(p))
         .collect();
 
     let native_options = eframe::NativeOptions {

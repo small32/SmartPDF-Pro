@@ -438,6 +438,7 @@ mod tests {
             ("type", string("Ink")),
             ("pageIndex", Value::Integer(0.into())),
             ("bounds", string("{{50, -20}, {80, 40}}")),
+            ("contents", string("手写笔迹")),
             (
                 "pointLists",
                 Value::Array(vec![

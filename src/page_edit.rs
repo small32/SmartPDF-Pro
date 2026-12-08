@@ -32,9 +32,13 @@ fn edit_pages(doc: &mut PdfDocument, operation: PageEdit) -> Result<(), Error> {
             let angle = if clockwise { 90 } else { -90 };
             for page in pages {
                 let mut page = doc.load_pdf_page(page as i32)?;
-                // Use MuPDF's normalization for inherited or malformed rotation values.
-                let existing = page.rotation()?.rem_euclid(360);
-                let normalized = ((existing + 45) / 90) * 90;
+                // /Rotate 合法值必须是 90 的倍数；畸形值按 0 处理，不能吸附到最近的 90°。
+                let existing = page.rotation()?;
+                let normalized = if existing % 90 == 0 {
+                    existing.rem_euclid(360)
+                } else {
+                    0
+                };
                 page.set_rotation((normalized + angle).rem_euclid(360))?;
             }
         }
@@ -237,8 +241,39 @@ fn copy_pages(
             destination: dest_page,
         });
     }
+    // 先为本次复制的所有批注预留目标对象，Popup/Parent/IRT 才能跨页互指。
+    let mut annotation_refs = HashMap::new();
+    for page in &copies {
+        let Some(source_annotations) = page.source.get_dict("Annots")? else {
+            continue;
+        };
+        if !source_annotations.is_array()? {
+            continue;
+        }
+        for source_annotation in source_annotations.array_iter()? {
+            let source_annotation = source_annotation?;
+            if !source_annotation.is_dict()? {
+                continue;
+            }
+            if name_is(source_annotation.get_dict("Subtype")?.as_ref(), b"Widget")? {
+                continue;
+            }
+            let xref = source_annotation.as_indirect()?;
+            if xref > 0 && !annotation_refs.contains_key(&xref) {
+                let raw = destination.new_dict()?;
+                annotation_refs.insert(xref, destination.add_object(&raw)?);
+            }
+        }
+    }
     for page in copies {
-        copy_annotations(destination, source, &mut graft, &copied_pages, page)?;
+        copy_annotations(
+            destination,
+            source,
+            &mut graft,
+            &copied_pages,
+            &annotation_refs,
+            page,
+        )?;
     }
     copy_optional_content(destination, source, &mut graft)?;
     Ok(())
@@ -249,6 +284,7 @@ fn copy_annotations(
     source: &PdfDocument,
     graft: &mut PdfGraftMap,
     pages: &HashMap<i32, PdfObject>,
+    annotation_refs: &HashMap<i32, PdfObject>,
     mut page: PageCopy,
 ) -> Result<(), Error> {
     let Some(source_annotations) = page.source.get_dict("Annots")? else {
@@ -257,7 +293,6 @@ fn copy_annotations(
     if !source_annotations.is_array()? {
         return Ok(());
     }
-    let mut copied_refs = HashMap::new();
     let mut copies = Vec::new();
     let mut annotations = destination.new_array()?;
     for source_annotation in source_annotations.array_iter()? {
@@ -273,12 +308,15 @@ fn copy_annotations(
             }
             continue;
         }
-        let raw = destination.new_dict()?;
-        let reference = destination.add_object(&raw)?;
         let xref = source_annotation.as_indirect()?;
-        if xref > 0 {
-            copied_refs.insert(xref, reference.clone());
-        }
+        let reference = if xref > 0 {
+            annotation_refs
+                .get(&xref)
+                .cloned()
+                .unwrap_or(destination.add_object(&destination.new_dict()?)?)
+        } else {
+            destination.add_object(&destination.new_dict()?)?
+        };
         annotations.array_push(reference.clone())?;
         copies.push((source_annotation, reference));
     }
@@ -288,7 +326,14 @@ fn copy_annotations(
             let (key, value) = field?;
             let replacement = match key.as_name()?.as_slice() {
                 b"P" => continue,
-                b"Popup" | b"Parent" | b"IRT" => copied_refs.get(&value.as_indirect()?).cloned(),
+                b"Popup" | b"Parent" | b"IRT" => {
+                    let target = value.as_indirect()?;
+                    if target > 0 {
+                        annotation_refs.get(&target).cloned()
+                    } else {
+                        None
+                    }
+                }
                 b"Dest" => copy_destination(destination, source, graft, pages, &value)?,
                 b"A" => copy_action(destination, source, graft, pages, &value)?,
                 _ => Some(graft.graft_object(&value)?),
@@ -709,6 +754,32 @@ mod tests {
     }
 
     #[test]
+    fn malformed_page_rotation_is_treated_as_zero() {
+        let mut doc = document(&[100.0]);
+        doc.find_page(0)
+            .unwrap()
+            .dict_put("Rotate", doc.new_int(60).unwrap())
+            .unwrap();
+        apply_page_edit(
+            &mut doc,
+            PageEdit::Rotate {
+                pages: vec![0],
+                clockwise: true,
+            },
+        )
+        .unwrap();
+        let rotation = doc
+            .find_page(0)
+            .unwrap()
+            .get_dict("Rotate")
+            .unwrap()
+            .unwrap()
+            .as_int()
+            .unwrap();
+        assert_eq!(rotation, 90);
+    }
+
+    #[test]
     fn reorder_and_delete_keep_page_objects_and_validate_selections() {
         let mut doc = document(&[100.0, 110.0, 120.0, 130.0]);
         let original = doc.find_page(3).unwrap().as_indirect().unwrap();
@@ -735,6 +806,79 @@ mod tests {
         assert!(apply_page_edit(&mut doc, PageEdit::Delete { pages: vec![0, 1] }).is_err());
         assert_eq!(doc.find_page(0).unwrap().as_indirect().unwrap(), original);
         assert_eq!(widths(&round_trip(&doc)), [130.0, 100.0]);
+    }
+
+    /// 手工构造两页 PDF：批注引用必须是真正的间接引用，才能覆盖跨页映射。
+    fn cross_page_pdf() -> Vec<u8> {
+        use std::io::Write;
+
+        let objects: [&[u8]; 6] = [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 200] /Annots [5 0 R] >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 200] /Annots [6 0 R] >>",
+            b"<< /Type /Annot /Subtype /Text /Rect [5 5 25 25] /Contents (cross) /Popup 6 0 R >>",
+            b"<< /Type /Annot /Subtype /Popup /Rect [0 0 10 10] /Parent 5 0 R >>",
+        ];
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"%PDF-1.7\n");
+        let mut offsets = vec![0usize];
+        for (index, object) in objects.iter().enumerate() {
+            offsets.push(bytes.len());
+            writeln!(&mut bytes, "{} 0 obj", index + 1).unwrap();
+            bytes.extend_from_slice(object);
+            bytes.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = bytes.len();
+        writeln!(&mut bytes, "xref\n0 {}", objects.len() + 1).unwrap();
+        bytes.extend_from_slice(b"0000000000 65535 f \n");
+        for offset in offsets.iter().skip(1) {
+            writeln!(&mut bytes, "{offset:010} 00000 n ").unwrap();
+        }
+        write!(
+            &mut bytes,
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn copied_annotations_keep_cross_page_popup_and_parent_links() {
+        let source = PdfDocument::from_bytes(&cross_page_pdf()).unwrap();
+        let extracted = PdfDocument::from_bytes(&extract_pages(&source, &[0, 1]).unwrap()).unwrap();
+
+        let annots = |doc: &PdfDocument, page: i32| {
+            doc.find_page(page)
+                .unwrap()
+                .get_dict("Annots")
+                .unwrap()
+                .unwrap()
+                .array_iter()
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+        };
+        let note = annots(&extracted, 0);
+        let note_xref = note.as_indirect().unwrap();
+        let popup_xref = note.get_dict("Popup").unwrap().unwrap().as_indirect().unwrap();
+        let popup = extracted.xref_object(popup_xref).unwrap().unwrap();
+        assert_eq!(
+            popup
+                .get_dict("Parent")
+                .unwrap()
+                .unwrap()
+                .as_indirect()
+                .unwrap(),
+            note_xref
+        );
+        assert_eq!(annots(&extracted, 1).as_indirect().unwrap(), popup_xref);
+
+        // 未复制页面上的关联对象仍应丢弃，不能留下悬空引用。
+        let single = PdfDocument::from_bytes(&extract_pages(&source, &[0]).unwrap()).unwrap();
+        assert!(annots(&single, 0).get_dict("Popup").unwrap().is_none());
     }
 
     #[test]

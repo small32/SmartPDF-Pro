@@ -9,6 +9,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
@@ -18,14 +19,14 @@ use eframe::egui::Context;
 use mupdf::pdf::{InsertImageOptions, PageImageSource, PdfDocument, PdfWriteOptions};
 use mupdf::{Colorspace, Pixmap, Rect, Size};
 use objc2::rc::Retained;
-use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
+use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSBackingStoreType, NSPrintInfo, NSWindow, NSWindowStyleMask,
+    NSApplication, NSBackingStoreType, NSPrintInfo, NSPrintOperation, NSWindow, NSWindowStyleMask,
     NSWindowWillCloseNotification,
 };
 use objc2_foundation::{NSData, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString};
-use objc2_pdf_kit::{PDFDocument, PDFPrintScalingMode, PDFView};
+use objc2_pdf_kit::{PDFDocument, PDFView};
 
 use crate::document::{Document, RenderedPage, clamp_render_scale};
 use crate::tab::DocTab;
@@ -178,6 +179,39 @@ fn pdf_document(bytes: &[u8]) -> Result<Retained<PDFDocument>, String> {
     Ok(document)
 }
 
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "SmartPDFProPrintDelegate"]
+    pub struct PrintDelegate;
+
+    impl PrintDelegate {
+        #[unsafe(method(printOperationDidRun:success:contextInfo:))]
+        fn did_run(&self, _operation: &NSPrintOperation, _success: Bool, _context: *mut c_void) {
+            PRINT_DELEGATES.with(|delegates| {
+                let finished = self as *const Self as *const ();
+                delegates
+                    .borrow_mut()
+                    .retain(|delegate| Retained::as_ptr(delegate) as *const () != finished);
+            });
+        }
+    }
+);
+
+thread_local! {
+    static PRINT_DELEGATES: RefCell<Vec<Retained<PrintDelegate>>> = const { RefCell::new(Vec::new()) };
+}
+
+impl PrintDelegate {
+    fn new() -> Retained<Self> {
+        unsafe {
+            let mtm = MainThreadMarker::new_unchecked();
+            let this = mtm.alloc::<Self>().set_ivars(());
+            msg_send![super(this), init]
+        }
+    }
+}
+
 fn print_document(pdf_doc: &PDFDocument) -> Result<(), String> {
     if !unsafe { pdf_doc.allowsPrinting() } {
         return Err("该 PDF 禁止打印".into());
@@ -189,8 +223,26 @@ fn print_document(pdf_doc: &PDFDocument) -> Result<(), String> {
         view.setAutoScales(true);
     }
     let info = NSPrintInfo::sharedPrintInfo();
-    unsafe {
-        view.printWithInfo_autoRotate_pageScaling(&info, true, PDFPrintScalingMode::PageScaleToFit);
+    let operation = NSPrintOperation::printOperationWithView_printInfo(&view, &info);
+    operation.setCanSpawnSeparateThread(true);
+
+    // 打印面板以 sheet 方式异步显示，避免 runOperation 阻塞 egui 的帧循环。
+    let app = NSApplication::sharedApplication(mtm);
+    if let Some(window) = app.keyWindow().or_else(|| app.mainWindow()) {
+        let delegate = PrintDelegate::new();
+        let delegate_ptr = Retained::as_ptr(&delegate) as *const AnyObject;
+        PRINT_DELEGATES.with(|delegates| delegates.borrow_mut().push(delegate));
+        unsafe {
+            operation.runOperationModalForWindow_delegate_didRunSelector_contextInfo(
+                &window,
+                Some(&*delegate_ptr),
+                Some(sel!(printOperationDidRun:success:contextInfo:)),
+                std::ptr::null_mut(),
+            );
+        }
+    } else {
+        // 没有可用窗口时退回同步打印，保证功能仍可用。
+        operation.runOperation();
     }
     Ok(())
 }
