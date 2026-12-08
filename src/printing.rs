@@ -289,6 +289,9 @@ fn print_document(pdf_doc: &PDFDocument) -> Result<(), String> {
         mark_print_finished();
         return Err("系统无法创建打印操作".into());
     };
+    // 打印面板的其余标签由 AppKit 按系统语言本地化，应用无法逐项覆盖；
+    // 默认按钮标题可显式设为中文，避免系统为英文时按钮显示 "Print"。
+    operation.printPanel().setDefaultButtonTitle(Some(&NSString::from_str("打印")));
     // D-1：委托回调必须留在主线程（objc2 MainThreadOnly 类契约与 thread_local
     // 委托注册表）；派生独立线程会让 did_run 在后台线程执行导致委托泄漏。
     operation.setCanSpawnSeparateThread(false);

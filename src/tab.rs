@@ -479,6 +479,9 @@ pub struct DocTab {
     annotation_state: Option<AnnotationState>,
     annotation_busy: bool,
     annotation_message: Option<Result<String, String>>,
+    /// 最近一次批注加载/操作失败的原因。状态栏消息只显示 5 秒，
+    /// 批注面板需要持续展示具体原因，否则用户只看到「批注编辑不可用」。
+    annotation_error: Option<String>,
     layout_revision: u64,
     page_layout_change: Option<Vec<Option<usize>>>,
     page_revisions: HashMap<usize, u64>,
@@ -531,6 +534,7 @@ impl DocTab {
             annotation_state: None,
             annotation_busy: false,
             annotation_message: None,
+            annotation_error: None,
             layout_revision: 0,
             page_layout_change: None,
             page_revisions: HashMap::new(),
@@ -568,6 +572,11 @@ impl DocTab {
 
     pub fn take_annotation_message(&mut self) -> Option<Result<String, String>> {
         self.annotation_message.take()
+    }
+
+    /// 最近一次批注失败的原因，供面板持续展示（状态栏消息会自动消失）。
+    pub fn annotation_error(&self) -> Option<&str> {
+        self.annotation_error.as_deref()
     }
 
     pub fn load_annotations(&mut self, ctx: &Context) -> Result<(), String> {
@@ -674,6 +683,7 @@ impl DocTab {
             self.annotation_busy = false;
             match update {
                 Ok(update) => {
+                    self.annotation_error = None;
                     self.annotation_state = Some(update.state);
                     if let Some(change) = update.page_change {
                         self.update_page_layout(change);
@@ -684,7 +694,10 @@ impl DocTab {
                         self.annotation_message = Some(Ok(message));
                     }
                 }
-                Err(error) => self.annotation_message = Some(Err(error)),
+                Err(error) => {
+                    self.annotation_error = Some(error.clone());
+                    self.annotation_message = Some(Err(error));
+                }
             }
         }
     }
@@ -961,6 +974,47 @@ mod tests {
             .recv_timeout(Duration::from_secs(30))
             .unwrap()
             .rendered
+    }
+
+    #[test]
+    fn annotation_load_error_is_retained_for_the_panel() {
+        use mupdf::pdf::{Encryption, PdfDocument, PdfWriteOptions, Permission};
+        use mupdf::Size;
+        use std::time::Duration;
+
+        // 构造禁止批注的加密 PDF，使 worker 的 LoadAnnotations 真实失败。
+        let mut pdf = PdfDocument::new();
+        pdf.new_page(Size::new(200.0, 200.0)).unwrap();
+        let mut options = PdfWriteOptions::default();
+        options
+            .set_encryption(Encryption::Aes128)
+            .set_owner_password("owner-only")
+            .set_permissions(Permission::PRINT);
+        let mut bytes = Vec::new();
+        pdf.write_to_with_options(&mut bytes, options).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("no-annot.pdf");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut tab = DocTab::open(&path).unwrap();
+        let ctx = Context::default();
+        tab.load_annotations(&ctx).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while tab.annotation_error().is_none() && std::time::Instant::now() < deadline {
+            tab.poll_render(&ctx);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            tab.annotation_state().is_none(),
+            "受限 PDF 不应产生批注状态"
+        );
+        assert_eq!(
+            tab.annotation_error(),
+            Some("暂不支持编辑加密 PDF"),
+            "面板应能持续展示具体失败原因"
+        );
+        // 错误不妨碍状态栏消息正常上报。
+        assert!(tab.take_annotation_message().is_some());
     }
 
     #[test]

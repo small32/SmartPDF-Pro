@@ -472,6 +472,9 @@ impl SmartPdfApp {
                 ui.label("正在读取批注…");
             } else {
                 ui.label("批注编辑不可用");
+                if let Some(error) = self.tabs[index].annotation_error() {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
                 if ui.button("重试").clicked() {
                     self.annotations.list_requested_for = None;
                     self.load_active_annotations(&ctx);

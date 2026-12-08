@@ -6,6 +6,7 @@ mod document;
 mod icon;
 mod page_edit;
 mod printing;
+mod recent;
 mod skim_notes;
 mod sysmenu;
 mod tab;

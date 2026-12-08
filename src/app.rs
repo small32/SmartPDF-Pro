@@ -385,6 +385,8 @@ pub struct SmartPdfApp {
     /// 系统字体枚举缓存（首次打开「字体设置」时惰性填充）：
     /// CoreText 全量枚举开销大，不能在窗口打开期间每帧重算。
     font_list: Option<Rc<Vec<(String, String)>>>,
+    /// 最近打开列表变更后需要重建原生菜单（在 ui() 帧循环中处理）。
+    recent_menu_dirty: bool,
 }
 
 impl SmartPdfApp {
@@ -437,6 +439,7 @@ impl SmartPdfApp {
             ui_font,
             settings_pending: None,
             font_list: None,
+            recent_menu_dirty: false,
         }
     }
 
@@ -502,6 +505,10 @@ impl SmartPdfApp {
                 let title = tab.title.clone();
                 self.tabs.push(tab);
                 self.activate_tab(self.tabs.len() - 1);
+                crate::recent::record(path);
+                // 菜单重建需要真正的 AppKit 事件循环；延迟到下一帧的 ui() 中
+                // 执行，避免单元测试等非 GUI 环境触发 ObjC 异常。
+                self.recent_menu_dirty = true;
                 self.set_status(format!("已打开「{}」", title));
             }
             Err(e) => self.set_status(format!("无法打开 {}：{}", path.display(), e)),
@@ -1334,6 +1341,15 @@ impl SmartPdfApp {
                         self.open_path(std::path::Path::new(&p));
                     }
                 }
+                crate::sysmenu::SysCmd::OpenRecent(index) => {
+                    let recent = crate::recent::load();
+                    if let Some(path) = recent.get(index) {
+                        self.open_path(path);
+                    } else {
+                        self.set_status("该历史记录已失效，请重新打开文件".to_owned());
+                        self.recent_menu_dirty = true;
+                    }
+                }
                 crate::sysmenu::SysCmd::Print => self.prepare_print(ctx, false),
                 crate::sysmenu::SysCmd::PrintPreview => self.prepare_print(ctx, true),
                 crate::sysmenu::SysCmd::Close => self.close_active(),
@@ -1512,6 +1528,10 @@ impl SmartPdfApp {
 impl eframe::App for SmartPdfApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.recent_menu_dirty {
+            self.recent_menu_dirty = false;
+            crate::sysmenu::refresh();
+        }
         // 实时缩放期间强制连续重绘：拖动缩放时窗口处于 modal tracking run loop，
         // eframe 的按需重绘会被推迟，ui() 不持续运行就无法按新尺寸渲染，
         // 内容被 Core Animation 拉伸、松手才跳回。LIVE_RESIZE 置位期间每帧重绘，
@@ -2417,8 +2437,13 @@ mod tests {
         assert_eq!(visible_page_range(&empty, viewport), 0..0);
     }
 
+    /// CoreText 的字体枚举在多线程并发调用时会抛 ObjC 异常（Rust 无法捕获，
+    /// 直接 abort 整个测试进程）；字体相关测试必须串行。
+    static CORETEXT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn enumerates_system_fonts() {
+        let _guard = CORETEXT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let fonts = list_system_fonts();
         assert!(!fonts.is_empty(), "应能枚举出系统字体");
         // 至少应包含苹方/冬青等中文字体家族
@@ -2438,6 +2463,7 @@ mod tests {
 
     #[test]
     fn font_family_lookup_works() {
+        let _guard = CORETEXT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Hiragino 家族名应能定位到其字体文件
         let path = family_path("Hiragino Sans GB");
         assert!(path.is_some(), "应能定位 Hiragino Sans GB 的字体文件");
@@ -2455,6 +2481,7 @@ mod tests {
 
     #[test]
     fn system_cjk_font_is_renderable() {
+        let _guard = CORETEXT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 界面必须有可渲染的 CJK 字体，否则中文会消失。
         // 优先校验苹方；但 GitHub Actions 的全新 macOS runner 上 CoreText 枚举到的
         // 字体文件名与本机（AssetsV2 缓存）不同，找不到苹方时改用 setup_cjk_fonts
@@ -2480,6 +2507,7 @@ mod tests {
 
     #[test]
     fn diag_kingsoft_family() {
+        let _guard = CORETEXT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let name = family_path("Kingsoft UE");
         println!("Kingsoft UE 诊断: {name:?}");
     }

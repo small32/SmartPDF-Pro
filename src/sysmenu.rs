@@ -31,6 +31,8 @@ pub enum SysCmd {
     Open,
     /// 由 Finder「打开方式」/双击经 application:openFiles: 转来的文件路径。
     OpenFiles(Vec<String>),
+    /// 从「文件 → 最近打开」菜单选择的历史项（recent::load() 中的下标）。
+    OpenRecent(usize),
     /// 打印当前文档（⌘P，走 macOS 系统打印面板）。
     Print,
     /// 打开打印预览窗口（⌥⌘P），显示与打印输出完全一致的 PDF。
@@ -143,6 +145,16 @@ define_class!(
         #[unsafe(method(openDocument:))]
         fn open_document(&self, _sender: &AnyObject) {
             send(SysCmd::Open);
+        }
+
+        #[unsafe(method(openRecent:))]
+        fn open_recent(&self, sender: &AnyObject) {
+            let item: &NSMenuItem =
+                unsafe { &*(sender as *const AnyObject as *const NSMenuItem) };
+            let index = item.tag();
+            if index >= 0 {
+                send(SysCmd::OpenRecent(index as usize));
+            }
         }
 
         #[unsafe(method(printDocument:))]
@@ -685,6 +697,8 @@ enum MenuEntry {
         key: &'static str,
         tag: isize,
     },
+    /// 「最近打开」子菜单，内容在 install() 时从磁盘读取。
+    RecentSubmenu,
     Separator,
 }
 
@@ -718,6 +732,7 @@ fn menu_definitions() -> Vec<(&'static str, Vec<MenuEntry>)> {
             "文件",
             vec![
                 Action { title: "打开…", selector: "openDocument:", key: "o", app_action: true },
+                RecentSubmenu,
                 Mods { title: "另存为 PDF 副本…", selector: "saveAnnotatedPdf:", key: "s", app_action: true, mods: COMMAND_SHIFT },
                 Action { title: "打印…", selector: "printDocument:", key: "p", app_action: true },
                 Mods { title: "打印预览…", selector: "printPreviewDocument:", key: "p", app_action: true, mods: COMMAND_OPTION },
@@ -802,6 +817,11 @@ fn menu_definitions() -> Vec<(&'static str, Vec<MenuEntry>)> {
     ]
 }
 
+/// 重新构建菜单栏（打开新文档后刷新「最近打开」子菜单）。
+pub fn refresh() {
+    install();
+}
+
 pub fn install() {
     let mtm = unsafe { MainThreadMarker::new_unchecked() };
     let target = MenuTarget::new();
@@ -831,6 +851,37 @@ pub fn install() {
                 ),
                 MenuEntry::Tagged { title, selector, key, tag } => {
                     menu_item_tag(mtm, Some(&target), &title, selector, key, tag)
+                }
+                MenuEntry::RecentSubmenu => {
+                    let submenu = NSMenu::new(mtm);
+                    let recent = crate::recent::load();
+                    if recent.is_empty() {
+                        let placeholder = NSMenuItem::new(mtm);
+                        placeholder.setTitle(&NSString::from_str("（暂无记录）"));
+                        placeholder.setEnabled(false);
+                        submenu.addItem(&placeholder);
+                    } else {
+                        for (index, path) in recent.iter().enumerate() {
+                            let title = path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                            let item = menu_item_tag(
+                                mtm,
+                                Some(&target),
+                                &title,
+                                "openRecent:",
+                                "",
+                                index as isize,
+                            );
+                            item.setToolTip(Some(&NSString::from_str(&path.to_string_lossy())));
+                            submenu.addItem(&item);
+                        }
+                    }
+                    let holder = NSMenuItem::new(mtm);
+                    holder.setTitle(&NSString::from_str("最近打开"));
+                    holder.setSubmenu(Some(&submenu));
+                    holder
                 }
                 MenuEntry::Separator => NSMenuItem::separatorItem(mtm),
             };
