@@ -322,13 +322,9 @@ fn copy_annotations(
             continue;
         }
         let xref = source_annotation.as_indirect()?;
-        let reference = if xref > 0 {
-            annotation_refs
-                .get(&xref)
-                .cloned()
-                .unwrap_or(destination.add_object(&destination.new_dict()?)?)
-        } else {
-            destination.add_object(&destination.new_dict()?)?
+        let reference = match annotation_refs.get(&xref) {
+            Some(reference) => reference.clone(),
+            None => destination.add_object(&destination.new_dict()?)?,
         };
         annotations.array_push(reference.clone())?;
         copies.push((source_annotation, reference));
@@ -585,59 +581,109 @@ fn copy_action(
     pages: &HashMap<i32, PdfObject>,
     action: &PdfObject,
 ) -> Result<Option<PdfObject>, Error> {
+    copy_action_chain(destination, source, graft, pages, action, 0, &mut 4096)
+}
+
+// Next 可以是字典或数组。限制深度及总量，避免循环和重复展开共享子树。
+fn copy_action_chain(
+    destination: &PdfDocument,
+    source: &PdfDocument,
+    graft: &mut PdfGraftMap,
+    pages: &HashMap<i32, PdfObject>,
+    action: &PdfObject,
+    depth: usize,
+    remaining: &mut usize,
+) -> Result<Option<PdfObject>, Error> {
+    if depth >= 64 || *remaining == 0 {
+        return Err(invalid("PDF 链接动作过多或存在循环"));
+    }
+    *remaining -= 1;
+    if action.is_array()? {
+        let mut actions = destination.new_array()?;
+        for item in action.array_iter()? {
+            if let Some(next) = copy_action_chain(
+                destination,
+                source,
+                graft,
+                pages,
+                &item?,
+                depth + 1,
+                remaining,
+            )? {
+                actions.array_push(next)?;
+            }
+        }
+        return Ok((actions.len()? > 0).then_some(actions));
+    }
+    if !action.is_dict()? {
+        return Ok(None);
+    }
     let kind = action.get_dict("S")?;
-    if name_is(kind.as_ref(), b"GoTo")? {
+    let goto = name_is(kind.as_ref(), b"GoTo")?;
+    let uri_action = name_is(kind.as_ref(), b"URI")?;
+    let mut copied = destination.new_dict()?;
+    if goto {
         let Some(target) = action.get_dict("D")? else {
             return Ok(None);
         };
         let Some(target) = copy_destination(destination, source, graft, pages, &target)? else {
             return Ok(None);
         };
-        let mut copied = destination.new_dict()?;
-        copied.dict_put("S", destination.new_name("GoTo")?)?;
         copied.dict_put("D", target)?;
-        return Ok(Some(copied));
     }
-    let mut copied = graft.graft_object(action)?;
-    if name_is(kind.as_ref(), b"URI")?
-        && let Some(uri) = action.get_dict("URI")?
-        && uri.is_string()?
-    {
-        let uri = uri.as_string()?;
-        if !has_uri_scheme(&uri) {
-            let base = source
-                .catalog()?
-                .get_dict("URI")?
-                .map(|value| value.get_dict("Base"))
-                .transpose()?
-                .flatten()
-                .map(|value| value.as_string())
-                .transpose()?
-                .unwrap_or_else(|| "file://".to_owned());
-            // Match MuPDF's original link target before the destination catalog supplies its own base.
-            // PDF 规范要求目录型 URI.Base 以 '/' 结尾；对缺失尾斜杠的畸形
-            // 文档补上斜杠，避免拼出 "https://host/docsguide.html" 式坏链接。
-            let joined = if base.is_empty() || base.ends_with('/') {
-                format!("{base}{uri}")
-            } else {
-                format!("{base}/{uri}")
-            };
-            copied.dict_put("URI", destination.new_string(&joined)?)?;
-        }
+    for field in action.dict_iter()? {
+        let (key, value) = field?;
+        let value = match key.as_name()?.as_slice() {
+            b"D" if goto => continue,
+            b"Next" => {
+                let Some(next) = copy_action_chain(
+                    destination,
+                    source,
+                    graft,
+                    pages,
+                    &value,
+                    depth + 1,
+                    remaining,
+                )?
+                else {
+                    continue;
+                };
+                next
+            }
+            b"URI" if uri_action && value.is_string()? => {
+                let uri = value.as_string()?;
+                if url::Url::parse(&uri).is_ok() {
+                    graft.graft_object(&value)?
+                } else {
+                    let base = source
+                        .catalog()?
+                        .get_dict("URI")?
+                        .map(|dict| dict.get_dict("Base"))
+                        .transpose()?
+                        .flatten()
+                        .map(|base| base.as_string())
+                        .transpose()?
+                        .unwrap_or_else(|| "file:///".into());
+                    let joined = resolve_uri(&base, &uri);
+                    destination.new_string(&joined)?
+                }
+            }
+            _ => graft.graft_object(&value)?,
+        };
+        copied.dict_put(key, value)?;
     }
     Ok(Some(copied))
 }
 
-fn has_uri_scheme(uri: &str) -> bool {
-    let Some((scheme, _)) = uri.split_once(':') else {
-        return false;
-    };
-    // MuPDF treats a URI as external when its scheme has at least three characters.
-    scheme.len() >= 3
-        && scheme.as_bytes()[0].is_ascii_alphabetic()
-        && scheme
-            .bytes()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'+' | b'-' | b'.'))
+fn resolve_uri(base: &str, uri: &str) -> String {
+    let mut directory = base.to_owned();
+    if !directory.ends_with('/') && !directory.contains(['?', '#']) {
+        directory.push('/');
+    }
+    url::Url::parse(&directory)
+        .and_then(|base| base.join(uri))
+        .map(|url| url.to_string())
+        .unwrap_or_else(|_| uri.to_owned())
 }
 
 fn copy_destination(
@@ -1156,6 +1202,53 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(resources.dict_len().unwrap(), 0);
+    }
+
+    #[test]
+    fn action_chain_remaps_destinations_and_resolves_relative_urls() {
+        let source = document(&[100., 110.]);
+        let target = document(&[110., 100.]);
+        let pages = HashMap::from([
+            (0, target.find_page(1).unwrap()),
+            (1, target.find_page(0).unwrap()),
+        ]);
+        let action = source.new_object_from_str("<< /S /GoTo /D [0 /Fit] /Next [<< /S /GoTo /D [1 /Fit] >> << /S /URI /URI (/help.html) >>] >>").unwrap();
+        let base = source
+            .new_object_from_str("<< /Base (https://example.test/docs/) >>")
+            .unwrap();
+        source.catalog().unwrap().dict_put("URI", base).unwrap();
+        let mut graft = target.new_graft_map().unwrap();
+        let copied = copy_action(&target, &source, &mut graft, &pages, &action)
+            .unwrap()
+            .unwrap();
+        let next = copied.get_dict("Next").unwrap().unwrap();
+        assert_eq!(next.len().unwrap(), 2);
+        let page = next
+            .get_array(0)
+            .unwrap()
+            .unwrap()
+            .get_dict("D")
+            .unwrap()
+            .unwrap()
+            .get_array(0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            page.as_indirect().unwrap(),
+            pages[&1].as_indirect().unwrap()
+        );
+        let uri = next
+            .get_array(1)
+            .unwrap()
+            .unwrap()
+            .get_dict("URI")
+            .unwrap()
+            .unwrap();
+        assert_eq!(uri.as_string().unwrap(), "https://example.test/help.html");
+        assert_eq!(
+            resolve_uri("https://example.test/docs/sub/", "../a"),
+            "https://example.test/docs/a"
+        );
     }
 
     #[test]

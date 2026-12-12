@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::ffi::CString;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, OnceLock};
 
 use objc2::define_class;
@@ -15,9 +15,9 @@ use objc2::extern_conformance;
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, NSObject, NSObjectProtocol, Sel};
-use objc2::{MainThreadOnly, MainThreadMarker};
+use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSEventModifierFlags, NSAnimationContext, NSApplication, NSImage, NSMenuItem, NSMenu, NSScreen,
+    NSAnimationContext, NSApplication, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSScreen,
     NSWindowButton, NSWindowDidEndLiveResizeNotification, NSWindowDidResizeNotification,
     NSWindowStyleMask, NSWindowTitleVisibility, NSWindowWillStartLiveResizeNotification,
 };
@@ -159,7 +159,11 @@ define_class!(
 
         #[unsafe(method(printDocument:))]
         fn print_document(&self, _sender: &AnyObject) {
-            send(SysCmd::Print);
+            if crate::printing::print_key_preview() {
+                if let Some(ctx) = CTX.get() { ctx.request_repaint(); }
+            } else {
+                send(SysCmd::Print);
+            }
         }
 
         #[unsafe(method(printPreviewDocument:))]
@@ -460,9 +464,24 @@ pub fn install_file_open_handlers() {
     const OPEN_FILE_TYPES: &str = "c@:@@";
 
     unsafe {
-        add(cls, objc2::sel!(application:openURLs:), application_open_urls as *const (), "v@:@@");
-        add(cls, objc2::sel!(application:openFiles:), application_open_files as *const (), "v@:@@");
-        add(cls, objc2::sel!(application:openFile:), application_open_file as *const (), OPEN_FILE_TYPES);
+        add(
+            cls,
+            objc2::sel!(application:openURLs:),
+            application_open_urls as *const (),
+            "v@:@@",
+        );
+        add(
+            cls,
+            objc2::sel!(application:openFiles:),
+            application_open_files as *const (),
+            "v@:@@",
+        );
+        add(
+            cls,
+            objc2::sel!(application:openFile:),
+            application_open_file as *const (),
+            OPEN_FILE_TYPES,
+        );
     }
 }
 
@@ -624,7 +643,10 @@ pub fn titlebar_button_center_y() -> f32 {
     };
     let f = btn.frame();
     let cy = (f.origin.y + f.size.height / 2.0) as f32;
-    log::info!("标题栏按钮中心 y = {cy:.1}（标签栏上边距将设为 {:.1}）", cy - 14.0);
+    log::info!(
+        "标题栏按钮中心 y = {cy:.1}（标签栏上边距将设为 {:.1}）",
+        cy - 14.0
+    );
     cy
 }
 
@@ -668,7 +690,10 @@ pub fn zoom_key_window() {
     NSAnimationContext::runAnimationGroup(&block);
     log::info!(
         "zoom 动画：({:.0},{:.0} {:.0}x{:.0}) → ({tx:.0},{ty:.0} {tw:.0}x{th:.0})",
-        cur.origin.x, cur.origin.y, cur.size.width, cur.size.height
+        cur.origin.x,
+        cur.origin.y,
+        cur.size.width,
+        cur.size.height
     );
 }
 
@@ -717,82 +742,277 @@ fn menu_definitions() -> Vec<(&'static str, Vec<MenuEntry>)> {
         (
             "SmartPDF Pro",
             vec![
-                Action { title: "关于 SmartPDF Pro", selector: "orderFrontStandardAboutPanel:", key: "", app_action: false },
-                Action { title: "字体设置…", selector: "openSettings:", key: ",", app_action: true },
+                Action {
+                    title: "关于 SmartPDF Pro",
+                    selector: "orderFrontStandardAboutPanel:",
+                    key: "",
+                    app_action: false,
+                },
+                Action {
+                    title: "字体设置…",
+                    selector: "openSettings:",
+                    key: ",",
+                    app_action: true,
+                },
                 Separator,
                 // 系统隐藏动作走 AppKit 响应链；退出先交给阅读器检查未保存的批注。
-                Action { title: "隐藏 SmartPDF Pro", selector: "hide:", key: "h", app_action: false },
-                Mods { title: "隐藏其他", selector: "hideOtherApplications:", key: "h", app_action: false, mods: COMMAND_OPTION },
-                Action { title: "全部显示", selector: "unhideAllApplications:", key: "", app_action: false },
+                Action {
+                    title: "隐藏 SmartPDF Pro",
+                    selector: "hide:",
+                    key: "h",
+                    app_action: false,
+                },
+                Mods {
+                    title: "隐藏其他",
+                    selector: "hideOtherApplications:",
+                    key: "h",
+                    app_action: false,
+                    mods: COMMAND_OPTION,
+                },
+                Action {
+                    title: "全部显示",
+                    selector: "unhideAllApplications:",
+                    key: "",
+                    app_action: false,
+                },
                 Separator,
-                Action { title: "退出 SmartPDF Pro", selector: "quitApplication:", key: "q", app_action: true },
+                Action {
+                    title: "退出 SmartPDF Pro",
+                    selector: "quitApplication:",
+                    key: "q",
+                    app_action: true,
+                },
             ],
         ),
         (
             "文件",
             vec![
-                Action { title: "打开…", selector: "openDocument:", key: "o", app_action: true },
+                Action {
+                    title: "打开…",
+                    selector: "openDocument:",
+                    key: "o",
+                    app_action: true,
+                },
                 RecentSubmenu,
-                Mods { title: "另存为 PDF 副本…", selector: "saveAnnotatedPdf:", key: "s", app_action: true, mods: COMMAND_SHIFT },
-                Action { title: "打印…", selector: "printDocument:", key: "p", app_action: true },
-                Mods { title: "打印预览…", selector: "printPreviewDocument:", key: "p", app_action: true, mods: COMMAND_OPTION },
-                Action { title: "关闭", selector: "closeDocument:", key: "w", app_action: true },
+                Mods {
+                    title: "另存为 PDF 副本…",
+                    selector: "saveAnnotatedPdf:",
+                    key: "s",
+                    app_action: true,
+                    mods: COMMAND_SHIFT,
+                },
+                Action {
+                    title: "打印…",
+                    selector: "printDocument:",
+                    key: "p",
+                    app_action: true,
+                },
+                Mods {
+                    title: "打印预览…",
+                    selector: "printPreviewDocument:",
+                    key: "p",
+                    app_action: true,
+                    mods: COMMAND_OPTION,
+                },
+                Action {
+                    title: "关闭",
+                    selector: "closeDocument:",
+                    key: "w",
+                    app_action: true,
+                },
                 Separator,
-                Action { title: "退出", selector: "quitApplication:", key: "", app_action: true },
+                Action {
+                    title: "退出",
+                    selector: "quitApplication:",
+                    key: "",
+                    app_action: true,
+                },
             ],
         ),
         (
             "批注",
             vec![
-                Action { title: "批注列表", selector: "toggleAnnotations:", key: "", app_action: true },
-                Action { title: "添加便笺", selector: "addAnnotationNote:", key: "", app_action: true },
-                Action { title: "绘制矩形框", selector: "addAnnotationRectangle:", key: "", app_action: true },
-                Action { title: "选择文字", selector: "selectPdfText:", key: "", app_action: true },
-                Action { title: "高亮文字", selector: "addAnnotationHighlight:", key: "", app_action: true },
-                Action { title: "添加下划线", selector: "addAnnotationUnderline:", key: "", app_action: true },
-                Action { title: "添加删除线", selector: "addAnnotationStrikeOut:", key: "", app_action: true },
-                Action { title: "自由画笔", selector: "addAnnotationInk:", key: "", app_action: true },
-                Action { title: "添加文本框", selector: "addAnnotationFreeText:", key: "", app_action: true },
+                Action {
+                    title: "批注列表",
+                    selector: "toggleAnnotations:",
+                    key: "",
+                    app_action: true,
+                },
+                Action {
+                    title: "添加便笺",
+                    selector: "addAnnotationNote:",
+                    key: "",
+                    app_action: true,
+                },
+                Action {
+                    title: "绘制矩形框",
+                    selector: "addAnnotationRectangle:",
+                    key: "",
+                    app_action: true,
+                },
+                Action {
+                    title: "选择文字",
+                    selector: "selectPdfText:",
+                    key: "",
+                    app_action: true,
+                },
+                Action {
+                    title: "高亮文字",
+                    selector: "addAnnotationHighlight:",
+                    key: "",
+                    app_action: true,
+                },
+                Action {
+                    title: "添加下划线",
+                    selector: "addAnnotationUnderline:",
+                    key: "",
+                    app_action: true,
+                },
+                Action {
+                    title: "添加删除线",
+                    selector: "addAnnotationStrikeOut:",
+                    key: "",
+                    app_action: true,
+                },
+                Action {
+                    title: "自由画笔",
+                    selector: "addAnnotationInk:",
+                    key: "",
+                    app_action: true,
+                },
+                Action {
+                    title: "添加文本框",
+                    selector: "addAnnotationFreeText:",
+                    key: "",
+                    app_action: true,
+                },
                 Separator,
-                Action { title: "导入 Skim 批注…", selector: "importSkimNotes:", key: "", app_action: true },
-                Action { title: "撤销批注操作", selector: "undoAnnotation:", key: "", app_action: true },
-                Action { title: "重做批注操作", selector: "redoAnnotation:", key: "", app_action: true },
+                Action {
+                    title: "导入 Skim 批注…",
+                    selector: "importSkimNotes:",
+                    key: "",
+                    app_action: true,
+                },
+                Action {
+                    title: "撤销批注操作",
+                    selector: "undoAnnotation:",
+                    key: "",
+                    app_action: true,
+                },
+                Action {
+                    title: "重做批注操作",
+                    selector: "redoAnnotation:",
+                    key: "",
+                    app_action: true,
+                },
             ],
         ),
         (
             "页面",
-            vec![Action { title: "管理页面…", selector: "togglePageEditor:", key: "", app_action: true }],
+            vec![Action {
+                title: "管理页面…",
+                selector: "togglePageEditor:",
+                key: "",
+                app_action: true,
+            }],
         ),
         (
             "视图",
             vec![
-                Action { title: "单页", selector: "singlePageView:", key: "", app_action: true },
-                Action { title: "连续显示页面", selector: "continuousView:", key: "", app_action: true },
+                Action {
+                    title: "单页",
+                    selector: "singlePageView:",
+                    key: "",
+                    app_action: true,
+                },
+                Action {
+                    title: "连续显示页面",
+                    selector: "continuousView:",
+                    key: "",
+                    app_action: true,
+                },
                 Separator,
-                Action { title: "统一页宽", selector: "toggleFitWidth:", key: "", app_action: true },
+                Action {
+                    title: "统一页宽",
+                    selector: "toggleFitWidth:",
+                    key: "",
+                    app_action: true,
+                },
                 Separator,
-                Mods { title: "从当前页开始放映  ⌘↩", selector: "startPresentation:", key: "\r", app_action: true, mods: COMMAND },
-                Mods { title: "从头开始放映  ⇧⌘↩", selector: "startPresentationFromBeginning:", key: "\r", app_action: true, mods: COMMAND_SHIFT },
+                Mods {
+                    title: "从当前页开始放映  ⌘↩",
+                    selector: "startPresentation:",
+                    key: "\r",
+                    app_action: true,
+                    mods: COMMAND,
+                },
+                Mods {
+                    title: "从头开始放映  ⇧⌘↩",
+                    selector: "startPresentationFromBeginning:",
+                    key: "\r",
+                    app_action: true,
+                    mods: COMMAND_SHIFT,
+                },
             ],
         ),
         (
             "前往",
             vec![
-                Action { title: "下一页", selector: "nextPage:", key: "", app_action: true },
-                Action { title: "上一页", selector: "prevPage:", key: "", app_action: true },
+                Action {
+                    title: "下一页",
+                    selector: "nextPage:",
+                    key: "",
+                    app_action: true,
+                },
+                Action {
+                    title: "上一页",
+                    selector: "prevPage:",
+                    key: "",
+                    app_action: true,
+                },
                 Separator,
-                Action { title: "首页", selector: "firstPage:", key: "", app_action: true },
-                Action { title: "末页", selector: "lastPage:", key: "", app_action: true },
+                Action {
+                    title: "首页",
+                    selector: "firstPage:",
+                    key: "",
+                    app_action: true,
+                },
+                Action {
+                    title: "末页",
+                    selector: "lastPage:",
+                    key: "",
+                    app_action: true,
+                },
             ],
         ),
         (
             "缩放",
             vec![
-                Action { title: "适应宽度", selector: "toggleFitWidth:", key: "", app_action: true },
-                Action { title: "实际大小", selector: "zoomReset:", key: "0", app_action: true },
+                Action {
+                    title: "适应宽度",
+                    selector: "toggleFitWidth:",
+                    key: "",
+                    app_action: true,
+                },
+                Action {
+                    title: "实际大小",
+                    selector: "zoomReset:",
+                    key: "0",
+                    app_action: true,
+                },
                 Separator,
-                Action { title: "放大", selector: "zoomIn:", key: "+", app_action: true },
-                Action { title: "缩小", selector: "zoomOut:", key: "-", app_action: true },
+                Action {
+                    title: "放大",
+                    selector: "zoomIn:",
+                    key: "+",
+                    app_action: true,
+                },
+                Action {
+                    title: "缩小",
+                    selector: "zoomOut:",
+                    key: "-",
+                    app_action: true,
+                },
                 Separator,
             ]
             .into_iter()
@@ -808,10 +1028,31 @@ fn menu_definitions() -> Vec<(&'static str, Vec<MenuEntry>)> {
             // 标准 macOS 窗口管理动作走响应链落到 key window，由 AppKit 处理。
             "窗口",
             vec![
-                Action { title: "最小化", selector: "performMiniaturize:", key: "m", app_action: false },
-                Mods { title: "最小化并缩放", selector: "performMiniaturize:", key: "m", app_action: false, mods: COMMAND_OPTION },
-                Action { title: "缩放", selector: "performZoom:", key: "", app_action: false },
-                Action { title: "全部置于前层", selector: "arrangeInFront:", key: "", app_action: false },
+                Action {
+                    title: "最小化",
+                    selector: "performMiniaturize:",
+                    key: "m",
+                    app_action: false,
+                },
+                Mods {
+                    title: "最小化并缩放",
+                    selector: "performMiniaturize:",
+                    key: "m",
+                    app_action: false,
+                    mods: COMMAND_OPTION,
+                },
+                Action {
+                    title: "缩放",
+                    selector: "performZoom:",
+                    key: "",
+                    app_action: false,
+                },
+                Action {
+                    title: "全部置于前层",
+                    selector: "arrangeInFront:",
+                    key: "",
+                    app_action: false,
+                },
             ],
         ),
     ]
@@ -834,14 +1075,19 @@ pub fn install() {
         let menu = NSMenu::new(mtm);
         for entry in entries {
             let item = match entry {
-                MenuEntry::Action { title, selector, key, app_action } => menu_item(
-                    mtm,
-                    app_action.then_some(&target),
+                MenuEntry::Action {
                     title,
                     selector,
                     key,
-                ),
-                MenuEntry::Mods { title, selector, key, app_action, mods } => menu_item_mods(
+                    app_action,
+                } => menu_item(mtm, app_action.then_some(&target), title, selector, key),
+                MenuEntry::Mods {
+                    title,
+                    selector,
+                    key,
+                    app_action,
+                    mods,
+                } => menu_item_mods(
                     mtm,
                     app_action.then_some(&target),
                     title,
@@ -849,9 +1095,12 @@ pub fn install() {
                     key,
                     mods,
                 ),
-                MenuEntry::Tagged { title, selector, key, tag } => {
-                    menu_item_tag(mtm, Some(&target), &title, selector, key, tag)
-                }
+                MenuEntry::Tagged {
+                    title,
+                    selector,
+                    key,
+                    tag,
+                } => menu_item_tag(mtm, Some(&target), &title, selector, key, tag),
                 MenuEntry::RecentSubmenu => {
                     let submenu = NSMenu::new(mtm);
                     let recent = crate::recent::load();

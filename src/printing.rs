@@ -7,14 +7,13 @@
 //! 准备打印数据（非 PDF 的整本栅格化）在后台线程完成，避免阻塞 egui UI；
 //! 打印面板与预览窗口仍只在主线程（egui 回调）中创建。
 
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
-use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use eframe::egui::Context;
@@ -40,13 +39,35 @@ const MAX_PRINT_PIXELS: u64 = 16_000_000;
 
 struct PreviewWindow {
     window: Retained<NSWindow>,
-    _document: Retained<PDFDocument>,
+    document: Retained<PDFDocument>,
     close_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
     closed: Receiver<()>,
 }
 
 thread_local! {
     static PREVIEW: RefCell<Vec<PreviewWindow>> = const { RefCell::new(Vec::new()) };
+}
+
+/// 在菜单事件发生时捕获前台预览，不能等主窗口处理命令后再查询焦点。
+pub fn print_key_preview() -> bool {
+    let mtm = unsafe { MainThreadMarker::new_unchecked() };
+    let Some(window) = NSApplication::sharedApplication(mtm).keyWindow() else {
+        return false;
+    };
+    let document = PREVIEW.with(|previews| {
+        previews
+            .borrow()
+            .iter()
+            .find(|preview| Retained::as_ptr(&preview.window) == Retained::as_ptr(&window))
+            .map(|preview| preview.document.clone())
+    });
+    let Some(document) = document else {
+        return false;
+    };
+    if let Err(error) = print_document(&document) {
+        PRINT_RESULTS.with(|results| results.borrow_mut().push(format!("打印失败：{error}")));
+    }
+    true
 }
 
 /// 预览位于前台时，由原生菜单关闭预览窗口。
@@ -191,13 +212,15 @@ define_class!(
         #[unsafe(method(printOperationDidRun:success:contextInfo:))]
         fn did_run(&self, _operation: &NSPrintOperation, success: Bool, _context: *mut c_void) {
             // canSpawnSeparateThread=false 保证本回调在主线程执行。
-            mark_print_finished();
+            let current = mark_print_finished(_context.addr());
             let message = if success.as_bool() {
                 "打印完成".to_owned()
             } else {
                 "打印失败或已取消".to_owned()
             };
-            PRINT_RESULTS.with(|results| results.borrow_mut().push(message));
+            if current {
+                PRINT_RESULTS.with(|results| results.borrow_mut().push(message));
+            }
             PRINT_DELEGATES.with(|delegates| {
                 let finished = self as *const Self as *const ();
                 delegates
@@ -212,34 +235,28 @@ thread_local! {
     static PRINT_DELEGATES: RefCell<Vec<Retained<PrintDelegate>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// P1-4：系统同一时刻只允许一个进行中的打印操作；重复创建会抛
-/// NSPrintOperationExistsException（objc2 默认让 ObjC 异常 abort），
-/// 用该状态拒绝重入：发起时记录开始时刻，did_run/同步回退结束时清除。
-/// 若 did_run 因异常路径未触发，超时后自动视为结束，避免打印功能永久不可用。
-static PRINT_IN_PROGRESS: Mutex<Option<Instant>> = Mutex::new(None);
-/// sheet 异常销毁未回调时的兜底时限；正常打印会话远短于此。
-const PRINT_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// 从毒化锁中恢复（打印回调若曾 panic，不应让后续每次打印都失败）。
-fn print_lock() -> std::sync::MutexGuard<'static, Option<Instant>> {
-    PRINT_IN_PROGRESS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+// 主线程独占。只允许当前任务的回调解除保护，面板可长时间保持打开。
+thread_local! {
+    static ACTIVE_PRINT: Cell<Option<usize>> = const { Cell::new(None) };
+    static NEXT_PRINT: Cell<usize> = const { Cell::new(1) };
 }
 
-/// 标记打印开始；已有未超时的进行中会话时返回 false（拒绝重入）。
-fn mark_print_started() -> bool {
-    let mut guard = print_lock();
-    if guard.is_some_and(|started| started.elapsed() < PRINT_TIMEOUT) {
+fn mark_print_started() -> Option<usize> {
+    if ACTIVE_PRINT.get().is_some() {
+        return None;
+    }
+    let id = NEXT_PRINT.get();
+    NEXT_PRINT.set(id.wrapping_add(1).max(1));
+    ACTIVE_PRINT.set(Some(id));
+    Some(id)
+}
+
+fn mark_print_finished(id: usize) -> bool {
+    if ACTIVE_PRINT.get() != Some(id) {
         return false;
     }
-    *guard = Some(Instant::now());
+    ACTIVE_PRINT.set(None);
     true
-}
-
-/// 打印结束（含失败/取消）时清除标志。
-fn mark_print_finished() {
-    *print_lock() = None;
 }
 
 thread_local! {
@@ -270,10 +287,12 @@ fn print_document(pdf_doc: &PDFDocument) -> Result<(), String> {
     // P1-4：打印操作进行中时再创建 NSPrintOperation 会抛
     // NSPrintOperationExistsException（objc2 默认让 ObjC 异常 abort），
     // 这里直接拒绝。did_run 在操作结束（含取消）时清除标志。
-    if !mark_print_started() {
-        return Err("已有打印操作正在进行，请等待其完成".into());
-    }
     let mtm = unsafe { MainThreadMarker::new_unchecked() };
+    let busy = "已有打印操作正在进行，请等待其完成";
+    if NSPrintOperation::currentOperation(mtm).is_some() {
+        return Err(busy.into());
+    }
+    let id = mark_print_started().ok_or_else(|| busy.to_owned())?;
     let info = NSPrintInfo::sharedPrintInfo();
     // D-3：用 PDFDocument 的打印操作工厂保留自动旋转与「缩放ToFit 纸张」
     // （原 printWithInfo_autoRotate_pageScaling 的能力，9bdc262 改裸
@@ -286,12 +305,14 @@ fn print_document(pdf_doc: &PDFDocument) -> Result<(), String> {
             mtm,
         )
     }) else {
-        mark_print_finished();
+        mark_print_finished(id);
         return Err("系统无法创建打印操作".into());
     };
     // 打印面板的其余标签由 AppKit 按系统语言本地化，应用无法逐项覆盖；
     // 默认按钮标题可显式设为中文，避免系统为英文时按钮显示 "Print"。
-    operation.printPanel().setDefaultButtonTitle(Some(&NSString::from_str("打印")));
+    operation
+        .printPanel()
+        .setDefaultButtonTitle(Some(&NSString::from_str("打印")));
     // D-1：委托回调必须留在主线程（objc2 MainThreadOnly 类契约与 thread_local
     // 委托注册表）；派生独立线程会让 did_run 在后台线程执行导致委托泄漏。
     operation.setCanSpawnSeparateThread(false);
@@ -307,14 +328,14 @@ fn print_document(pdf_doc: &PDFDocument) -> Result<(), String> {
                 &window,
                 Some(&*delegate_ptr),
                 Some(sel!(printOperationDidRun:success:contextInfo:)),
-                std::ptr::null_mut(),
+                std::ptr::without_provenance_mut(id),
             );
         }
     } else {
         // 没有可用窗口时退回同步打印，保证功能仍可用。
         // D-2：检查返回值，失败/取消时上报而不是静默吞掉。
         let ok = operation.runOperation();
-        mark_print_finished();
+        mark_print_finished(id);
         if !ok {
             return Err("打印未完成（可能被取消或失败）".into());
         }
@@ -367,7 +388,7 @@ fn show_preview(pdf_doc: &Retained<PDFDocument>, title: &str, ctx: &Context) {
     PREVIEW.with(|p| {
         p.borrow_mut().push(PreviewWindow {
             window,
-            _document: pdf_doc.clone(),
+            document: pdf_doc.clone(),
             close_observer,
             closed,
         })
@@ -423,14 +444,14 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn print_reentry_rejects_and_timeout_recovers() {
-        mark_print_finished();
-        assert!(mark_print_started());
-        assert!(!mark_print_started(), "进行中的打印应拒绝重入");
-        // 模拟 did_run 因异常路径未触发：把开始时刻回拨到超时之前。
-        *print_lock() = Some(Instant::now() - PRINT_TIMEOUT - Duration::from_secs(1));
-        assert!(mark_print_started(), "超时后应允许重新发起打印");
-        mark_print_finished();
+    fn reentry_and_stale_print_callbacks_are_rejected() {
+        let first = mark_print_started().unwrap();
+        assert!(mark_print_started().is_none());
+        assert!(mark_print_finished(first));
+        let second = mark_print_started().unwrap();
+        assert!(!mark_print_finished(first));
+        assert!(mark_print_started().is_none());
+        assert!(mark_print_finished(second));
     }
 
     #[test]

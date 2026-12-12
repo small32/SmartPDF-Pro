@@ -1121,14 +1121,7 @@ impl SmartPdfApp {
                     .inner;
                 // 只修改文字时保留 PDF 中原有的边界，包括超出裁剪框的部分。
                 if position_changed || size_changed {
-                    let x = x.clamp(0.0, (page_width - 1.0).max(0.0));
-                    let y = y.clamp(0.0, (page_height - 1.0).max(0.0));
-                    draft.bounds = [
-                        x,
-                        y,
-                        (x + width).min(page_width),
-                        (y + height).min(page_height),
-                    ];
+                    draft.bounds = fit_bounds(x, y, width, height, page_width, page_height);
                 }
             }
             ui.horizontal(|ui| {
@@ -1244,6 +1237,14 @@ impl SmartPdfApp {
     }
 }
 
+fn fit_bounds(x: f32, y: f32, width: f32, height: f32, w: f32, h: f32) -> [f32; 4] {
+    let width = width.min(w);
+    let height = height.min(h);
+    let x = x.clamp(0.0, w - width);
+    let y = y.clamp(0.0, h - height);
+    [x, y, x + width, y + height]
+}
+
 fn collect_ink_events(
     points: &mut Vec<Pos2>,
     coords: &PageCoordinates,
@@ -1345,6 +1346,14 @@ fn quad_contains(quad: [f32; 8], point: Pos2) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moving_to_edge_preserves_size() {
+        assert_eq!(
+            fit_bounds(450., 290., 200., 50., 500., 300.),
+            [300., 250., 500., 300.]
+        );
+    }
 
     #[test]
     fn markup_and_ink_hit_their_shapes_and_ignore_gaps() {

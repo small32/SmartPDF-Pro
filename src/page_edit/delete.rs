@@ -8,6 +8,7 @@ pub(super) fn delete_pages(doc: &mut PdfDocument, pages: Vec<usize>) -> Result<(
         .iter()
         .map(|&page| doc.find_page(page as i32)?.as_indirect())
         .collect::<Result<HashSet<_>, _>>()?;
+    prune_deleted_widgets(doc, &removed)?;
     doc.delete_pages(PageSelection::Pages(pages))?;
 
     // Destinations, form fields and tags can reference a page outside the page tree.
@@ -61,6 +62,90 @@ pub(super) fn delete_pages(doc: &mut PdfDocument, pages: Vec<usize>) -> Result<(
     Ok(())
 }
 
+// Widget 的 /P 可省略，优先按各页 Annots 判定归属。
+fn prune_deleted_widgets(doc: &PdfDocument, removed: &HashSet<i32>) -> Result<(), Error> {
+    let Some(form) = doc.catalog()?.get_dict("AcroForm")? else {
+        return Ok(());
+    };
+    let Some(fields) = form.get_dict("Fields")? else {
+        return Ok(());
+    };
+    let mut deleted = HashSet::new();
+    let mut kept = HashSet::new();
+    for index in 0..doc.page_count()? {
+        let page = doc.find_page(index)?;
+        let Some(annots) = page.get_dict("Annots")? else {
+            continue;
+        };
+        if !annots.is_array()? {
+            continue;
+        }
+        let ids = if removed_reference(&page, removed)? {
+            &mut deleted
+        } else {
+            &mut kept
+        };
+        for annot in annots.array_iter()? {
+            let id = annot?.as_indirect()?;
+            if id > 0 {
+                ids.insert(id);
+            }
+        }
+    }
+    deleted.retain(|id| !kept.contains(id));
+    prune_fields(fields, removed, &kept, &mut deleted, 0)?;
+    if let Some(mut order) = form.get_dict("CO")? {
+        for index in (0..order.len()? as i32).rev() {
+            if let Some(field) = order.get_array(index)?
+                && removed_reference(&field, &deleted)?
+            {
+                order.array_delete(index)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// 仅移除本次删除导致的空父节点，保留共享字段和原有的无界面字段。
+fn prune_fields(
+    mut fields: PdfObject,
+    removed: &HashSet<i32>,
+    kept: &HashSet<i32>,
+    deleted: &mut HashSet<i32>,
+    depth: usize,
+) -> Result<(), Error> {
+    if depth > 128 {
+        return Err(super::invalid("PDF 表单层级过深或存在循环"));
+    }
+    for index in (0..fields.len()? as i32).rev() {
+        let Some(field) = fields.get_array(index)? else {
+            continue;
+        };
+        let id = field.as_indirect()?;
+        let drop_field = if let Some(kids) = field.get_dict("Kids")?
+            && kids.len()? > 0
+        {
+            prune_fields(kids.clone(), removed, kept, deleted, depth + 1)?;
+            kids.len()? == 0
+        } else {
+            !kept.contains(&id)
+                && (deleted.contains(&id)
+                    || (super::name_is(field.get_dict("Subtype")?.as_ref(), b"Widget")?
+                        && match field.get_dict("P")? {
+                            Some(page) => removed_reference(&page, removed)?,
+                            None => false,
+                        }))
+        };
+        if drop_field {
+            fields.array_delete(index)?;
+            if id > 0 {
+                deleted.insert(id);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn removed_reference(object: &PdfObject, removed: &HashSet<i32>) -> Result<bool, Error> {
     let xref = object.as_indirect()?;
     Ok(xref > 0 && removed.contains(&xref))
@@ -91,6 +176,55 @@ mod tests {
 
     use super::*;
     use crate::{annotations::PdfEditor, page_edit::PageEdit};
+
+    #[test]
+    fn deletion_prunes_private_fields_and_keeps_shared_widgets() {
+        let mut doc = PdfDocument::new();
+        for _ in 0..2 {
+            doc.new_page(Size::new(100., 100.)).unwrap();
+        }
+        let mut fields = doc.new_array().unwrap();
+        let mut order = doc.new_array().unwrap();
+        let mut annots = [doc.new_array().unwrap(), doc.new_array().unwrap()];
+        for (name, count) in [("private", 1), ("shared", 2)] {
+            let raw = doc
+                .new_object_from_str(&format!("<< /FT /Tx /T ({name}) /V ({name}-value) >>"))
+                .unwrap();
+            let mut parent = doc.add_object(&raw).unwrap();
+            let mut kids = doc.new_array().unwrap();
+            for page in annots.iter_mut().take(count) {
+                let mut widget = doc
+                    .new_object_from_str("<< /Subtype /Widget /Rect [0 0 10 10] >>")
+                    .unwrap();
+                widget.dict_put("Parent", parent.clone()).unwrap();
+                let widget = doc.add_object(&widget).unwrap();
+                kids.array_push(widget.clone()).unwrap();
+                page.array_push(widget).unwrap();
+            }
+            parent.dict_put("Kids", kids).unwrap();
+            fields.array_push(parent.clone()).unwrap();
+            order.array_push(parent).unwrap();
+        }
+        for (i, array) in annots.into_iter().enumerate() {
+            doc.find_page(i as i32)
+                .unwrap()
+                .dict_put("Annots", array)
+                .unwrap();
+        }
+        let mut form = doc.new_dict().unwrap();
+        form.dict_put("Fields", fields.clone()).unwrap();
+        form.dict_put("CO", order.clone()).unwrap();
+        doc.catalog().unwrap().dict_put("AcroForm", form).unwrap();
+        delete_pages(&mut doc, vec![0]).unwrap();
+        assert_eq!(fields.len().unwrap(), 1);
+        assert_eq!(order.len().unwrap(), 1);
+        let parent = fields.get_array(0).unwrap().unwrap();
+        assert_eq!(parent.get_dict("Kids").unwrap().unwrap().len().unwrap(), 1);
+        assert_eq!(
+            parent.get_dict("V").unwrap().unwrap().as_string().unwrap(),
+            "shared-value"
+        );
+    }
 
     #[test]
     fn deleting_destination_removes_its_contents_from_the_exported_pdf() {

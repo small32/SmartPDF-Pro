@@ -56,11 +56,7 @@ fn clamp_zoom(zoom: f32) -> f32 {
 /// - 演示模式：忽略会改动后台文档状态的命令（关闭/打开、批注编辑、视图与缩放、
 ///   重复放映）；保留 Quit／Settings／OpenFiles（Finder 交付非菜单动作）、
 ///   打印，以及 Prev／Next／First／Last 翻页——演示中翻页与打印是合理操作。
-fn defer_sys_command(
-    cmd: &crate::sysmenu::SysCmd,
-    modal: bool,
-    presenting: bool,
-) -> bool {
+fn defer_sys_command(cmd: &crate::sysmenu::SysCmd, modal: bool, presenting: bool) -> bool {
     use crate::sysmenu::SysCmd::*;
     // 两类状态都必须放行：设置窗口可再次唤出、退出不被卡死、Finder 交付不能丢。
     if matches!(cmd, Settings | Quit | OpenFiles(_)) {
@@ -2032,9 +2028,8 @@ fn save_font_config(path: Option<&str>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        cumulative_page_offsets, defer_sys_command, family_path, find_system_pingfang,
+        SmartPdfApp, cumulative_page_offsets, defer_sys_command, family_path, find_system_pingfang,
         font_is_renderable, list_system_fonts, page_at_offset, visible_page_range,
-        SmartPdfApp,
     };
 
     fn reader_frame(app: &mut super::SmartPdfApp, ctx: &egui::Context, time: f64) {

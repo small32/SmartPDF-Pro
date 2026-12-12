@@ -978,8 +978,8 @@ mod tests {
 
     #[test]
     fn annotation_load_error_is_retained_for_the_panel() {
-        use mupdf::pdf::{Encryption, PdfDocument, PdfWriteOptions, Permission};
         use mupdf::Size;
+        use mupdf::pdf::{Encryption, PdfDocument, PdfWriteOptions, Permission};
         use std::time::Duration;
 
         // 构造禁止批注的加密 PDF，使 worker 的 LoadAnnotations 真实失败。

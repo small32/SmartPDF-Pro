@@ -4084,6 +4084,7 @@ dependencies = [
  "plist",
  "rfd",
  "tempfile",
+ "url",
  "winit",
 ]
 

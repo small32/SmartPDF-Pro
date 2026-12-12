@@ -276,7 +276,12 @@ impl PdfEditor {
             _ => {}
         }
         let mut bytes = Vec::new();
-        self.pdf().write_to(&mut bytes).map_err(pdf_error)?;
+        // 删除批注只解除页面引用，导出时清除孤立对象并保留现有对象号。
+        let mut options = PdfWriteOptions::default();
+        options.set_garbage_level(1);
+        self.pdf()
+            .write_to_with_options(&mut bytes, options)
+            .map_err(pdf_error)?;
         Ok(bytes)
     }
 
@@ -947,10 +952,7 @@ fn input_quads(quads: Vec<[f32; 8]>) -> Result<Vec<Quad>, String> {
             // 与 text_selection::usable_quad 同口径：退化或近似退化的
             // 四边形不能交给 MuPDF 生成标记外观。方向翻转仍描述同一凸
             // 多边形，MuPDF 按顶点顺序绘制，不受方向影响，故不校验符号。
-            if !quad.into_iter().all(f32::is_finite)
-                || !area.is_finite()
-                || area.abs() < 0.01
-            {
+            if !quad.into_iter().all(f32::is_finite) || !area.is_finite() || area.abs() < 0.01 {
                 return Err("文字选区的坐标无效".into());
             }
             Ok(Quad::new(
@@ -1175,6 +1177,35 @@ mod tests {
         editor.apply(AnnotationCommand::Undo).unwrap();
         editor.apply_page_edit(spin()).unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn snapshot_collects_deleted_notes_and_undo_restores_them() {
+        let mut editor = PdfEditor::open(&fixture()).unwrap();
+        let marker = "private-note-48201";
+        editor
+            .apply(AnnotationCommand::Add {
+                page: 0,
+                kind: AnnotationKind::Note,
+                rect: [25.0, 30.0, 45.0, 50.0],
+                text: marker.into(),
+            })
+            .unwrap();
+        let contains = |data: &[u8]| data.windows(marker.len()).any(|w| w == marker.as_bytes());
+        let original = editor.snapshot().unwrap();
+        assert!(contains(&original));
+        let mut editor = PdfEditor::open(&original).unwrap();
+        let id = editor
+            .state()
+            .items
+            .iter()
+            .find(|a| a.text == marker)
+            .unwrap()
+            .id;
+        editor.apply(AnnotationCommand::Delete { id }).unwrap();
+        assert!(!contains(&editor.snapshot().unwrap()));
+        editor.apply(AnnotationCommand::Undo).unwrap();
+        assert!(contains(&editor.snapshot().unwrap()));
     }
 
     #[test]
