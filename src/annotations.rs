@@ -88,6 +88,16 @@ pub struct Annotation {
     pub text: String,
 }
 
+impl Annotation {
+    pub fn edit_bounds(&self) -> [f32; 4] {
+        if self.kind == AnnotationKind::Note {
+            self.display_rect
+        } else {
+            self.rect
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum AnnotationHitGeometry {
     Bounds,
@@ -715,10 +725,9 @@ impl EditableDocument {
             .catalog()
             .and_then(|catalog| catalog.get_dict("Perms"))
             .map_err(pdf_error)?
+            && perms.get_dict("DocMDP").map_err(pdf_error)?.is_some()
         {
-            if perms.get_dict("DocMDP").map_err(pdf_error)?.is_some() {
-                return Err("暂不支持编辑已签名的 PDF".into());
-            }
+            return Err("暂不支持编辑已签名的 PDF".into());
         }
         if has_signed_form_field(&pdf).map_err(pdf_error)? {
             return Err("暂不支持编辑已签名的 PDF".into());
@@ -804,10 +813,10 @@ impl EditableDocument {
                 check_text(text)?;
                 let entry = &self.entries[self.find(*id)?];
                 let previous = &entry.annotation;
-                if previous.rect == *rect && previous.text == *text {
+                if previous.edit_bounds() == *rect && previous.text == *text {
                     return Ok(false);
                 }
-                if previous.rect != *rect {
+                if previous.edit_bounds() != *rect {
                     if !previous.kind.has_editable_bounds() {
                         return Err("文字标记和手绘批注的位置由选区或轨迹决定".into());
                     }
@@ -880,16 +889,7 @@ impl EditableDocument {
                     .map_err(pdf_error)?;
                 object.update().map_err(pdf_error)?;
                 if let AddGeometry::NoteAt(desired) = geometry {
-                    // MuPDF displays a non-rotating sticky note at its PDF-space anchor.
-                    let display = object.bounds().map_err(pdf_error)?;
-                    let offset = [desired.x0 - display.x0, desired.y0 - display.y0];
-                    if offset != [0.0, 0.0] {
-                        let design = object.rect().map_err(pdf_error)?;
-                        object
-                            .set_rect(design.translate(offset[0], offset[1]))
-                            .map_err(pdf_error)?;
-                        object.update().map_err(pdf_error)?;
-                    }
+                    align_note(&mut object, *desired)?;
                 }
                 self.entries.push(Entry {
                     annotation: annotation_info(&object, &pdf_page, *id, *page, *kind)?,
@@ -902,13 +902,16 @@ impl EditableDocument {
                 let previous = &entry.annotation;
                 let page = self.load_page(previous.page)?;
                 let mut object = find_object(&page, entry.xref)?;
-                if previous.rect != *rect {
+                if previous.edit_bounds() != *rect {
                     object.set_rect(input_rect(*rect)?).map_err(pdf_error)?;
                 }
                 if previous.text != *text {
                     object.set_contents(text).map_err(pdf_error)?;
                 }
                 object.update().map_err(pdf_error)?;
+                if previous.kind == AnnotationKind::Note && previous.edit_bounds() != *rect {
+                    align_note(&mut object, input_rect(*rect)?)?;
+                }
                 self.entries[index].annotation =
                     annotation_info(&object, &page, *id, previous.page, previous.kind)?;
             }
@@ -918,11 +921,27 @@ impl EditableDocument {
                 let mut page = self.load_page(entry.annotation.page)?;
                 let object = find_object(&page, entry.xref)?;
                 page.delete_annotation(object).map_err(pdf_error)?;
+                page_edit::unlink_annotations(&self.pdf, &[entry.xref].into())
+                    .map_err(pdf_error)?;
                 self.entries.remove(index);
             }
         }
         Ok(())
     }
+}
+
+fn align_note(object: &mut PdfAnnotation, desired: Rect) -> Result<(), String> {
+    // MuPDF displays a non-rotating sticky note at its PDF-space anchor.
+    let display = object.bounds().map_err(pdf_error)?;
+    let offset = [desired.x0 - display.x0, desired.y0 - display.y0];
+    if offset != [0.0, 0.0] {
+        let design = object.rect().map_err(pdf_error)?;
+        object
+            .set_rect(design.translate(offset[0], offset[1]))
+            .map_err(pdf_error)?;
+        object.update().map_err(pdf_error)?;
+    }
+    Ok(())
 }
 
 fn check_text(text: &str) -> Result<(), String> {
@@ -1150,6 +1169,16 @@ mod tests {
             let revised = PdfEditor::open(&editor.snapshot().unwrap()).unwrap();
             let anchor = revised.state().items[1].display_rect;
             assert_eq!(&anchor[..2], &[90.0, 110.0], "rotation {angle}");
+            let id = editor.state().items[1].id;
+            editor
+                .apply(AnnotationCommand::Update {
+                    id,
+                    rect: [120., 160., 144., 184.],
+                    text: "Moved".into(),
+                })
+                .unwrap();
+            let moved = PdfEditor::open(&editor.snapshot().unwrap()).unwrap();
+            assert_eq!(&moved.state().items[1].display_rect[..2], &[120., 160.]);
         }
     }
 

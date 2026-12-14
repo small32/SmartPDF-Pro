@@ -31,8 +31,8 @@ pub enum SysCmd {
     Open,
     /// 由 Finder「打开方式」/双击经 application:openFiles: 转来的文件路径。
     OpenFiles(Vec<String>),
-    /// 从「文件 → 最近打开」菜单选择的历史项（recent::load() 中的下标）。
-    OpenRecent(usize),
+    /// 从「文件 → 最近打开」菜单选择的历史项（菜单生成时的路径）。
+    OpenRecent(std::path::PathBuf),
     /// 打印当前文档（⌘P，走 macOS 系统打印面板）。
     Print,
     /// 打开打印预览窗口（⌥⌘P），显示与打印输出完全一致的 PDF。
@@ -70,6 +70,7 @@ pub enum SysCmd {
     PresentationFromBeginning,
     /// 打开「设置」窗口（字体选择等）。
     Settings,
+    CheckUpdates,
 }
 
 static TX: OnceLock<Mutex<Sender<SysCmd>>> = OnceLock::new();
@@ -117,6 +118,10 @@ fn send(cmd: SysCmd) {
     if let Some(tx) = TX.get() {
         let _ = recover_lock(tx.lock()).send(cmd);
     }
+    wake_ui();
+}
+
+pub(crate) fn wake_ui() {
     if let Some(ctx) = CTX.get() {
         ctx.request_repaint();
     }
@@ -152,8 +157,8 @@ define_class!(
             let item: &NSMenuItem =
                 unsafe { &*(sender as *const AnyObject as *const NSMenuItem) };
             let index = item.tag();
-            if index >= 0 {
-                send(SysCmd::OpenRecent(index as usize));
+            if let Some(path) = RECENT_PATHS.with(|paths| paths.borrow().get(index as usize).cloned()) {
+                send(SysCmd::OpenRecent(path));
             }
         }
 
@@ -318,6 +323,11 @@ define_class!(
         #[unsafe(method(startPresentationFromBeginning:))]
         fn start_presentation_from_beginning(&self, _sender: &AnyObject) {
             send(SysCmd::PresentationFromBeginning);
+        }
+
+        #[unsafe(method(checkUpdates:))]
+        fn check_updates(&self, _sender: &AnyObject) {
+            send(SysCmd::CheckUpdates);
         }
 
         #[unsafe(method(openSettings:))]
@@ -527,12 +537,14 @@ extern_conformance!(
 );
 
 thread_local! {
+    /// 菜单项下标仅对应本次构建时的路径，点击后不再重新加载历史记录。
+    static RECENT_PATHS: RefCell<Vec<std::path::PathBuf>> = const { RefCell::new(Vec::new()) };
     /// 保持菜单目标对象存活（菜单 item 对 target 是弱引用）。
-    static TARGET: RefCell<Option<Retained<MenuTarget>>> = RefCell::new(None);
+    static TARGET: RefCell<Option<Retained<MenuTarget>>> = const { RefCell::new(None) };
     /// 保持 Dock 图标存活（AppKit 对 applicationIconImage 是弱引用，不保活会回退黑白）。
-    static DOCK_ICON: RefCell<Option<Retained<NSImage>>> = RefCell::new(None);
+    static DOCK_ICON: RefCell<Option<Retained<NSImage>>> = const { RefCell::new(None) };
     /// 保持 resize 监听对象存活（NSNotificationCenter 不持有 observer）。
-    static WATCHER: RefCell<Option<Retained<ResizeWatcher>>> = RefCell::new(None);
+    static WATCHER: RefCell<Option<Retained<ResizeWatcher>>> = const { RefCell::new(None) };
     /// 双击缩放前的窗口 frame：再次双击还原（等价原生 zoom 的记忆行为）。
     static ZOOM_RESTORE: RefCell<Option<(f64, f64, f64, f64)>> = const { RefCell::new(None) };
 }
@@ -609,19 +621,19 @@ pub fn setup_unified_titlebar() {
             center.addObserver_selector_name_object(
                 watcher.as_ref(),
                 objc2::sel!(windowDidResize:),
-                Some(&NSWindowDidResizeNotification),
+                Some(NSWindowDidResizeNotification),
                 Some(window.as_ref()),
             );
             center.addObserver_selector_name_object(
                 watcher.as_ref(),
                 objc2::sel!(windowWillStartLiveResize:),
-                Some(&NSWindowWillStartLiveResizeNotification),
+                Some(NSWindowWillStartLiveResizeNotification),
                 Some(window.as_ref()),
             );
             center.addObserver_selector_name_object(
                 watcher.as_ref(),
                 objc2::sel!(windowDidEndLiveResize:),
-                Some(&NSWindowDidEndLiveResizeNotification),
+                Some(NSWindowDidEndLiveResizeNotification),
                 Some(window.as_ref()),
             );
         }
@@ -747,6 +759,12 @@ fn menu_definitions() -> Vec<(&'static str, Vec<MenuEntry>)> {
                     selector: "orderFrontStandardAboutPanel:",
                     key: "",
                     app_action: false,
+                },
+                Action {
+                    title: "检查更新…",
+                    selector: "checkUpdates:",
+                    key: "",
+                    app_action: true,
                 },
                 Action {
                     title: "字体设置…",
@@ -1104,6 +1122,7 @@ pub fn install() {
                 MenuEntry::RecentSubmenu => {
                     let submenu = NSMenu::new(mtm);
                     let recent = crate::recent::load();
+                    RECENT_PATHS.with(|paths| paths.replace(recent.clone()));
                     if recent.is_empty() {
                         let placeholder = NSMenuItem::new(mtm);
                         placeholder.setTitle(&NSString::from_str("（暂无记录）"));

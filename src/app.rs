@@ -323,12 +323,24 @@ fn tab_item(ui: &mut egui::Ui, title: &str, is_active: bool, max_text_w: f32) ->
     }
 }
 
+// 后台错误优先，同类消息按到达顺序显示。
+fn enqueue_notice(queue: &mut std::collections::VecDeque<(bool, String)>, message: (bool, String)) {
+    if message.0
+        && let Some(pos) = queue.iter().position(|m| !m.0)
+    {
+        queue.insert(pos, message);
+    } else {
+        queue.push_back(message);
+    }
+}
+
 pub struct SmartPdfApp {
     tabs: Vec<DocTab>,
     active: Option<usize>,
     view_mode: ViewMode,
     status: String,
     status_is_print_error: bool,
+    pdf_messages: std::collections::VecDeque<(bool, String)>,
     /// 状态栏消息的设置时刻（5 秒后自动清除，避免旧消息常驻）。
     status_at: std::time::Instant,
     annotations: AnnotationUi,
@@ -383,6 +395,7 @@ pub struct SmartPdfApp {
     font_list: Option<Rc<Vec<(String, String)>>>,
     /// 最近打开列表变更后需要重建原生菜单（在 ui() 帧循环中处理）。
     recent_menu_dirty: bool,
+    updates: crate::update::Updates,
 }
 
 impl SmartPdfApp {
@@ -395,6 +408,7 @@ impl SmartPdfApp {
         crate::sysmenu::set_context(cc.egui_ctx.clone());
         crate::sysmenu::install();
         let mut app = Self::empty(saved_font);
+        app.updates.startup(&cc.egui_ctx);
         for f in files {
             app.open_path(&f);
         }
@@ -409,6 +423,7 @@ impl SmartPdfApp {
             view_mode: ViewMode::Continuous,
             status: String::new(),
             status_is_print_error: false,
+            pdf_messages: Default::default(),
             status_at: std::time::Instant::now(),
             annotations: AnnotationUi::default(),
             page_editor: PageEditor::default(),
@@ -436,6 +451,7 @@ impl SmartPdfApp {
             settings_pending: None,
             font_list: None,
             recent_menu_dirty: false,
+            updates: Default::default(),
         }
     }
 
@@ -558,6 +574,7 @@ impl SmartPdfApp {
             Some(active) if active > idx => self.active = Some(active - 1),
             _ if self.tabs.is_empty() => {
                 self.active = None;
+                self.annotations.close_panel();
                 self.page_editor.close();
             }
             _ => self.activate_tab(idx.min(self.tabs.len() - 1)),
@@ -722,10 +739,10 @@ impl SmartPdfApp {
             }
         });
 
-        if let Some(idx) = activate {
-            if self.active != Some(idx) {
-                self.activate_tab(idx);
-            }
+        if let Some(idx) = activate
+            && self.active != Some(idx)
+        {
+            self.activate_tab(idx);
         }
         if let Some(idx) = close {
             self.close_tab(idx);
@@ -787,7 +804,7 @@ impl SmartPdfApp {
 
     fn poll(&mut self, ctx: &egui::Context) {
         let mut any = false;
-        let mut message = None;
+        let mut received = false;
         let active = self.active_idx();
         let mut active_layout_change = None;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
@@ -796,32 +813,36 @@ impl SmartPdfApp {
             if Some(index) == active {
                 active_layout_change = layout_change;
             }
-            let result = tab.take_annotation_message();
-            if !tab.annotation_busy() {
-                let error = result
-                    .as_ref()
-                    .and_then(|outcome| outcome.as_ref().err())
-                    .map(String::as_str);
-                self.annotations.finish_draft_submission(&tab.path, error);
+            let mut failure = None;
+            while let Some(result) = tab.take_annotation_message() {
+                let name = tab.path.file_name().unwrap_or_default().to_string_lossy();
+                let message = match result {
+                    Ok(text) => (false, format!("「{name}」{text}")),
+                    Err(error) => {
+                        let message = format!("「{name}」PDF 操作失败：{error}");
+                        failure = Some(error);
+                        (true, message)
+                    }
+                };
+                enqueue_notice(&mut self.pdf_messages, message);
+                received = true;
             }
-            if let Some(result) = result {
-                message = Some(match result {
-                    Ok(text) => text,
-                    Err(error) => format!("PDF 操作失败：{error}"),
-                });
+            if !tab.annotation_busy() {
+                self.annotations
+                    .finish_draft_submission(&tab.path, failure.as_deref());
             }
         }
         if let Some((mapping, index)) = active_layout_change.zip(active) {
             let page = self.tabs[index].page;
             self.page_editor.remap_selection(&mapping, page);
             self.reset_page_view(page);
-            message.get_or_insert_with(|| "已更新页面".to_owned());
+            if !received {
+                self.pdf_messages
+                    .push_back((false, "已更新页面".to_owned()));
+            }
             any = true;
         }
-        if let Some(text) = message {
-            self.set_status(text);
-        }
-        if any {
+        if received || any {
             ctx.request_repaint();
         }
     }
@@ -1131,6 +1152,26 @@ impl SmartPdfApp {
     // ---- 底部状态栏 ----
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
+        // 独立展示后台消息，避免被打印或菜单的状态文字覆盖。
+        if let Some((failed, message)) = self.pdf_messages.front() {
+            let mut close = false;
+            ui.horizontal_wrapped(|ui| {
+                if *failed {
+                    ui.colored_label(ui.visuals().error_fg_color, message);
+                } else {
+                    ui.label(message);
+                }
+                let name = if self.pdf_messages.len() > 1 {
+                    format!("下一条（{}）", self.pdf_messages.len() - 1)
+                } else {
+                    "关闭".into()
+                };
+                close = ui.small_button(name).clicked();
+            });
+            if close {
+                self.pdf_messages.pop_front();
+            }
+        }
         // 状态消息 5 秒后自动清除，避免旧消息常驻状态栏
         if !self.status.is_empty() {
             if let Some(remaining) = STATUS_DURATION.checked_sub(self.status_at.elapsed()) {
@@ -1139,17 +1180,26 @@ impl SmartPdfApp {
                 self.status.clear();
             }
         }
-        let Some(i) = self.active_idx() else {
-            ui.label(&self.status);
-            return;
-        };
-        let page = self.tabs[i].page;
-        let count = self.tabs[i].doc.page_count;
-        let zoom_pct = (self.tabs[i].zoom * 100.0).round() as i32;
         ui.horizontal(|ui| {
-            ui.label(format!("页 {}/{}", page + 1, count));
-            ui.separator();
-            ui.label(format!("缩放 {zoom_pct}%"));
+            if let Some(i) = self.active_idx() {
+                let tab = &self.tabs[i];
+                ui.label(format!("页 {}/{}", tab.page + 1, tab.doc.page_count));
+                ui.separator();
+                ui.label(format!("缩放 {}%", (tab.zoom * 100.) as i32));
+            }
+            let count = crate::printing::pending_count();
+            if count > 0
+                && ui
+                    .small_button(format!("取消等待中的打印和预览（{count}）"))
+                    .clicked()
+            {
+                crate::printing::cancel_pending();
+                self.set_status(String::new());
+            }
+            if crate::printing::cancelling() {
+                ui.spinner();
+                ui.label("正在取消打印任务，请稍候…");
+            }
             if !self.status.is_empty() {
                 ui.separator();
                 ui.label(&self.status);
@@ -1324,6 +1374,11 @@ impl SmartPdfApp {
     fn poll_sys_commands(&mut self, ctx: &egui::Context) {
         let modal = self.show_settings || self.annotations.dialog_open();
         for cmd in crate::sysmenu::take() {
+            if matches!(cmd, crate::sysmenu::SysCmd::CheckUpdates) && (modal || self.presenting) {
+                self.updates.manual(ctx);
+                self.set_status("正在检查更新，关闭对话框或结束演示后显示结果".into());
+                continue;
+            }
             if defer_sys_command(&cmd, modal, self.presenting) {
                 if let Some(hint) = Self::deferred_command_hint(&cmd, modal) {
                     self.set_status(hint.to_owned());
@@ -1337,10 +1392,9 @@ impl SmartPdfApp {
                         self.open_path(std::path::Path::new(&p));
                     }
                 }
-                crate::sysmenu::SysCmd::OpenRecent(index) => {
-                    let recent = crate::recent::load();
-                    if let Some(path) = recent.get(index) {
-                        self.open_path(path);
+                crate::sysmenu::SysCmd::OpenRecent(path) => {
+                    if crate::document::is_supported_file(&path) {
+                        self.open_path(&path);
                     } else {
                         self.set_status("该历史记录已失效，请重新打开文件".to_owned());
                         self.recent_menu_dirty = true;
@@ -1400,6 +1454,7 @@ impl SmartPdfApp {
                     self.start_presentation_from_beginning(ctx)
                 }
                 crate::sysmenu::SysCmd::Settings => self.show_settings = true,
+                crate::sysmenu::SysCmd::CheckUpdates => self.updates.manual(ctx),
             }
         }
     }
@@ -1522,8 +1577,15 @@ impl SmartPdfApp {
 }
 
 impl eframe::App for SmartPdfApp {
+    fn on_exit(&mut self) {
+        self.updates.shutdown();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.updates.installation_frame(&ctx) {
+            return;
+        }
         if self.recent_menu_dirty {
             self.recent_menu_dirty = false;
             crate::sysmenu::refresh();
@@ -1536,11 +1598,11 @@ impl eframe::App for SmartPdfApp {
             ctx.request_repaint();
         }
         // 视口尺寸变化时也主动重绘一次（兜底）
-        if let Some(sz) = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size())) {
-            if (self.last_viewport - sz).length() > 0.5 {
-                self.last_viewport = sz;
-                ctx.request_repaint();
-            }
+        if let Some(sz) = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()))
+            && (self.last_viewport - sz).length() > 0.5
+        {
+            self.last_viewport = sz;
+            ctx.request_repaint();
         }
         // 窗口此时已创建，覆盖 winit 建窗时写入的图标
         if !self.dock_icon_done {
@@ -1573,6 +1635,10 @@ impl eframe::App for SmartPdfApp {
                 _ => {}
             }
         }
+        self.updates.poll(&ctx);
+        if let Some(notice) = self.updates.take_notice() {
+            enqueue_notice(&mut self.pdf_messages, notice);
+        }
         self.check_viewport_close(&ctx);
         self.poll_sys_commands(&ctx);
         self.poll_pdf_text_selection(&ctx);
@@ -1580,12 +1646,11 @@ impl eframe::App for SmartPdfApp {
 
         if self.presenting {
             // 打印错误也能在演示中读到，并在超时后恢复全屏画面。
-            if self.status_is_print_error {
-                if let Some(remaining) = STATUS_DURATION.checked_sub(self.status_at.elapsed()) {
-                    egui::Panel::bottom("presentation-status")
-                        .show(ui, |ui| ui.label(&self.status));
-                    ctx.request_repaint_after(remaining);
-                }
+            if self.status_is_print_error
+                && let Some(remaining) = STATUS_DURATION.checked_sub(self.status_at.elapsed())
+            {
+                egui::Panel::bottom("presentation-status").show(ui, |ui| ui.label(&self.status));
+                ctx.request_repaint_after(remaining);
             }
             // 演示模式：全屏单页（类 PPT）
             egui::CentralPanel::default().show(ui, |ui| self.presentation_panel(ui));
@@ -1615,21 +1680,18 @@ impl eframe::App for SmartPdfApp {
         let now = ctx.input(|i| i.time);
         let clicked = ctx.input(|i| i.pointer.primary_clicked());
         let click_pos = ctx.input(|i| i.pointer.interact_pos());
-        if clicked {
-            if let Some(p) = click_pos {
-                if panel_resp.response.rect.contains(p) && !self.titlebar_double_consumed {
-                    if now - self.titlebar_dbl_time < 0.5 && self.titlebar_dbl_pos.distance(p) < 6.0
-                    {
-                        crate::sysmenu::zoom_key_window();
-                        self.titlebar_dbl_time = -1.0;
-                    } else {
-                        self.titlebar_dbl_time = now;
-                        self.titlebar_dbl_pos = p;
-                    }
-                } else {
-                    // 点在标签/按钮上：重置计时，避免与标题栏双击串扰
+        if clicked && let Some(p) = click_pos {
+            if panel_resp.response.rect.contains(p) && !self.titlebar_double_consumed {
+                if now - self.titlebar_dbl_time < 0.5 && self.titlebar_dbl_pos.distance(p) < 6.0 {
+                    crate::sysmenu::zoom_key_window();
                     self.titlebar_dbl_time = -1.0;
+                } else {
+                    self.titlebar_dbl_time = now;
+                    self.titlebar_dbl_pos = p;
                 }
+            } else {
+                // 点在标签/按钮上：重置计时，避免与标题栏双击串扰
+                self.titlebar_dbl_time = -1.0;
             }
         }
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
@@ -1661,6 +1723,24 @@ impl eframe::App for SmartPdfApp {
         // 设置窗口（菜单栏「设置… ⌘,」打开）
         if self.show_settings {
             self.settings_window(&ctx);
+        }
+        if self.updates.visible && !self.show_settings && !self.annotations.dialog_open() {
+            let blocked = if self.tabs.iter().any(|t| t.annotation_busy()) {
+                Some("请等待 PDF 操作完成后再安装。")
+            } else if self
+                .tabs
+                .iter()
+                .any(|t| t.annotation_state().is_some_and(|s| s.dirty))
+            {
+                Some("有未保存的 PDF 修改，请先另存副本或关闭相应标签。")
+            } else if crate::printing::cancelling() {
+                Some("正在取消打印任务，完成后即可安装。")
+            } else if crate::printing::busy() {
+                Some("请先完成或取消打印任务。")
+            } else {
+                None
+            };
+            self.updates.show(&ctx, blocked);
         }
         self.annotation_dialogs(&ctx);
     }
@@ -1792,7 +1872,7 @@ fn list_system_fonts() -> Vec<(String, String)> {
             }
         }
     }
-    out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    out.sort_by_key(|a| a.0.to_lowercase());
     out.dedup_by(|a, b| a.1 == b.1);
     out
 }
@@ -1813,7 +1893,7 @@ fn family_path(family: &str) -> Option<String> {
         let cf_name = CFString::from_str(family);
         let font = CTFontCreateWithName(&cf_name, 12.0, std::ptr::null())?;
         let font: CFRetained<CTFont> = CFRetained::from_raw(font);
-        let attr = font.attribute(&kCTFontURLAttribute)?;
+        let attr = font.attribute(kCTFontURLAttribute)?;
         let url = attr.downcast_ref::<CFURL>()?;
         let cf_path = url.file_system_path(CFURLPathStyle::CFURLPOSIXPathStyle)?;
         let path = cf_path.to_string();
@@ -2015,10 +2095,10 @@ fn save_font_config(path: Option<&str>) -> Result<(), String> {
         Some(p) => std::fs::write(&file, p).map_err(|e| format!("无法写入字体配置：{e}"))?,
         None => {
             // 配置本就不存在时视为已处于默认状态，不算错误。
-            if let Err(e) = std::fs::remove_file(&file) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    return Err(format!("无法删除字体配置：{e}"));
-                }
+            if let Err(e) = std::fs::remove_file(&file)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(format!("无法删除字体配置：{e}"));
             }
         }
     }
@@ -2291,6 +2371,32 @@ mod tests {
         ));
         // 模态优先于演示：演示中若设置窗口也开着，仍要拦下 Close。
         assert!(defer_sys_command(&SysCmd::Close, true, true));
+    }
+
+    #[test]
+    fn notices_keep_all_failures_ahead_of_success() {
+        let mut queue = std::collections::VecDeque::new();
+        for (failed, name) in [
+            (false, "saved"),
+            (true, "A"),
+            (true, "B"),
+            (false, "imported"),
+        ] {
+            super::enqueue_notice(&mut queue, (failed, name.into()));
+        }
+        assert_eq!(
+            queue.into_iter().map(|m| m.1).collect::<Vec<_>>(),
+            ["A", "B", "saved", "imported"]
+        );
+    }
+
+    #[test]
+    fn closing_last_tab_clears_clipboard_selection() {
+        let (mut app, _) = reader_with_pdf();
+        app.annotations
+            .restore_pdf_text_state(Some(crate::text_selection::TextSelection::default()), None);
+        app.close_tab_now(0);
+        assert!(!app.has_pdf_text_selection());
     }
 
     #[test]

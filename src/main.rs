@@ -11,6 +11,7 @@ mod skim_notes;
 mod sysmenu;
 mod tab;
 mod text_selection;
+mod update;
 
 use std::path::PathBuf;
 use std::sync::Arc;

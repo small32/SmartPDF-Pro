@@ -1,7 +1,7 @@
 //! macOS 原生打印（⌘P）。
 //!
 //! - PDF：从标签页请求当前 PDF 快照，交给 PDFKit 矢量打印，包含页面编辑和批注。
-//! - EPUB/CBZ/OFD 等非 PDF：按位图预算逐页渲染，用 MuPDF 合成内存中的 PDF，
+//! - EPUB/CBZ/OFD 等非 PDF：按位图预算逐页渲染，压缩并写入临时 PDF，
 //!   再走同一条 PDFKit 打印链路（这些格式本身没有可交给系统的 PDF 数据流）。
 //!
 //! 准备打印数据（非 PDF 的整本栅格化）在后台线程完成，避免阻塞 egui UI；
@@ -12,13 +12,13 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
 
 use block2::RcBlock;
 use eframe::egui::Context;
-use mupdf::pdf::{InsertImageOptions, PageImageSource, PdfDocument, PdfWriteOptions};
-use mupdf::{Colorspace, Pixmap, Rect, Size};
+mod raster;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -28,6 +28,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSData, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString};
 use objc2_pdf_kit::{PDFDocument, PDFPrintScalingMode, PDFView};
+use raster::raster_pdf;
 
 use crate::document::{Document, RenderedPage, clamp_render_scale};
 use crate::tab::DocTab;
@@ -103,9 +104,35 @@ fn remove_closed_previews() {
     });
 }
 
+enum PrintInput {
+    Pdf(Receiver<Result<Arc<[u8]>, String>>),
+    Raster(
+        Receiver<Result<tempfile::NamedTempFile, String>>,
+        Arc<AtomicBool>,
+    ),
+}
+
+enum ReadyData {
+    Pdf(Arc<[u8]>),
+    Raster(tempfile::NamedTempFile),
+}
+
+impl PrintInput {
+    fn cancelled(&self) -> bool {
+        matches!(self, Self::Raster(_,flag) if flag.load(Ordering::Relaxed))
+    }
+
+    fn receive(&self) -> Result<Result<ReadyData, String>, TryRecvError> {
+        match self {
+            Self::Pdf(rx) => rx.try_recv().map(|r| r.map(ReadyData::Pdf)),
+            Self::Raster(rx, _) => rx.try_recv().map(|r| r.map(ReadyData::Raster)),
+        }
+    }
+}
+
 /// 后台准备中的打印任务（仅主线程访问）。
 struct PrintTask {
-    rx: Receiver<Result<Arc<[u8]>, String>>,
+    rx: PrintInput,
     preview: bool,
     title: String,
 }
@@ -125,6 +152,17 @@ pub fn print_preview(tab: &DocTab, ctx: &Context) -> Result<(), String> {
 }
 
 fn start_print(tab: &DocTab, preview: bool, ctx: &Context) -> Result<(), String> {
+    let raster = tab.doc.original_pdf().is_none();
+    if PENDING_PRINT.with(|p| {
+        let tasks = p.borrow();
+        tasks.len() >= 4
+            || (raster
+                && tasks
+                    .iter()
+                    .any(|task| matches!(task.rx, PrintInput::Raster(..))))
+    }) {
+        return Err("打印准备队列已满，请等待当前任务完成".into());
+    }
     let rx = request_print_data(tab, ctx)?;
     let title = tab.title.clone();
     PENDING_PRINT.with(|p| p.borrow_mut().push_back(PrintTask { rx, preview, title }));
@@ -132,54 +170,92 @@ fn start_print(tab: &DocTab, preview: bool, ctx: &Context) -> Result<(), String>
     Ok(())
 }
 
-fn request_print_data(
-    tab: &DocTab,
-    ctx: &Context,
-) -> Result<Receiver<Result<Arc<[u8]>, String>>, String> {
+fn request_print_data(tab: &DocTab, ctx: &Context) -> Result<PrintInput, String> {
     if tab.doc.original_pdf().is_some() {
         // 由同一个 worker 按提交顺序处理编辑和快照，刚提交的修改也会被打印。
-        return tab.request_pdf_snapshot();
+        return tab.request_pdf_snapshot().map(PrintInput::Pdf);
     }
 
     let source = tab.doc.source();
     let (tx, rx) = channel();
     let worker_ctx = ctx.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
     thread::Builder::new()
         .name("print-prepare".into())
         .spawn(move || {
-            let result = source
-                .open()
-                .and_then(|doc| raster_pdf(&doc))
-                .map(Into::into);
+            let result = source.open().and_then(|doc| raster_pdf(&doc, &flag));
             let _ = tx.send(result);
             worker_ctx.request_repaint();
         })
         .map_err(|e| format!("创建打印任务失败：{e}"))?;
-    Ok(rx)
+    Ok(PrintInput::Raster(rx, cancel))
+}
+
+pub fn busy() -> bool {
+    ACTIVE_PRINT.get().is_some() || PENDING_PRINT.with(|tasks| !tasks.borrow().is_empty())
+}
+
+pub fn cancelling() -> bool {
+    PENDING_PRINT.with(|tasks| tasks.borrow().iter().any(|t| t.rx.cancelled()))
+}
+
+pub fn pending_count() -> usize {
+    PENDING_PRINT.with(|p| p.borrow().iter().filter(|t| !t.rx.cancelled()).count())
+}
+
+/// 仅取消尚未进入系统面板的任务。转换线程退出前继续保留它的名额。
+pub fn cancel_pending() {
+    PENDING_PRINT.with(|p| {
+        p.borrow_mut().retain(|task| match &task.rx {
+            PrintInput::Pdf(_) => false,
+            PrintInput::Raster(_, flag) => {
+                flag.store(true, Ordering::Relaxed);
+                true
+            }
+        })
+    });
 }
 
 /// 每帧由 UI 调用：数据准备好后在主线程弹出打印面板或预览窗口。
 pub fn poll(ctx: &Context) -> Option<String> {
     remove_closed_previews();
-    let task = PENDING_PRINT.with(|p| p.borrow_mut().pop_front())?;
-    let result = match task.rx.try_recv() {
-        Ok(bytes) => bytes
-            .and_then(|bytes| pdf_document(&bytes))
-            .and_then(|doc| {
-                if task.preview {
-                    show_preview(&doc, &task.title, ctx);
-                    Ok(())
-                } else {
-                    print_document(&doc)
+    let ready = PENDING_PRINT.with(|p| {
+        let mut tasks = p.borrow_mut();
+        for _ in 0..tasks.len() {
+            let task = tasks.pop_front()?;
+            if task.rx.cancelled() {
+                if matches!(task.rx.receive(), Err(TryRecvError::Empty)) {
+                    tasks.push_back(task);
                 }
-            }),
-        Err(TryRecvError::Empty) => {
-            PENDING_PRINT.with(|p| p.borrow_mut().push_front(task));
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
-            return None;
+                continue;
+            }
+            if !task.preview && ACTIVE_PRINT.get().is_some() {
+                tasks.push_back(task);
+                continue;
+            }
+            match task.rx.receive() {
+                Ok(result) => return Some((task, result)),
+                Err(TryRecvError::Empty) => tasks.push_back(task),
+                Err(TryRecvError::Disconnected) => {
+                    return Some((task, Err("打印任务线程已退出".into())));
+                }
+            }
         }
-        Err(TryRecvError::Disconnected) => Err("打印任务线程已退出".into()),
-    };
+        if !tasks.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        None
+    });
+    let (task, data) = ready?;
+    let result = data.and_then(pdf_document).and_then(|doc| {
+        if task.preview {
+            show_preview(&doc, &task.title, ctx);
+            Ok(())
+        } else {
+            print_document(&doc)
+        }
+    });
     ctx.request_repaint();
     result.err().map(|error| {
         let action = if task.preview {
@@ -192,8 +268,18 @@ pub fn poll(ctx: &Context) -> Option<String> {
     })
 }
 
-fn pdf_document(bytes: &[u8]) -> Result<Retained<PDFDocument>, String> {
-    let data = NSData::with_bytes(bytes);
+fn pdf_document(input: ReadyData) -> Result<Retained<PDFDocument>, String> {
+    let data = match input {
+        ReadyData::Pdf(bytes) => NSData::with_bytes(&bytes),
+        ReadyData::Raster(file) => {
+            let path = file.path().to_str().ok_or("打印临时路径无效")?;
+            NSData::dataWithContentsOfFile_options_error(
+                &NSString::from_str(path),
+                objc2_foundation::NSDataReadingOptions::MappedAlways,
+            )
+            .map_err(|e| format!("读取打印临时文件失败：{e}"))?
+        }
+    };
     let document = unsafe { PDFDocument::initWithData(PDFDocument::alloc(), &data) }
         .ok_or_else(|| "系统无法打开该文档进行打印".to_string())?;
     if unsafe { document.isLocked() } {
@@ -220,6 +306,7 @@ define_class!(
             };
             if current {
                 PRINT_RESULTS.with(|results| results.borrow_mut().push(message));
+                crate::sysmenu::wake_ui();
             }
             PRINT_DELEGATES.with(|delegates| {
                 let finished = self as *const Self as *const ();
@@ -395,52 +482,10 @@ fn show_preview(pdf_doc: &Retained<PDFDocument>, title: &str, ctx: &Context) {
     });
 }
 
-/// 把每页位图作为图像插入 PDF。通过返回 Result 的 MuPDF API 明确完成写入。
-fn raster_pdf(doc: &Document) -> Result<Vec<u8>, String> {
-    if doc.page_count == 0 {
-        return Err("文档没有可打印的页面".into());
-    }
-    let mut pdf = PdfDocument::new();
-    for page_idx in 0..doc.page_count {
-        let (w_pt, h_pt) = doc.page_size_pt(page_idx);
-        if ![w_pt, h_pt]
-            .iter()
-            .all(|size| size.is_finite() && *size > 0.0)
-        {
-            return Err(format!("第 {} 页的纸张尺寸无效", page_idx + 1));
-        }
-        let scale = clamp_render_scale(w_pt, h_pt, PRINT_SCALE, MAX_PRINT_SIDE, MAX_PRINT_PIXELS);
-        let RenderedPage {
-            rgba,
-            width,
-            height,
-        } = doc.render_page(page_idx, scale)?;
-        let mut pixmap =
-            Pixmap::new_with_w_h(&Colorspace::device_rgb(), width as i32, height as i32, true)
-                .map_err(|e| e.to_string())?;
-        pixmap.samples_mut().copy_from_slice(&rgba);
-        let mut page = pdf
-            .new_page(Size::new(w_pt, h_pt))
-            .map_err(|e| e.to_string())?;
-        page.insert_image(
-            &mut pdf,
-            Rect::new(0.0, 0.0, w_pt, h_pt),
-            PageImageSource::Pixmap(&pixmap),
-            InsertImageOptions::default(),
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    let mut options = PdfWriteOptions::default();
-    options.set_compress(true).set_compress_images(true);
-    let mut bytes = Vec::new();
-    pdf.write_to_with_options(&mut bytes, options)
-        .map_err(|e| e.to_string())?;
-    Ok(bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mupdf::{Size, pdf::PdfDocument};
     use std::path::Path;
 
     #[test]
@@ -462,12 +507,12 @@ mod tests {
             let mut tasks = pending.borrow_mut();
             tasks.clear();
             tasks.push_back(PrintTask {
-                rx: rx_a,
+                rx: PrintInput::Pdf(rx_a),
                 preview: false,
                 title: "A".into(),
             });
             tasks.push_back(PrintTask {
-                rx: rx_b,
+                rx: PrintInput::Pdf(rx_b),
                 preview: true,
                 title: "B".into(),
             });
@@ -482,7 +527,7 @@ mod tests {
         );
         output.textures_delta.clear();
         PENDING_PRINT.with(|pending| {
-            let mut tasks = pending.borrow_mut();
+            let tasks = pending.borrow();
             assert_eq!(
                 tasks
                     .iter()
@@ -490,9 +535,33 @@ mod tests {
                     .collect::<Vec<_>>(),
                 ["A", "B"]
             );
-            tasks.clear();
         });
+        tx_b.send(Err("ready".into())).unwrap();
+        assert!(poll(&ctx).unwrap().contains("ready"));
+        assert_eq!(PENDING_PRINT.with(|p| p.borrow().len()), 1);
+        PENDING_PRINT.with(|p| p.borrow_mut().clear());
         drop((tx_a, tx_b));
+    }
+
+    #[test]
+    fn cancelling_pending_print_releases_slot_after_worker_exits() {
+        let (tx, rx) = channel();
+        let flag = Arc::new(AtomicBool::new(false));
+        PENDING_PRINT.with(|p| {
+            p.borrow_mut().push_back(PrintTask {
+                rx: PrintInput::Raster(rx, flag.clone()),
+                preview: false,
+                title: "cancel".into(),
+            })
+        });
+        cancel_pending();
+        assert_eq!(pending_count(), 0);
+        assert!(cancelling());
+        assert!(flag.load(Ordering::Relaxed));
+        tx.send(Err("cancelled".into())).unwrap();
+        assert!(poll(&Context::default()).is_none());
+        assert!(PENDING_PRINT.with(|p| p.borrow().is_empty()));
+        assert!(!cancelling());
     }
 
     #[test]
@@ -501,7 +570,7 @@ mod tests {
         tx.send(Err("测试错误".into())).unwrap();
         PENDING_PRINT.with(|pending| {
             pending.borrow_mut().push_back(PrintTask {
-                rx,
+                rx: PrintInput::Pdf(rx),
                 preview: true,
                 title: "示例".into(),
             })
@@ -537,8 +606,10 @@ mod tests {
         .unwrap();
 
         // UI 尚未取走编辑结果，快照也必须包含刚提交的批注。
-        let bytes = request_print_data(&tab, &ctx)
-            .unwrap()
+        let PrintInput::Pdf(receiver) = request_print_data(&tab, &ctx).unwrap() else {
+            panic!()
+        };
+        let bytes = receiver
             .recv_timeout(Duration::from_secs(15))
             .unwrap()
             .unwrap();
@@ -581,8 +652,10 @@ mod tests {
             &ctx,
         )
         .unwrap();
-        let bytes = request_print_data(&tab, &ctx)
-            .unwrap()
+        let PrintInput::Pdf(receiver) = request_print_data(&tab, &ctx).unwrap() else {
+            panic!()
+        };
+        let bytes = receiver
             .recv_timeout(Duration::from_secs(15))
             .unwrap()
             .unwrap();
@@ -594,7 +667,9 @@ mod tests {
     #[test]
     fn raster_print_pdf_preserves_page_sizes_and_embeds_each_image() {
         let doc = Document::open(Path::new("samples/sample.ofd")).unwrap();
-        let bytes = raster_pdf(&doc).unwrap();
+        assert!(raster_pdf(&doc, &AtomicBool::new(true)).is_err());
+        let file = raster_pdf(&doc, &AtomicBool::new(false)).unwrap();
+        let bytes = std::fs::read(file.path()).unwrap();
         let pdf = PdfDocument::from_bytes(&bytes).unwrap();
         assert_eq!(pdf.page_count().unwrap() as usize, doc.page_count);
         for index in 0..doc.page_count {
@@ -623,7 +698,8 @@ mod tests {
         let (width, height) = doc.page_size_pt(0);
         assert!(f64::from(width * height * PRINT_SCALE.powi(2)) > MAX_PRINT_PIXELS as f64);
 
-        let bytes = raster_pdf(&doc).unwrap();
+        let file = raster_pdf(&doc, &AtomicBool::new(false)).unwrap();
+        let bytes = std::fs::read(file.path()).unwrap();
         let pdf = PdfDocument::from_bytes(&bytes).unwrap();
         let page = pdf.load_pdf_page(0).unwrap();
         let bounds = page.bounds().unwrap();

@@ -8,8 +8,10 @@ pub(super) fn delete_pages(doc: &mut PdfDocument, pages: Vec<usize>) -> Result<(
         .iter()
         .map(|&page| doc.find_page(page as i32)?.as_indirect())
         .collect::<Result<HashSet<_>, _>>()?;
-    prune_deleted_widgets(doc, &removed)?;
+    let (mut deleted, kept) = page_annotation_ids(doc, &removed)?;
+    prune_deleted_widgets(doc, &removed, &kept, &mut deleted)?;
     doc.delete_pages(PageSelection::Pages(pages))?;
+    unlink_annotations(doc, &deleted)?;
 
     // Destinations, form fields and tags can reference a page outside the page tree.
     // Unlink those objects so PDF garbage collection can discard the deleted page.
@@ -63,13 +65,10 @@ pub(super) fn delete_pages(doc: &mut PdfDocument, pages: Vec<usize>) -> Result<(
 }
 
 // Widget 的 /P 可省略，优先按各页 Annots 判定归属。
-fn prune_deleted_widgets(doc: &PdfDocument, removed: &HashSet<i32>) -> Result<(), Error> {
-    let Some(form) = doc.catalog()?.get_dict("AcroForm")? else {
-        return Ok(());
-    };
-    let Some(fields) = form.get_dict("Fields")? else {
-        return Ok(());
-    };
+fn page_annotation_ids(
+    doc: &PdfDocument,
+    removed: &HashSet<i32>,
+) -> Result<(HashSet<i32>, HashSet<i32>), Error> {
     let mut deleted = HashSet::new();
     let mut kept = HashSet::new();
     for index in 0..doc.page_count()? {
@@ -93,11 +92,70 @@ fn prune_deleted_widgets(doc: &PdfDocument, removed: &HashSet<i32>) -> Result<()
         }
     }
     deleted.retain(|id| !kept.contains(id));
-    prune_fields(fields, removed, &kept, &mut deleted, 0)?;
+    Ok((deleted, kept))
+}
+
+// 仍被回复引用的批注不会被垃圾回收。保留回复正文，解除失效的关联。
+pub(crate) fn unlink_annotations(doc: &PdfDocument, deleted: &HashSet<i32>) -> Result<(), Error> {
+    if deleted.is_empty() {
+        return Ok(());
+    }
+    for page in 0..doc.page_count()? {
+        let Some(mut annots) = doc.find_page(page)?.get_dict("Annots")? else {
+            continue;
+        };
+        if !annots.is_array()? {
+            continue;
+        }
+        for i in (0..annots.len()? as i32).rev() {
+            let Some(mut annotation) = annots.get_array(i)? else {
+                continue;
+            };
+            if !annotation.is_dict()? {
+                continue;
+            }
+            if removed_reference(&annotation, deleted)? {
+                // 同一个间接对象仍在另一页上使用时，不要悄悄删除另一页的批注。
+                return Err(super::invalid("多个页面共享同一批注，无法单独删除"));
+            }
+            for key in ["IRT", "Popup", "Parent"] {
+                if let Some(target) = annotation.get_dict(key)?
+                    && removed_reference(&target, deleted)?
+                {
+                    if key == "Parent"
+                        && super::name_is(annotation.get_dict("Subtype")?.as_ref(), b"Popup")?
+                    {
+                        annots.array_delete(i)?;
+                        break;
+                    }
+                    annotation.dict_delete(key)?;
+                    if key == "IRT" {
+                        annotation.dict_delete("RT")?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prune_deleted_widgets(
+    doc: &PdfDocument,
+    removed: &HashSet<i32>,
+    kept: &HashSet<i32>,
+    deleted: &mut HashSet<i32>,
+) -> Result<(), Error> {
+    let Some(form) = doc.catalog()?.get_dict("AcroForm")? else {
+        return Ok(());
+    };
+    let Some(fields) = form.get_dict("Fields")? else {
+        return Ok(());
+    };
+    prune_fields(fields, removed, kept, deleted, 0)?;
     if let Some(mut order) = form.get_dict("CO")? {
         for index in (0..order.len()? as i32).rev() {
             if let Some(field) = order.get_array(index)?
-                && removed_reference(&field, &deleted)?
+                && removed_reference(&field, deleted)?
             {
                 order.array_delete(index)?;
             }
@@ -176,6 +234,57 @@ mod tests {
 
     use super::*;
     use crate::{annotations::PdfEditor, page_edit::PageEdit};
+
+    #[test]
+    fn reply_does_not_retain_deleted_note_or_page() {
+        use crate::annotations::AnnotationCommand;
+        let mut pdf = PdfDocument::new();
+        for _ in 0..2 {
+            pdf.new_page(Size::new(200., 300.)).unwrap();
+        }
+        let mut original = None;
+        for (i, text) in ["private-83271", "reply-83271"].iter().enumerate() {
+            let mut note = pdf
+                .new_object_from_str(&format!(
+                    "<< /Type /Annot /Subtype /Text /Contents ({text}) /Rect [10 10 30 30] >>"
+                ))
+                .unwrap();
+            if let Some(parent) = original.take() {
+                note.dict_put("IRT", parent).unwrap();
+            }
+            let note = pdf.add_object(&note).unwrap();
+            let mut annots = pdf.new_array().unwrap();
+            annots.array_push(note.clone()).unwrap();
+            pdf.find_page(i as i32)
+                .unwrap()
+                .dict_put("Annots", annots)
+                .unwrap();
+            original = Some(note);
+        }
+        let mut bytes = Vec::new();
+        pdf.write_to(&mut bytes).unwrap();
+        for whole_page in [false, true] {
+            let mut editor = PdfEditor::open(&bytes).unwrap();
+            if whole_page {
+                editor
+                    .apply_page_edit(PageEdit::Delete { pages: vec![0] })
+                    .unwrap();
+            } else {
+                let id = editor.state().items[0].id;
+                editor.apply(AnnotationCommand::Delete { id }).unwrap();
+            }
+            let saved = editor.snapshot().unwrap();
+            assert!(
+                !saved
+                    .windows(b"private-83271".len())
+                    .any(|w| w == b"private-83271")
+            );
+            let reopened = PdfEditor::open(&saved).unwrap();
+            assert_eq!(reopened.state().items[0].text, "reply-83271");
+            editor.apply(AnnotationCommand::Undo).unwrap();
+            assert_eq!(editor.state().items.len(), 2);
+        }
+    }
 
     #[test]
     fn deletion_prunes_private_fields_and_keeps_shared_widgets() {

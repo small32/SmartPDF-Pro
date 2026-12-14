@@ -419,10 +419,8 @@ impl SmartPdfApp {
         });
         if cancel {
             self.page_editor.cancel_crop();
-        } else if apply {
-            if let Some(rect) = bounds {
-                self.submit_page_edit(index, PageEdit::Crop { page, rect }, ui.ctx());
-            }
+        } else if apply && let Some(rect) = bounds {
+            self.submit_page_edit(index, PageEdit::Crop { page, rect }, ui.ctx());
         }
     }
 

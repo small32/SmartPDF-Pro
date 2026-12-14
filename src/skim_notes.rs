@@ -166,7 +166,9 @@ impl<'a> NoteValues<'a> {
                     return None;
                 }
                 let quads = points
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|quad| {
                         normalize_quad_order([
                             point(&quad[0])?,
@@ -204,8 +206,9 @@ impl<'a> NoteValues<'a> {
             .or_else(|| get("string"))
             .and_then(|v| self.string(v))
             .unwrap_or("");
-        // Markup/Ink 的几何本身就是笔记内容，这类空文本笔记仍需导入（E-2）。
-        let has_geometry = !matches!(geometry, SkimGeometry::Bounds);
+        // Square/Markup/Ink 的几何本身就是笔记内容，这类空文本笔记仍需导入（E-2）。
+        let has_geometry =
+            kind == AnnotationKind::Rectangle || !matches!(geometry, SkimGeometry::Bounds);
         let body = match get("text").map_or(Ok(None), |value| self.note_body(value)) {
             Ok(body) => body,
             Err(()) => {
@@ -222,7 +225,7 @@ impl<'a> NoteValues<'a> {
             _ => title.to_owned(),
         };
         // 无任何内容的笔记不导入：标题与正文均空的文本笔记（与正文解析失败
-        // 分支语义对齐），以及无文本且仅有矩形 bounds 的几何笔记；含 NUL 的
+        // 分支语义对齐），矩形框本身也属于可见内容；含 NUL 的
         // 笔记同样跳过。
         if text.contains('\0') || (text.trim().is_empty() && !has_geometry) {
             return None;
@@ -468,6 +471,18 @@ mod tests {
             panic!("expected ink geometry");
         };
         assert_eq!(strokes, &[vec![[62.0, -5.0], [90.0, 10.0]]]);
+    }
+
+    #[test]
+    fn empty_square_is_visible_geometry() {
+        let square = dict([
+            ("type", string("Square")),
+            ("pageIndex", Value::Integer(0.into())),
+            ("bounds", string("{{0,0},{120,50}}")),
+        ]);
+        let imported = parse_notes(&binary(Value::Array(vec![square]))).unwrap();
+        assert_eq!(imported.notes[0].kind, AnnotationKind::Rectangle);
+        assert_eq!(imported.skipped, 0);
     }
 
     #[test]

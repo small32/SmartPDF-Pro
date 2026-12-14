@@ -51,7 +51,6 @@ struct AnnotationDrag {
 pub(super) struct PendingTextSelection {
     path: PathBuf,
     page: usize,
-    markup: Option<AnnotationKind>,
     response: Receiver<Result<TextSelection, String>>,
 }
 
@@ -315,11 +314,11 @@ impl SmartPdfApp {
         }
     }
 
-    pub(super) fn poll_pdf_text_selection(&mut self, ctx: &Context) {
+    pub(super) fn poll_pdf_text_selection(&mut self, _ctx: &Context) {
         let Some(pending) = self.annotations.pending_text.take() else {
             return;
         };
-        let Some(index) = self
+        let Some(_) = self
             .active_idx()
             .filter(|&index| self.tabs[index].path == pending.path)
         else {
@@ -340,9 +339,6 @@ impl SmartPdfApp {
                     return;
                 }
                 self.annotations.text_selection = Some(selection);
-                if let Some(kind) = pending.markup {
-                    self.apply_text_markup(index, kind, ctx);
-                }
             }
             Ok(_) => {}
             Err(error) => self.set_status(error),
@@ -601,7 +597,10 @@ impl SmartPdfApp {
         ctx: &Context,
     ) -> bool {
         let tab = &mut self.tabs[index];
-        if tab.annotation_state().is_none() || tab.annotation_busy() {
+        if tab.annotation_state().is_none()
+            || (tab.annotation_busy()
+                && !(tab.writing_ink() && matches!(command, AnnotationCommand::AddInk { .. })))
+        {
             self.set_status("请等待当前 PDF 操作完成".to_owned());
             return false;
         }
@@ -692,7 +691,7 @@ impl SmartPdfApp {
             id: Some(item.id),
             page: item.page,
             kind: item.kind,
-            bounds: item.rect,
+            bounds: item.edit_bounds(),
             text: item.text.clone(),
             focus_text: true,
             submitted: false,
@@ -717,7 +716,9 @@ impl SmartPdfApp {
             && !self.annotations.dialog_open()
             && (self.annotations.tool == AnnotationTool::TextSelect
                 || (self.tabs[index].annotation_state().is_some()
-                    && !self.tabs[index].annotation_busy()));
+                    && (!self.tabs[index].annotation_busy()
+                        || (self.annotations.tool == AnnotationTool::Ink
+                            && self.tabs[index].writing_ink()))));
         let cropping = self.page_editor.cropping_page(page);
         let crop_enabled = cropping && !self.tabs[index].annotation_busy();
         let sense = if crop_enabled {
@@ -807,10 +808,10 @@ impl SmartPdfApp {
                         })
                         .map(|item| item.id);
                     self.annotations.selection = hit;
-                    if response.double_clicked() {
-                        if let Some(id) = hit {
-                            self.edit_annotation_draft(index, id);
-                        }
+                    if response.double_clicked()
+                        && let Some(id) = hit
+                    {
+                        self.edit_annotation_draft(index, id);
                     }
                 }
             }
@@ -818,20 +819,20 @@ impl SmartPdfApp {
                 if response.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
                 }
-                if response.clicked_by(primary) {
-                    if let Some(point) = pointer {
-                        self.annotations.draft = Some(AnnotationDraft {
-                            path: self.tabs[index].path.clone(),
-                            id: None,
-                            page,
-                            kind: AnnotationKind::Note,
-                            bounds: coords.note_bounds(coords.to_page(point)),
-                            text: String::new(),
-                            focus_text: true,
-                            submitted: false,
-                            submission_error: None,
-                        });
-                    }
+                if response.clicked_by(primary)
+                    && let Some(point) = pointer
+                {
+                    self.annotations.draft = Some(AnnotationDraft {
+                        path: self.tabs[index].path.clone(),
+                        id: None,
+                        page,
+                        kind: AnnotationKind::Note,
+                        bounds: coords.note_bounds(coords.to_page(point)),
+                        text: String::new(),
+                        focus_text: true,
+                        submitted: false,
+                        submission_error: None,
+                    });
                 }
             }
             _ => self.handle_annotation_drag(ui, index, page, coords, response),
@@ -894,10 +895,8 @@ impl SmartPdfApp {
             let released = ui.input(|input| {
                 collect_ink_events(&mut drag.ink_points, coords, &input.events, started)
             });
-            if !released {
-                if let Some(point) = pointer {
-                    append_ink_point(&mut drag.ink_points, coords.to_page(point));
-                }
+            if !released && let Some(point) = pointer {
+                append_ink_point(&mut drag.ink_points, coords.to_page(point));
             }
         }
         if response.drag_stopped_by(primary) {
@@ -969,6 +968,14 @@ impl SmartPdfApp {
             {
                 return;
             }
+            if let Some(kind) = tool.markup() {
+                if let Err(error) =
+                    self.tabs[index].mark_text(page, [start.x, start.y], [end.x, end.y], kind, ctx)
+                {
+                    self.set_status(error);
+                }
+                return;
+            }
             match self.tabs[index].request_text_selection(
                 page,
                 [start.x, start.y],
@@ -979,7 +986,6 @@ impl SmartPdfApp {
                     self.annotations.pending_text = Some(PendingTextSelection {
                         path: self.tabs[index].path.clone(),
                         page,
-                        markup: tool.markup(),
                         response,
                     })
                 }

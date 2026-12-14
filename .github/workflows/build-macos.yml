@@ -55,6 +55,24 @@ jobs:
             SmartPDF-Pro-macOS-arm64.zip
           if-no-files-found: error
 
+      - name: Sign and verify update archives
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          UPDATE_KEY: ${{ secrets.SMARTPDF_UPDATE_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$UPDATE_KEY" || { echo "Missing SMARTPDF_UPDATE_KEY"; exit 1; }
+          umask 077
+          key=$(mktemp "$RUNNER_TEMP/smartpdf-signing.XXXXXXXX")
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$UPDATE_KEY" > "$key"
+          unset UPDATE_KEY
+          for arch in arm64 x86_64; do
+            archive="SmartPDF-Pro-macOS-$arch.zip"
+            ssh-keygen -Y sign -f "$key" -n smartpdf-update "$archive"
+            ssh-keygen -Y verify -f packaging/update-signers -I smartpdf -n smartpdf-update -s "$archive.sig" < "$archive"
+          done
+
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
@@ -63,5 +81,7 @@ jobs:
           files: |
             SmartPDF-Pro-macOS-x86_64.zip
             SmartPDF-Pro-macOS-arm64.zip
+            SmartPDF-Pro-macOS-x86_64.zip.sig
+            SmartPDF-Pro-macOS-arm64.zip.sig
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

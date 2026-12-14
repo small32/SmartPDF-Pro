@@ -92,10 +92,10 @@ fn selection_between(page: usize, lines: &[Vec<Glyph>], start: Point, end: Point
 
         let mut merged: Vec<Quad> = Vec::new();
         for glyph in glyphs.iter().filter(|glyph| usable_quad(&glyph.quad)) {
-            if let Some(previous) = merged.last_mut() {
-                if merge_neighbor(previous, glyph) {
-                    continue;
-                }
+            if let Some(previous) = merged.last_mut()
+                && merge_neighbor(previous, glyph)
+            {
+                continue;
             }
             merged.push(glyph.quad.clone());
         }

@@ -1,6 +1,6 @@
 [package]
 name = "smartpdf-pro"
-version = "0.5.1"
+version = "0.5.3"
 edition = "2024"
 description = "SmartPDF Pro - 面向 macOS 的轻量多格式阅读器（PDF/EPUB/CBZ 等）"
 
@@ -8,6 +8,14 @@ description = "SmartPDF Pro - 面向 macOS 的轻量多格式阅读器（PDF/EPU
 # MuPDF 安全 Rust 绑定，默认 features 自带 PDF/EPUB/MOBI/CBZ/FB2/XPS/SVG 支持
 mupdf = "0.8"
 url = "2"
+flate2 = "1"
+# GitHub Releases 更新检查、校验和 macOS 应用包原子交换
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
+libc = "0.2"
 # OFD（开放版式文档 GB/T 33190—2016）：MuPDF 不支持该格式，
 # 由纯 Rust 的 ofd-core 负责解析与渲染页面像素。
 ofd-core = { git = "https://github.com/ofd-utility/ofd-utility.git", package = "ofd-core", rev = "d603791e933a81936b23c91dcab90fdc4c2c0edf" }

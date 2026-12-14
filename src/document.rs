@@ -1,6 +1,7 @@
 //! 文档层。
 //! - 对 MuPDF 的封装：PDF/EPUB/MOBI/CBZ/FB2/XPS/SVG 等格式；
 //! - 对 ofd-core 的封装：OFD（GB/T 33190—2016）格式。
+//!
 //! 统一对外暴露页数、页尺寸（pt）与按缩放渲染页面像素的接口。
 
 use std::io::Cursor;

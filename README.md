@@ -26,6 +26,22 @@ MuPDF 内置解析器：**PDF、EPUB、MOBI/AZW3、FB2、CBZ、XPS、SVG** —�
 与 SumatraPDF 的多格式卖点一一对应。**OFD（GB/T 33190—2016）** 不在 MuPDF 之列，
 由项目依赖的 `ofd-core` 渲染。
 
+## 在线更新
+
+在 macOS 菜单 **SmartPDF Pro → 检查更新…** 中查看版本、更新说明和更新设置。默认每次启动仅向 GitHub 查询一次最新正式版，不上传文档内容或文件路径。可以关闭启动检查，或忽略指定版本。手动检查仍会显示被忽略的版本。
+
+- 选择 **下载更新** 后，应用按当前运行版本的架构下载 ZIP，显示进度并允许取消。关闭应用后需要重新下载。
+- 选择 **安装并重新启动** 前，请先另存未保存的修改，并完成打印任务。旧窗口会保留到新版完成首帧并确认启动。启动失败或 45 秒内没有收到确认时，应用会尝试回滚。若回滚失败，错误消息会显示旧版备份位置。更新日志在 `~/Library/Logs/SmartPDF Pro/update.log`。
+- 若只想收到通知，可关闭应用内更新。安装目录不可写、应用被重命名或发布包缺少校验信息时，请到 [GitHub Releases](https://github.com/small32/SmartPDF-Pro/releases/latest) 手动安装。
+
+更新器检查 GitHub 资产的 SHA-256 和发布者 Ed25519 签名，并核对应用标识、版本、处理器架构及 macOS 代码签名。未签名的旧版本只提供发布页入口。安装使用系统的 `/usr/bin/ssh-keygen` 验证签名，缺少该工具时会停止安装。
+
+### 发布者配置
+
+- 首次发布前，在 GitHub Actions 中设置 `SMARTPDF_UPDATE_KEY`，内容为与 `packaging/update-signers` 公钥配对的 OpenSSH Ed25519 专用私钥。私钥应单独备份，禁止提交到仓库。限制版本标签及发布工作流的写入权限。
+- 标签发布会为两种架构的 ZIP 生成并验证同名 `.zip.sig` 文件。签名身份为 `smartpdf`，命名空间为 `smartpdf-update`。缺少密钥或签名不匹配会中止发布。普通分支构建和测试不需要私钥。
+- 标签、Cargo 版本和 Info.plist 版本需一致。密钥轮换前，先用旧密钥签发信任新公钥的过渡版本，并更新签名回归样本 `packaging/update-test.sig`。
+
 ## 功能
 
 - ✅ 多格式打开：`⌘O`、**命令行传参**（`smartpdf-pro 文档.pdf`）

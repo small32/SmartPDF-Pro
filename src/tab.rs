@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use egui::{ColorImage, Context, TextureHandle, TextureId, TextureOptions};
 
-use crate::annotations::{Annotation, AnnotationCommand, AnnotationState, PageChange, PdfEditor};
+use crate::annotations::{
+    Annotation, AnnotationCommand, AnnotationKind, AnnotationState, PageChange, PdfEditor,
+};
 use crate::document::{
     Document, DocumentSource, RenderedPage, clamp_render_scale, render_mu_page, scale_px_per_pt,
 };
@@ -96,7 +98,9 @@ enum WorkerRequest {
     ExtractPages(Vec<usize>, PathBuf, Context),
     MergePdf(PathBuf, usize, Context),
     SaveAnnotatedPdf(PathBuf, Context),
-    PdfSnapshot(Sender<PdfSnapshot>),
+    PdfSnapshot(Sender<PdfSnapshot>, bool),
+    MarkText(usize, [f32; 2], [f32; 2], AnnotationKind, Context),
+    ContinueInk(AnnotationCommand, Context),
     SelectText {
         page: usize,
         start: [f32; 2],
@@ -204,6 +208,26 @@ impl WorkerDocument {
             changed_pages: BTreeSet::new(),
             page_change: None,
             message: None,
+        })
+    }
+
+    // 解析和写入属于同一个编辑请求，不能让另存或打印插到两步之间。
+    fn mark_text(
+        &mut self,
+        page: usize,
+        start: [f32; 2],
+        end: [f32; 2],
+        kind: AnnotationKind,
+    ) -> AnnotationResult {
+        let selection = self.select_text(page, start, end)?;
+        if selection.quads.is_empty() || selection.text.trim().is_empty() {
+            return Err("未选中文字。没有文字层的页面可以使用画笔或矩形".into());
+        }
+        self.edit_annotation(AnnotationCommand::AddMarkup {
+            page,
+            kind,
+            quads: selection.quads,
+            text: selection.text,
         })
     }
 
@@ -315,10 +339,10 @@ impl WorkerDocument {
     }
 
     fn snapshot(&self) -> PdfSnapshot {
-        if let Some(editor) = &self.editor {
-            if editor.has_edits() {
-                return editor.snapshot().map(Into::into);
-            }
+        if let Some(editor) = &self.editor
+            && editor.has_edits()
+        {
+            return editor.snapshot().map(Into::into);
         }
         self.original_pdf
             .clone()
@@ -390,16 +414,34 @@ fn render_worker(
     tx: Sender<RenderResult>,
     annotation_tx: Sender<AnnotationResult>,
 ) {
+    let mut edit_error: Option<String> = None;
     while let Ok(first) = rx.recv() {
         let mut renders = Vec::new();
         for request in std::iter::once(first).chain(rx.try_iter()) {
+            // 同一批连续笔画中任意一笔失败，后续成功的笔画也不能覆盖错误。
+            let continuation = matches!(request, WorkerRequest::ContinueInk(..));
+            let edits_pdf = matches!(
+                request,
+                WorkerRequest::MarkText(..)
+                    | WorkerRequest::EditAnnotation(..)
+                    | WorkerRequest::ContinueInk(..)
+                    | WorkerRequest::EditPages(..)
+                    | WorkerRequest::MergePdf(..)
+                    | WorkerRequest::ImportSkimNotes(..)
+            );
             let (update, ctx) = match request {
                 WorkerRequest::Render(render) => {
                     renders.push(render);
                     continue;
                 }
-                WorkerRequest::PdfSnapshot(reply) => {
-                    let _ = reply.send(doc.snapshot());
+                WorkerRequest::PdfSnapshot(reply, pending) => {
+                    let result = match &edit_error {
+                        Some(error) if pending => {
+                            Err(format!("前置 PDF 操作失败，已取消打印：{error}"))
+                        }
+                        _ => doc.snapshot(),
+                    };
+                    let _ = reply.send(result);
                     continue;
                 }
                 WorkerRequest::SelectText {
@@ -414,7 +456,13 @@ fn render_worker(
                     continue;
                 }
                 WorkerRequest::LoadAnnotations(ctx) => (doc.load_annotations(), ctx),
-                WorkerRequest::EditAnnotation(command, ctx) => (doc.edit_annotation(command), ctx),
+                WorkerRequest::MarkText(page, start, end, kind, ctx) => {
+                    (doc.mark_text(page, start, end, kind), ctx)
+                }
+                WorkerRequest::ContinueInk(command, ctx)
+                | WorkerRequest::EditAnnotation(command, ctx) => {
+                    (doc.edit_annotation(command), ctx)
+                }
                 WorkerRequest::ImportSkimNotes(path, ctx) => (doc.import_skim_notes(&path), ctx),
                 WorkerRequest::EditPages(operation, ctx) => (doc.edit_pages(operation), ctx),
                 WorkerRequest::ExtractPages(pages, path, ctx) => {
@@ -423,6 +471,11 @@ fn render_worker(
                 WorkerRequest::MergePdf(path, at, ctx) => (doc.merge_pdf(&path, at), ctx),
                 WorkerRequest::SaveAnnotatedPdf(path, ctx) => (doc.save_annotated_pdf(path), ctx),
             };
+            if !edits_pdf {
+                edit_error = None;
+            } else if !continuation || update.is_err() {
+                edit_error = update.as_ref().err().cloned();
+            }
             let _ = annotation_tx.send(update);
             ctx.request_repaint();
         }
@@ -477,8 +530,9 @@ pub struct DocTab {
     supports_annotations: bool,
     annotation_rx: Receiver<AnnotationResult>,
     annotation_state: Option<AnnotationState>,
-    annotation_busy: bool,
-    annotation_message: Option<Result<String, String>>,
+    pending_edits: usize,
+    writing_ink: bool,
+    annotation_messages: std::collections::VecDeque<Result<String, String>>,
     /// 最近一次批注加载/操作失败的原因。状态栏消息只显示 5 秒，
     /// 批注面板需要持续展示具体原因，否则用户只看到「批注编辑不可用」。
     annotation_error: Option<String>,
@@ -532,8 +586,9 @@ impl DocTab {
             supports_annotations,
             annotation_rx,
             annotation_state: None,
-            annotation_busy: false,
-            annotation_message: None,
+            pending_edits: 0,
+            writing_ink: false,
+            annotation_messages: Default::default(),
             annotation_error: None,
             layout_revision: 0,
             page_layout_change: None,
@@ -567,11 +622,11 @@ impl DocTab {
     }
 
     pub fn annotation_busy(&self) -> bool {
-        self.annotation_busy
+        self.pending_edits > 0
     }
 
     pub fn take_annotation_message(&mut self) -> Option<Result<String, String>> {
-        self.annotation_message.take()
+        self.annotation_messages.pop_front()
     }
 
     /// 最近一次批注失败的原因，供面板持续展示（状态栏消息会自动消失）。
@@ -580,10 +635,25 @@ impl DocTab {
     }
 
     pub fn load_annotations(&mut self, ctx: &Context) -> Result<(), String> {
-        if self.annotation_state.is_some() || self.annotation_busy {
+        if self.annotation_state.is_some() || self.annotation_busy() {
             return Ok(());
         }
         self.send_annotation_request(WorkerRequest::LoadAnnotations(ctx.clone()))
+    }
+
+    pub fn mark_text(
+        &mut self,
+        page: usize,
+        start: [f32; 2],
+        end: [f32; 2],
+        kind: AnnotationKind,
+        ctx: &Context,
+    ) -> Result<(), String> {
+        self.send_annotation_request(WorkerRequest::MarkText(page, start, end, kind, ctx.clone()))
+    }
+
+    pub fn writing_ink(&self) -> bool {
+        self.writing_ink
     }
 
     pub fn edit_annotation(
@@ -639,7 +709,7 @@ impl DocTab {
         if !self.supports_annotations {
             return Err("当前文档不支持 PDF 文字选择".into());
         }
-        if self.annotation_busy {
+        if self.annotation_busy() {
             return Err("请等当前 PDF 操作完成后再选择文字".into());
         }
         let (reply, receiver) = channel();
@@ -659,7 +729,7 @@ impl DocTab {
     pub fn request_pdf_snapshot(&self) -> Result<Receiver<PdfSnapshot>, String> {
         let (reply, receiver) = channel();
         self.req_tx
-            .send(WorkerRequest::PdfSnapshot(reply))
+            .send(WorkerRequest::PdfSnapshot(reply, self.annotation_busy()))
             .map_err(|_| "无法从后台线程取得 PDF".to_string())?;
         Ok(receiver)
     }
@@ -668,19 +738,31 @@ impl DocTab {
         if !self.supports_annotations {
             return Err("当前文档不支持 PDF 编辑".into());
         }
-        if self.annotation_busy {
-            return Err("正在处理上一项 PDF 操作".into());
-        }
+        let ink = matches!(
+            request,
+            WorkerRequest::EditAnnotation(AnnotationCommand::AddInk { .. }, _)
+        );
+        let request = match request {
+            WorkerRequest::EditAnnotation(command, ctx) if ink && self.writing_ink => {
+                WorkerRequest::ContinueInk(command, ctx)
+            }
+            _ if self.annotation_busy() => return Err("正在处理上一项 PDF 操作".into()),
+            other => other,
+        };
         self.req_tx
             .send(request)
             .map_err(|_| "PDF 处理线程已退出".to_string())?;
-        self.annotation_busy = true;
+        self.pending_edits += 1;
+        self.writing_ink = ink;
         Ok(())
     }
 
     fn poll_annotation_updates(&mut self) {
         while let Ok(update) = self.annotation_rx.try_recv() {
-            self.annotation_busy = false;
+            self.pending_edits = self.pending_edits.saturating_sub(1);
+            if self.pending_edits == 0 {
+                self.writing_ink = false;
+            }
             match update {
                 Ok(update) => {
                     self.annotation_error = None;
@@ -691,12 +773,12 @@ impl DocTab {
                         self.invalidate_edited_pages(&update.changed_pages);
                     }
                     if let Some(message) = update.message {
-                        self.annotation_message = Some(Ok(message));
+                        self.annotation_messages.push_back(Ok(message));
                     }
                 }
                 Err(error) => {
                     self.annotation_error = Some(error.clone());
-                    self.annotation_message = Some(Err(error));
+                    self.annotation_messages.push_back(Err(error));
                 }
             }
         }
@@ -804,9 +886,11 @@ impl DocTab {
         if !self.worker_disconnected {
             log::warn!("页面渲染线程已退出");
             self.pending.clear();
-            if self.annotation_busy {
-                self.annotation_busy = false;
-                self.annotation_message = Some(Err("PDF 处理线程意外退出".into()));
+            if self.annotation_busy() {
+                self.pending_edits = 0;
+                self.writing_ink = false;
+                self.annotation_messages
+                    .push_back(Err("PDF 处理线程意外退出".into()));
             }
             self.worker_disconnected = true;
         }
@@ -1167,6 +1251,67 @@ mod tests {
     }
 
     #[test]
+    fn failed_edits_cancel_dependent_print_requests() {
+        let mut tab = DocTab::open(Path::new("samples/demo.pdf")).unwrap();
+        let ctx = Context::default();
+        tab.edit_annotation(AnnotationCommand::Delete { id: u64::MAX }, &ctx)
+            .unwrap();
+        let snapshot = |tab: &DocTab| {
+            tab.request_pdf_snapshot()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+        };
+        assert!(snapshot(&tab).is_err());
+        tab.poll_annotation_updates();
+        assert!(snapshot(&tab).is_ok());
+        tab.mark_text(
+            usize::MAX,
+            [0., 0.],
+            [10., 10.],
+            AnnotationKind::Highlight,
+            &ctx,
+        )
+        .unwrap();
+        assert!(tab.annotation_busy());
+        assert!(tab.save_annotated_pdf(PathBuf::new(), &ctx).is_err());
+        assert!(snapshot(&tab).is_err());
+    }
+
+    #[test]
+    fn rapid_ink_strokes_reach_same_snapshot() {
+        let mut tab = DocTab::open(Path::new("samples/demo.pdf")).unwrap();
+        let ctx = Context::default();
+        for y in [50., 60., 70.] {
+            tab.edit_annotation(
+                AnnotationCommand::AddInk {
+                    page: 0,
+                    strokes: vec![vec![[10., y], [20., y]]],
+                },
+                &ctx,
+            )
+            .unwrap();
+        }
+        let bytes = tab
+            .request_pdf_snapshot()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        tab.poll_annotation_updates();
+        assert!(!tab.annotation_busy());
+        let pdf = PdfEditor::open(&bytes).unwrap();
+        assert!(
+            pdf.state()
+                .items
+                .iter()
+                .filter(|a| a.kind == AnnotationKind::Ink)
+                .count()
+                >= 3
+        );
+    }
+
+    #[test]
     fn save_copy_does_not_overwrite_existing_files() {
         let dir = tempfile::tempdir().unwrap();
         let original = dir.path().join("original.pdf");
@@ -1458,8 +1603,13 @@ mod tests {
         let imported = PdfDocument::from_bytes(&snapshot(&tab)).unwrap();
         let page = imported.load_pdf_page(0).unwrap();
         let annotations: Vec<_> = page.annotations().collect();
-        // 无标题且无正文的 Square 被新规则跳过，只剩两条有内容的便笺。
-        assert_eq!(annotations.len(), 2);
+        // 无文字的矩形框仍有可见内容，和两条便笺一同导入。
+        assert_eq!(annotations.len(), 3);
+        assert!(
+            annotations
+                .iter()
+                .any(|a| a.r#type().unwrap() == mupdf::pdf::PdfAnnotationType::Square)
+        );
         assert!(
             annotations
                 .iter()
@@ -1473,7 +1623,7 @@ mod tests {
         tab.poll_annotation_updates();
         assert_eq!(
             tab.take_annotation_message().unwrap().unwrap(),
-            "已导入 2 条 Skim 批注，跳过 2 条。1 条便笺的正文未能读取"
+            "已导入 3 条 Skim 批注，跳过 1 条。1 条便笺的正文未能读取"
         );
         assert!(tab.annotation_state().unwrap().dirty);
 

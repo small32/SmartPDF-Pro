@@ -6,6 +6,7 @@ use mupdf::pdf::{
 use mupdf::{Error, Rect};
 
 mod delete;
+pub(crate) use delete::unlink_annotations;
 
 #[derive(Debug, Clone)]
 pub enum PageEdit {
@@ -516,10 +517,10 @@ fn combine_layer_configs(
     for (config, groups) in configs {
         let intents = layer_intents(config)?;
         for intent in &intents {
-            if added_intents.insert(intent.clone()) {
-                if let Ok(name) = std::str::from_utf8(intent) {
-                    all_intents.array_push(doc.new_name(name)?)?;
-                }
+            if added_intents.insert(intent.clone())
+                && let Ok(name) = std::str::from_utf8(intent)
+            {
+                all_intents.array_push(doc.new_name(name)?)?;
             }
         }
         let default_on = !name_is(config.get_dict("BaseState")?.as_ref(), b"OFF")?;

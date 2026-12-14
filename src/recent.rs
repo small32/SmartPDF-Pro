@@ -74,12 +74,33 @@ fn save(items: &[PathBuf]) {
         text.push_str(&item.to_string_lossy());
         text.push('\n');
     }
-    let _ = std::fs::write(path, text);
+    if let Err(error) = write_history(&path, &text) {
+        log::warn!("保存最近打开记录失败：{error}");
+    }
+}
+
+fn write_history(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    file.write_all(text.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_replacement_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recent.txt");
+        write_history(&path, "A.pdf").unwrap();
+        write_history(&path, "B.pdf").unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "B.pdf");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn load_skips_missing_unsupported_and_duplicate_entries() {
