@@ -148,10 +148,10 @@ fn prune_deleted_widgets(
     let Some(form) = doc.catalog()?.get_dict("AcroForm")? else {
         return Ok(());
     };
-    let Some(fields) = form.get_dict("Fields")? else {
+    let Some(mut fields) = form.get_dict("Fields")? else {
         return Ok(());
     };
-    prune_fields(fields, removed, kept, deleted, 0)?;
+    prune_fields(&mut fields, removed, kept, deleted, 0)?;
     if let Some(mut order) = form.get_dict("CO")? {
         for index in (0..order.len()? as i32).rev() {
             if let Some(field) = order.get_array(index)?
@@ -166,7 +166,7 @@ fn prune_deleted_widgets(
 
 // 仅移除本次删除导致的空父节点，保留共享字段和原有的无界面字段。
 fn prune_fields(
-    mut fields: PdfObject,
+    fields: &mut PdfObject,
     removed: &HashSet<i32>,
     kept: &HashSet<i32>,
     deleted: &mut HashSet<i32>,
@@ -180,10 +180,10 @@ fn prune_fields(
             continue;
         };
         let id = field.as_indirect()?;
-        let drop_field = if let Some(kids) = field.get_dict("Kids")?
+        let drop_field = if let Some(mut kids) = field.get_dict("Kids")?
             && kids.len()? > 0
         {
-            prune_fields(kids.clone(), removed, kept, deleted, depth + 1)?;
+            prune_fields(&mut kids, removed, kept, deleted, depth + 1)?;
             kids.len()? == 0
         } else {
             !kept.contains(&id)
@@ -321,10 +321,19 @@ mod tests {
                 .unwrap();
         }
         let mut form = doc.new_dict().unwrap();
-        form.dict_put("Fields", fields.clone()).unwrap();
-        form.dict_put("CO", order.clone()).unwrap();
+        form.dict_put("Fields", fields).unwrap();
+        form.dict_put("CO", order).unwrap();
         doc.catalog().unwrap().dict_put("AcroForm", form).unwrap();
         delete_pages(&mut doc, vec![0]).unwrap();
+        // MuPDF deep-copies direct arrays, so inspect the document's actual form.
+        let form = doc
+            .catalog()
+            .unwrap()
+            .get_dict("AcroForm")
+            .unwrap()
+            .unwrap();
+        let fields = form.get_dict("Fields").unwrap().unwrap();
+        let order = form.get_dict("CO").unwrap().unwrap();
         assert_eq!(fields.len().unwrap(), 1);
         assert_eq!(order.len().unwrap(), 1);
         let parent = fields.get_array(0).unwrap().unwrap();
