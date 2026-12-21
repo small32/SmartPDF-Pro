@@ -47,7 +47,7 @@ assemble_app() {
   rm -rf "$app"
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
   cp "$bin" "$app/Contents/MacOS/SmartPDFPro"
-  cp "swift/Sources/SmartPDFPro/Resources/Info.plist" "$app/Contents/Info.plist"
+  cp "swift/Info.plist" "$app/Contents/Info.plist"
   if [ -f "$icns" ]; then
     cp "$icns" "$app/Contents/Resources/AppIcon.icns"
   fi
