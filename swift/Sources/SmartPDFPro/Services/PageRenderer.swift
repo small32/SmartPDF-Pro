@@ -15,7 +15,7 @@ final class PageRenderer {
     }
 
     static func cacheKey(for page: PDFPage, documentID: UUID, index: Int, size: CGSize) -> String {
-        let bounds = PageGeometry.finiteSize(page.bounds(for: .cropBox))
+        let bounds = PageGeometry.finiteSize(page.bounds(for: .cropBox).size)
         let rotation = Int(page.rotation) % 360
         let scale = PageGeometry.clampScale(1, for: bounds, maxSide: 2048, pixelBudget: 4_000_000)
         let target = CGSize(
@@ -33,7 +33,7 @@ final class PageRenderer {
     }
 
     func thumbnail(for page: PDFPage, documentID: UUID, index: Int, size: CGSize) -> NSImage {
-        let bounds = PageGeometry.finiteSize(page.bounds(for: .cropBox))
+        let bounds = PageGeometry.finiteSize(page.bounds(for: .cropBox).size)
         let rotation = Int(page.rotation) % 360
         let scale = PageGeometry.clampScale(1, for: bounds, maxSide: 2048, pixelBudget: 4_000_000)
         let target = CGSize(

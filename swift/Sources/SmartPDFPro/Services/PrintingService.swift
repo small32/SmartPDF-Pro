@@ -3,7 +3,7 @@ import Foundation
 import PDFKit
 
 @MainActor
-final class PrintingService: NSObject, NSPrintOperationDelegate {
+final class PrintingService: NSObject {
     static let shared = PrintingService()
 
     private var inProgress = false
@@ -26,7 +26,11 @@ final class PrintingService: NSObject, NSPrintOperationDelegate {
         }
 
         let printInfo = NSPrintInfo.shared
-        guard let operation = document.printOperation(with: printInfo.dictionary) else { return }
+        guard let operation = document.printOperation(
+            for: printInfo,
+            scalingMode: .pageScaleToFit,
+            autoRotate: true
+        ) else { return }
         operation.canSpawnSeparateThread = false
         activeOperation = operation
         inProgress = true
