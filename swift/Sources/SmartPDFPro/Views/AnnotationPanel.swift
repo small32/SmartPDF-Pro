@@ -5,7 +5,7 @@ import SwiftUI
 struct AnnotationPanel: View {
     @ObservedObject var tab: DocumentTab
 
-    private struct Row: Identifiable {
+    struct Row: Identifiable {
         let id: ObjectIdentifier
         let pageIndex: Int
         let annotation: PDFAnnotation

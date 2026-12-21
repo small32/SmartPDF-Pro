@@ -124,11 +124,12 @@ final class AnnotatablePDFView: PDFView {
             dragStart = cropStart
             return
         }
-        guard let page = page(for: point, nearest: true), let pagePoint = convert(point, to: page) else {
+        guard let page = page(for: point, nearest: true) else {
             super.mouseDown(with: event)
             return
         }
 
+        let pagePoint = convert(point, to: page)
         switch tool {
         case .note:
             mutate { AnnotationWriter.addNote(at: pagePoint, on: page) }
