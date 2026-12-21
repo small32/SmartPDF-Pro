@@ -8,6 +8,7 @@
 **界面为 SwiftUI + AppKit**。
 
 > Swift 版源码位于 [`swift/`](swift/)。原 Rust 实现保留作参考与回退，新的开发以 Swift 版为准。
+> 完整的重写现状、模块地图、后续工作与优先级见 [`SWIFT_REWRITE.md`](SWIFT_REWRITE.md)。
 
 灵感来源于 [SumatraPDF](https://www.sumatrapdfreader.org/)：
 多格式、轻量、快速打开、标签页浏览。
