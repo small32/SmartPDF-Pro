@@ -27,7 +27,7 @@ struct PDFCanvasView: NSViewRepresentable {
         if view.document !== tab.pdfDocument {
             view.document = tab.pdfDocument
         }
-        view.displayMode = tab.viewMode == .single ? .singlePage : .continuous
+        view.displayMode = tab.viewMode == .single ? .singlePage : .singlePageContinuous
         view.tool = tab.tool
         view.fitWidth = tab.zoomMode == .fitWidth
         view.minScaleFactor = 0.25
@@ -124,7 +124,7 @@ final class AnnotatablePDFView: PDFView {
             dragStart = cropStart
             return
         }
-        guard let page = page(for: point), let pagePoint = convert(point, to: page) else {
+        guard let page = page(for: point, nearest: true), let pagePoint = convert(point, to: page) else {
             super.mouseDown(with: event)
             return
         }
@@ -148,7 +148,7 @@ final class AnnotatablePDFView: PDFView {
             return
         }
         let viewPoint = convert(event.locationInWindow, from: nil)
-        guard let activePage = dragPage, let current = page(for: viewPoint), current === activePage else { return }
+        guard let activePage = dragPage, let current = page(for: viewPoint, nearest: true), current === activePage else { return }
         let pagePoint = convert(viewPoint, to: activePage)
         dragPoints.append(pagePoint)
         needsDisplay = true

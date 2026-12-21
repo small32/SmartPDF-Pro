@@ -3,7 +3,7 @@ import Foundation
 import PDFKit
 
 @MainActor
-final class PrintingService: NSObject {
+final class PrintingService {
     static let shared = PrintingService()
 
     private var inProgress = false
@@ -34,18 +34,8 @@ final class PrintingService: NSObject {
         operation.canSpawnSeparateThread = false
         activeOperation = operation
         inProgress = true
-
-        if let window = NSApp.keyWindow {
-            operation.runOperationModal(
-                for: window,
-                delegate: self,
-                didRun: #selector(printOperationDidRun(_:success:contextInfo:)),
-                contextInfo: nil
-            )
-        } else {
-            operation.run()
-            finish()
-        }
+        operation.run()
+        finish()
     }
 
     func preview(tab: DocumentTab) {
@@ -76,16 +66,6 @@ final class PrintingService: NSObject {
         previewWindow?.close()
         previewWindow = nil
         previewController = nil
-    }
-
-    @objc nonisolated func printOperationDidRun(
-        _ printOperation: NSPrintOperation,
-        success: Bool,
-        contextInfo: UnsafeMutableRawPointer?
-    ) {
-        Task { @MainActor in
-            PrintingService.shared.finish()
-        }
     }
 
     private func finish() {

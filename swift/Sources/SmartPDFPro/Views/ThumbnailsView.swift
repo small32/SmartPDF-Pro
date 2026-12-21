@@ -9,7 +9,7 @@ struct ThumbnailsView: View {
         ScrollView {
             LazyVStack(spacing: 10) {
                 ForEach(0..<tab.pageCount, id: \.self) { index in
-                    PageThumbnailRow(tab: tab, index: index, thumbnails: thumbnails)
+                    PageThumbnailRow(tab: tab, thumbnails: thumbnails, index: index)
                 }
             }
             .padding(10)

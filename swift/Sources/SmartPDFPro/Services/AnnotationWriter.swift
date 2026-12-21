@@ -12,7 +12,7 @@ enum AnnotationWriter {
             let annotation = PDFAnnotation(bounds: rect, forType: tool.pdfType ?? .highlight, withProperties: nil)
             annotation.contents = tool.title
             annotation.color = color(for: tool)
-            page.add(annotation)
+            page.addAnnotation(annotation)
         }
     }
 
@@ -21,7 +21,7 @@ enum AnnotationWriter {
         let annotation = PDFAnnotation(bounds: rect, forType: .text, withProperties: nil)
         annotation.contents = "便笺"
         annotation.color = .systemYellow
-        page.add(annotation)
+        page.addAnnotation(annotation)
     }
 
     static func addSquare(from start: NSPoint, to end: NSPoint, on page: PDFPage) {
@@ -32,7 +32,7 @@ enum AnnotationWriter {
         let border = PDFBorder()
         border.lineWidth = 1.5
         annotation.border = border
-        page.add(annotation)
+        page.addAnnotation(annotation)
     }
 
     static func addInk(points: [NSPoint], on page: PDFPage) {
@@ -45,7 +45,7 @@ enum AnnotationWriter {
         ink.add(path)
         ink.color = .systemBlue
         ink.contents = "画笔"
-        page.add(ink)
+        page.addAnnotation(ink)
     }
 
     static func addText(from start: NSPoint, to end: NSPoint, on page: PDFPage) {
@@ -62,9 +62,8 @@ enum AnnotationWriter {
         let annotation = PDFAnnotationFreeText(bounds: rect, forType: .freeText, withProperties: nil)
         annotation.contents = field.stringValue
         annotation.font = NSFont.systemFont(ofSize: 12)
-        annotation.textColor = .textColor
-        annotation.color = .clear
-        page.add(annotation)
+        annotation.color = .textColor
+        page.addAnnotation(annotation)
     }
 
     static func importSkim(_ annotations: [SkimAnnotation], into document: PDFDocument) {
@@ -76,7 +75,7 @@ enum AnnotationWriter {
                 let annotation = PDFAnnotation(bounds: rect, forType: .text, withProperties: nil)
                 annotation.contents = item.contents
                 annotation.color = .systemYellow
-                page.add(annotation)
+                page.addAnnotation(annotation)
             case .square, .text, .highlight, .underline, .strike, .ink:
                 let annotation: PDFAnnotation
                 if item.type == .ink, let points = item.points, points.count > 1 {
@@ -92,7 +91,7 @@ enum AnnotationWriter {
                 }
                 annotation.contents = item.contents
                 annotation.color = item.color ?? .systemOrange
-                page.add(annotation)
+                page.addAnnotation(annotation)
             }
         }
     }

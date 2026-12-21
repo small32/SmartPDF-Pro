@@ -76,7 +76,7 @@ struct PageManagerView: View {
         tab.mutate {
             for index in selectedIndices {
                 guard let page = doc.page(at: index) else { continue }
-                page.rotation = CGFloat((PageGeometry.snappedRotation(Int(page.rotation)) + 90) % 360)
+                page.rotation = (PageGeometry.snappedRotation(page.rotation) + 90) % 360
             }
         }
     }
@@ -118,7 +118,7 @@ struct PageManagerView: View {
         let panel = NSOpenPanel()
         panel.allowedFileTypes = ["pdf"]
         guard panel.runModal() == .OK, let url = panel.url, let other = PDFDocument(url: url) else { return }
-        guard !other.isEncrypted || other.isUnlocked else {
+        guard !other.isEncrypted else {
             tab.errorMessage = "无法合并加密或受保护的 PDF。"
             return
         }

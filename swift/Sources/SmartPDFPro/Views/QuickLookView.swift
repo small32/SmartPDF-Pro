@@ -1,4 +1,5 @@
 import QuickLook
+import QuickLookUI
 import SwiftUI
 
 struct QuickLookView: NSViewRepresentable {
