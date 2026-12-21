@@ -1,0 +1,49 @@
+name: Build Swift macOS
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  workflow_dispatch:
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  swift-macos:
+    name: Test and build Swift app
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Run Swift tests
+        run: swift test --package-path swift
+
+      - name: Build Swift app bundles
+        run: ./swift/build_app.sh release all
+
+      - name: Verify app bundles
+        run: |
+          set -euo pipefail
+          for arch in arm64 x86_64; do
+            app="dist/swift/$arch/SmartPDF Pro.app"
+            test -d "$app"
+            test -x "$app/Contents/MacOS/SmartPDFPro"
+            plutil -lint "$app/Contents/Info.plist" >/dev/null
+            codesign --verify --strict --verbose=2 "$app"
+          done
+
+      - name: Upload Swift artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmartPDF-Pro-Swift-macOS
+          path: |
+            dist/swift/SmartPDF-Pro-macOS-arm64.zip
+            dist/swift/SmartPDF-Pro-macOS-x86_64.zip
+          if-no-files-found: error

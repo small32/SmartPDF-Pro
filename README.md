@@ -4,8 +4,10 @@
 > **License note:** The license of this project includes an additional restriction prohibiting use by Anthropic (Claude), its affiliates and subsidiaries. See [NO-CLAUDE.md](NO-CLAUDE.md).
 
 
-用 **Rust** 重构、面向 **macOS** 的轻量多格式阅读器（PDF / EPUB / MOBI / CBZ / FB2 / XPS / OFD 等），
-**界面为纯 Rust 方案（egui）**。
+用 **Swift** 重写、面向 **macOS** 的轻量多格式阅读器（PDF / EPUB / MOBI / CBZ / FB2 / XPS / OFD 等），
+**界面为 SwiftUI + AppKit**。
+
+> Swift 版源码位于 [`swift/`](swift/)。原 Rust 实现保留作参考与回退，新的开发以 Swift 版为准。
 
 灵感来源于 [SumatraPDF](https://www.sumatrapdfreader.org/)：
 多格式、轻量、快速打开、标签页浏览。
@@ -88,7 +90,38 @@ MuPDF 内置解析器：**PDF、EPUB、MOBI/AZW3、FB2、CBZ、XPS、SVG** —�
 缩放：  适应宽度 / 实际大小 (⌘0) / 放大 (⌘+) / 缩小 (⌘-) / 200%~50%
 ```
 
-## 构建 & 运行
+## Swift 版构建 & 运行
+
+依赖：macOS 13+、Xcode 15+（含 Swift 5.9）、Xcode Command Line Tools。
+
+```bash
+# 直接用 SwiftPM 构建并运行
+swift build --package-path swift
+swift run --package-path swift
+
+# 运行单元测试
+swift test --package-path swift
+
+# 打包为 .app（默认 release，两个架构）
+./swift/build_app.sh
+./swift/build_app.sh release arm64
+open "dist/swift/arm64/SmartPDF Pro.app"
+```
+
+`.github/workflows/swift-build.yml` 会在 macOS runner 上执行 `swift test`、双架构打包、
+`plutil` 与 `codesign --verify --strict` 校验，并上传 `SmartPDF-Pro-Swift-macOS-<arch>.zip` 构建产物。
+该工作流只做构建验证，不发布 Release，也不改动 Rust 版更新包。
+
+Swift 版当前实现：PDF 阅读/连续与单页视图/缩略图/统一页宽/缩放、批注工具与面板、Skim 批注导入、
+页面旋转/删除/提取/合并/裁剪、撤销重做、保存副本、打印与预览、最近文件、检查更新与签名包验证。
+EPUB/CBZ/图片可打开；OFD/XPS/MOBI 等格式通过系统快速查看尽力预览，仍需原生解析器才能达到 Rust 版完整度。
+
+Swift 版相对 Rust 版尚未覆盖：MuPDF/ofd-core 的多格式原生渲染与页尺寸契约、完整后台渲染线程与双层 LRU 纹理缓存、
+带回滚和启动确认的在线安装、Swift 版 CI 签名发布、字体设置、复杂 PDF 合并中的链接/图层/表单保真。
+
+原 Rust 实现及其构建说明保留在下方，供对照迁移行为。
+
+## 原 Rust 版构建 & 运行
 
 依赖：Rust ≥ 1.95、C/C++ 工具链（Xcode Command Line Tools）。
 
