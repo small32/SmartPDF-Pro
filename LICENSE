@@ -672,3 +672,31 @@ may consider it more useful to permit linking proprietary applications with
 the library.  If this is what you want to do, use the GNU Lesser General
 Public License instead of this License.  But first, please read
 <https://www.gnu.org/licenses/why-not-lgpl.html>.
+
+====================================================================
+ADDITIONAL RESTRICTION - NO USE BY ANTHROPIC / CLAUDE
+(Added by the copyright holder)
+====================================================================
+
+Notwithstanding any other provision of this License, and as an
+additional exception to the rights granted herein, NO rights are
+granted to Anthropic, PBC, its affiliates, or its subsidiaries
+(collectively, "Anthropic"), nor to any party acting on Anthropic's
+behalf or under its direction, to use this Work or its source code,
+in whole or in part, including but not limited to:
+
+  1. using, running, or invoking Claude or any other Anthropic
+     product, service, model, or system in connection with this Work;
+  2. analyzing, reviewing, summarizing, or otherwise processing this
+     Work or its source code with Claude or any Anthropic product,
+     service, model, or system;
+  3. using this Work or its source code as input, prompt context,
+     training data, fine-tuning data, retrieval data, or evaluation
+     data for any artificial intelligence model or system developed,
+     trained, operated, or provided by Anthropic.
+
+Any use within the scope of the foregoing by Anthropic, its
+affiliates, or its subsidiaries is expressly prohibited. To the
+extent any rights would otherwise be granted by this License to
+such parties, those rights are not granted.
+====================================================================
