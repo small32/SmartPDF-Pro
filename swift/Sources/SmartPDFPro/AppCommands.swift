@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 struct AppCommands: Commands {
     @ObservedObject var store: DocumentStore
+    @ObservedObject private var preferences = Preferences.shared
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
@@ -86,10 +87,7 @@ struct AppCommands: Commands {
         }
 
         CommandMenu("视图") {
-            Picker("显示模式", selection: Binding(
-                get: { store.activeTab?.viewMode ?? .continuous },
-                set: { store.activeTab?.viewMode = $0 }
-            )) {
+            Picker("显示模式", selection: viewModeBinding) {
                 ForEach(ViewMode.allCases, id: \.self) { mode in
                     Text(mode.title).tag(mode)
                 }
@@ -98,31 +96,21 @@ struct AppCommands: Commands {
             Button("保真报告…") { store.activeTab?.isFidelityPanelPresented = true }
                 .disabled(store.activeTab?.fidelityIssues.isEmpty ?? true)
             Divider()
-            Button("统一页宽") {
-                store.activeTab?.viewMode = .continuous
-                store.activeTab?.zoomMode = .fitWidth
-                store.activeTab?.invalidate()
-            }
-            Button("适应宽度") {
-                store.activeTab?.zoomMode = .fitWidth
-                store.activeTab?.invalidate()
-            }
-            Button("实际大小") {
-                store.activeTab?.zoomMode = .actualSize
-                store.activeTab?.scale = 1.0
-                store.activeTab?.invalidate()
-            }
-            .keyboardShortcut("0", modifiers: .command)
+            Button("统一页宽") { setViewMode(.continuous, zoom: .fitWidth) }
+            Button("适应宽度") { setZoomMode(.fitWidth) }
+            Button("实际大小") { setActualSize() }
+                .keyboardShortcut("0", modifiers: .command)
             Button("放大") { zoom(by: 1.2) }
                 .keyboardShortcut("+", modifiers: .command)
             Button("缩小") { zoom(by: 1 / 1.2) }
                 .keyboardShortcut("-", modifiers: .command)
             Divider()
             Menu("缩放预设") {
-                ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { factor in
-                    Button("\(Int(factor * 100))%") { setZoom(factor) }
+                ForEach(Preferences.zoomPresets, id: \.self) { factor in
+                    Button("\(Int((factor * 100).rounded()))%") { setZoom(factor) }
                 }
             }
+            Button("还原视图设置") { resetViewSettings() }
             Divider()
             Button("演示模式") { store.activeTab?.isPresenting.toggle() }
                 .disabled(store.activeTab?.pdfDocument == nil)
@@ -162,16 +150,69 @@ struct AppCommands: Commands {
         store.openFilesFromPanel()
     }
 
+    /// 菜单读取当前文档；没有打开文档时显示并编辑已保存偏好。
+    private var viewModeBinding: Binding<ViewMode> {
+        Binding(
+            get: { store.activeTab?.viewMode ?? preferences.viewMode },
+            set: { setViewMode($0) }
+        )
+    }
+
     private func zoom(by factor: CGFloat) {
-        guard let tab = store.activeTab else { return }
-        setZoom(tab.scale * factor)
+        let current = store.activeTab?.scale ?? preferences.customScale
+        setZoom(current * factor)
+    }
+
+    private func setViewMode(_ mode: ViewMode, zoom: ZoomMode? = nil) {
+        if let tab = store.activeTab {
+            tab.viewMode = mode
+            if let zoom { tab.zoomMode = zoom }
+            preferences.saveViewSettings(from: tab)
+            tab.invalidate()
+        } else {
+            preferences.viewMode = mode
+            if let zoom { preferences.zoomMode = zoom }
+        }
+    }
+
+    private func setZoomMode(_ mode: ZoomMode) {
+        if let tab = store.activeTab {
+            tab.zoomMode = mode
+            if mode == .custom { tab.scale = Preferences.normalizeScale(preferences.customScale) }
+            preferences.saveViewSettings(from: tab)
+            tab.invalidate()
+        } else {
+            preferences.zoomMode = mode
+        }
+    }
+
+    private func setActualSize() {
+        if let tab = store.activeTab {
+            tab.zoomMode = .actualSize
+            tab.scale = 1.0
+            preferences.saveViewSettings(from: tab)
+            tab.invalidate()
+        } else {
+            preferences.zoomMode = .actualSize
+            preferences.customScale = 1.0
+        }
     }
 
     private func setZoom(_ value: CGFloat) {
-        guard let tab = store.activeTab else { return }
-        tab.zoomMode = .custom
-        tab.scale = min(max(value, 0.25), 6.0)
-        tab.invalidate()
+        let scale = Preferences.normalizeScale(value)
+        if let tab = store.activeTab {
+            tab.zoomMode = .custom
+            tab.scale = scale
+            preferences.saveViewSettings(from: tab)
+            tab.invalidate()
+        } else {
+            preferences.zoomMode = .custom
+            preferences.customScale = scale
+        }
+    }
+
+    private func resetViewSettings() {
+        preferences.resetViewSettings(to: store.activeTab)
     }
 
     private func createUnsignedCopy() {

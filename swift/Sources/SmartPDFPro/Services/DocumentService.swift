@@ -5,7 +5,14 @@ import PDFKit
 final class DocumentService {
     static let shared = DocumentService()
 
-    func makeTab(for url: URL) -> DocumentTab {
+    /// 传入的 preferences 仅用于测试/调用方隔离；生产默认共享应用偏好。
+    func makeTab(for url: URL, preferences: Preferences = Preferences.shared) -> DocumentTab {
+        let tab = makeRawTab(for: url)
+        preferences.applyViewSettings(to: tab)
+        return tab
+    }
+
+    private func makeRawTab(for url: URL) -> DocumentTab {
         let kind = url.lastPathComponent.lowercased().hasSuffix(".fb2.zip") ? .fb2 : DocumentKind(pathExtension: url.pathExtension)
         let tab = DocumentTab(url: url, kind: kind)
         do {

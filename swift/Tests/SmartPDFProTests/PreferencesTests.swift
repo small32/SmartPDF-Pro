@@ -68,4 +68,71 @@ struct PreferencesPersistenceTests {
         #expect(Preferences.resolveFontName(forFamily: "NoSuchFontFamily-9z7q") == nil)
         #expect(Preferences.resolveFontName(forFamily: "Helvetica") != nil)
     }
+
+    @Test func viewSettingsPersistAcrossRelaunchAndApplyToNewTabs() {
+        let name = "smartpdf.tests.view.\(UUID().uuidString)"
+        let defaults = freshSuite(name)
+        defer { defaults.removePersistentDomain(forName: name) }
+        let first = Preferences(defaults: defaults)
+        #expect(first.viewMode == .continuous && first.zoomMode == .fitWidth && first.customScale == 1.0)
+
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ViewPrefs-\(UUID()).pdf")
+        let tab = DocumentService.shared.makeTab(for: url, preferences: first)
+        tab.viewMode = .single
+        tab.zoomMode = .custom
+        tab.scale = 1.5
+        first.saveViewSettings(from: tab)
+
+        let relaunched = Preferences(defaults: defaults)
+        #expect(relaunched.viewMode == .single)
+        #expect(relaunched.zoomMode == .custom)
+        #expect(relaunched.customScale == 1.5)
+        let fresh = DocumentService.shared.makeTab(for: url, preferences: relaunched)
+        #expect(fresh.viewMode == .single && fresh.zoomMode == .custom && fresh.scale == 1.5)
+
+        fresh.zoomMode = .custom
+        fresh.scale = 18
+        relaunched.saveViewSettings(from: fresh)
+        let clamped = Preferences(defaults: defaults)
+        #expect(clamped.customScale == 6.0)
+        #expect(clamped.zoomMode == .custom)
+        #expect(clamped.viewMode == .single)
+
+        relaunched.resetViewSettings(to: fresh)
+        #expect(relaunched.viewMode == .continuous && relaunched.zoomMode == .fitWidth && relaunched.customScale == 1.0)
+        #expect(fresh.viewMode == .continuous && fresh.zoomMode == .fitWidth)
+    }
+
+    @Test func invalidStoredViewSettingsFallBackSafely() {
+        let name = "smartpdf.tests.view.invalid.\(UUID().uuidString)"
+        let defaults = freshSuite(name)
+        defer { defaults.removePersistentDomain(forName: name) }
+        defaults.set("broken", forKey: "view.viewMode")
+        defaults.set("broken", forKey: "view.zoomMode")
+        defaults.set(Double.infinity, forKey: "view.customScale")
+        let preferences = Preferences(defaults: defaults)
+        #expect(preferences.viewMode == .continuous)
+        #expect(preferences.zoomMode == .fitWidth)
+        #expect(preferences.customScale == 1.0)
+        #expect(Preferences.normalizeScale(.nan) == 1.0)
+        #expect(Preferences.normalizeScale(0.01) == 0.25)
+        #expect(Preferences.normalizeScale(99) == 6.0)
+    }
+
+    @Test func menuZoomBindingUpdatesSavedPreset() {
+        let name = "smartpdf.tests.menuview.\(UUID().uuidString)"
+        let defaults = freshSuite(name)
+        defer { defaults.removePersistentDomain(forName: name) }
+        let preferences = Preferences(defaults: defaults)
+        preferences.zoomMode = .custom
+        preferences.customScale = 1.25
+        preferences.viewMode = .single
+        let tab = DocumentTab(url: URL(fileURLWithPath: "/tmp/view-menu.pdf"), kind: .pdf)
+        preferences.applyViewSettings(to: tab)
+        #expect(tab.zoomMode == .custom && tab.scale == 1.25 && tab.viewMode == .single)
+        tab.zoomMode = .fitWidth
+        preferences.saveViewSettings(from: tab)
+        #expect(Preferences(defaults: defaults).zoomMode == .fitWidth)
+        #expect(preferences.customScale == 1.25)
+    }
 }

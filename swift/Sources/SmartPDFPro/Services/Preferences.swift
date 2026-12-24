@@ -5,11 +5,17 @@ import Foundation
 final class Preferences: ObservableObject {
     static let shared = Preferences()
 
+    static let customScaleRange: ClosedRange<CGFloat> = 0.25...6.0
+    static let zoomPresets: [CGFloat] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+
     private enum Keys {
         static let checkAtLaunch = "updates.checkAtLaunch"
         static let allowOnlineInstall = "updates.allowOnlineInstall"
         static let ignoredVersion = "updates.ignoredVersion"
         static let uiFontFamily = "appearance.uiFontFamily"
+        static let viewMode = "view.viewMode"
+        static let zoomMode = "view.zoomMode"
+        static let customScale = "view.customScale"
     }
 
     @Published var checksForUpdatesAtLaunch: Bool {
@@ -36,19 +42,72 @@ final class Preferences: ObservableObject {
             }
         }
     }
+    @Published var viewMode: ViewMode {
+        didSet { defaults.set(viewMode.rawValue, forKey: Keys.viewMode) }
+    }
+    @Published var zoomMode: ZoomMode {
+        didSet { defaults.set(zoomMode.rawValue, forKey: Keys.zoomMode) }
+    }
+    @Published var customScale: CGFloat {
+        didSet { defaults.set(Double(customScale), forKey: Keys.customScale) }
+    }
 
     private let defaults: UserDefaults
+
+    /// 把任意输入归一化为菜单允许的缩放倍数；非有限值/越界值就近处理，非法值回到 100%。
+    static func normalizeScale(_ value: CGFloat) -> CGFloat {
+        guard value.isFinite else { return 1.0 }
+        return min(max(value, customScaleRange.lowerBound), customScaleRange.upperBound)
+    }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         defaults.register(defaults: [
             Keys.checkAtLaunch: true,
             Keys.allowOnlineInstall: true,
+            Keys.viewMode: ViewMode.continuous.rawValue,
+            Keys.zoomMode: ZoomMode.fitWidth.rawValue,
+            Keys.customScale: 1.0,
         ])
         checksForUpdatesAtLaunch = defaults.bool(forKey: Keys.checkAtLaunch)
         allowsOnlineInstall = defaults.bool(forKey: Keys.allowOnlineInstall)
         ignoredVersion = defaults.string(forKey: Keys.ignoredVersion)
         uiFontFamily = defaults.string(forKey: Keys.uiFontFamily)
+        viewMode = ViewMode(rawValue: defaults.string(forKey: Keys.viewMode) ?? "") ?? .continuous
+        zoomMode = ZoomMode(rawValue: defaults.string(forKey: Keys.zoomMode) ?? "") ?? .fitWidth
+        let storedScale = defaults.object(forKey: Keys.customScale) as? Double ?? 1.0
+        let normalizedScale = CGFloat(storedScale).isFinite ? Self.normalizeScale(CGFloat(storedScale)) : 1.0
+        customScale = normalizedScale >= Self.customScaleRange.lowerBound && normalizedScale <= Self.customScaleRange.upperBound
+            ? normalizedScale : 1.0
+    }
+
+    /// 套用当前持久化视图模式/缩放；用于新打开的文档和首次进入阅读视图。
+    func applyViewSettings(to tab: DocumentTab) {
+        tab.viewMode = viewMode
+        tab.zoomMode = zoomMode
+        if zoomMode == .custom {
+            tab.scale = Self.normalizeScale(customScale)
+        }
+    }
+
+    /// 菜单/工具栏修改当前文档时同步保存，后续新文档及下次启动沿用。
+    func saveViewSettings(from tab: DocumentTab) {
+        viewMode = tab.viewMode
+        zoomMode = tab.zoomMode
+        if tab.zoomMode == .custom || tab.scale.isFinite {
+            customScale = Self.normalizeScale(tab.scale)
+        }
+    }
+
+    /// 恢复默认视图：连续显示、适应宽度、100% 预设。
+    func resetViewSettings(to tab: DocumentTab? = nil) {
+        viewMode = .continuous
+        zoomMode = .fitWidth
+        customScale = 1.0
+        if let tab {
+            applyViewSettings(to: tab)
+            tab.invalidate()
+        }
     }
 
     /// 设置的字体族解析为可渲染的具体字体名；nil 表示使用系统默认。

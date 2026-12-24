@@ -1,4 +1,5 @@
 import AppKit
+import PDFKit
 import SwiftUI
 import Testing
 import WebKit
@@ -13,6 +14,15 @@ struct WindowSmokeTests {
             if let match = descendant(type, in: child) { return match }
         }
         return nil
+    }
+
+    private static func makeThumbnailTestPDF(pageCount: Int) throws -> Data {
+        let document = PDFDocument()
+        for index in 0..<pageCount {
+            let page = PDFPage()
+            document.insert(page, at: index)
+        }
+        return try #require(document.dataRepresentation())
     }
 
     private func waitFor(line: Int = #line, _ condition: () -> Bool) async throws {
@@ -80,5 +90,40 @@ struct WindowSmokeTests {
         #expect(!web.configuration.defaultWebpagePreferences.allowsContentJavaScript)
         store.activeTabID = xps.id
         try await waitFor { web.window == nil && descendant(BackgroundPDFReaderNSView.self, in: host)?.window === window }
+    }
+
+    @Test func thumbnailScrollingKeepsCurrentVisibleAndDoesNotRestartRows() async throws {
+        _ = NSApplication.shared
+        let data = try Self.makeThumbnailTestPDF(pageCount: 30)
+        let document = try #require(PDFDocument(data: data))
+        let tab = DocumentTab(url: URL(fileURLWithPath: "/tmp/thumbnail-scroll.pdf"), kind: .pdf, pdfDocument: document, sourceData: data)
+        let thumbnails = ThumbnailStore()
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 150, height: 520))
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = true
+        let list = ThumbnailListView(frame: .zero)
+        let coordinator = ThumbnailsView.Coordinator(tab: tab, thumbnails: thumbnails)
+        coordinator.scrollView = scroll
+        coordinator.documentView = list
+        list.coordinator = coordinator
+        scroll.documentView = list
+        let window = NSWindow(contentRect: NSRect(x: 60, y: 60, width: 160, height: 540), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = scroll
+        window.order(.below, relativeTo: 0)
+        defer { window.close() }
+        coordinator.reloadLayout()
+        try await waitFor { list.visibleTiles().count >= 3 }
+        let firstTiles = Dictionary(uniqueKeysWithValues: list.visibleTiles().map { ($0.index, ObjectIdentifier($0)) })
+        scroll.contentView.scroll(to: CGPoint(x: 0, y: 3600))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        scroll.contentView.needsDisplay = true
+        try await waitFor { list.visibleTiles().contains { $0.index >= 21 } }
+        let scrolledTiles = list.visibleTiles()
+        #expect(!scrolledTiles.isEmpty && scrolledTiles.allSatisfy { $0.window === window })
+        #expect(scrolledTiles.allSatisfy { $0.frame.height > 150 })
+        let secondTiles = Dictionary(uniqueKeysWithValues: scrolledTiles.map { ($0.index, ObjectIdentifier($0)) })
+        #expect(secondTiles != firstTiles)
+        #expect(list.currentPage == tab.currentPageIndex)
     }
 }

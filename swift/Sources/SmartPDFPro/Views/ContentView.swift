@@ -194,6 +194,26 @@ struct ContentView: View {
             if let tab = store.activeTab, tab.pdfDocument != nil {
                 Text("\(tab.currentPageIndex + 1) / \(max(tab.pageCount, 1))")
                 Text(tab.kind.displayName)
+                Picker("显示", selection: Binding(
+                    get: { tab.viewMode },
+                    set: { tab.viewMode = $0; Preferences.shared.saveViewSettings(from: tab); tab.invalidate() }
+                )) {
+                    ForEach(ViewMode.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .frame(width: 134)
+                Text(tab.zoomMode.title)
+                Menu("缩放预设") {
+                    ForEach(Preferences.zoomPresets, id: \.self) { factor in
+                        Button("\(Int((factor * 100).rounded()))%") {
+                            tab.zoomMode = .custom
+                            tab.scale = factor
+                            Preferences.shared.saveViewSettings(from: tab)
+                            tab.invalidate()
+                        }
+                    }
+                }
                 Picker("工具", selection: Binding(
                     get: { tab.tool },
                     set: { tab.tool = $0 }
@@ -228,11 +248,10 @@ struct ContentView: View {
                     }
                 }
                 .help("精确交互模式由 PDFKit 提供文字选择、复制与链接点击；默认阅读由后台渲染")
-                Text(tab.zoomMode.title)
                 Slider(value: Binding(
                     get: { tab.scale },
-                    set: { tab.scale = $0; tab.zoomMode = .custom; tab.invalidate() }
-                ), in: 0.25...6.0)
+                    set: { tab.scale = $0; tab.zoomMode = .custom; Preferences.shared.saveViewSettings(from: tab); tab.invalidate() }
+                ), in: Preferences.customScaleRange)
                 .frame(width: 160)
             } else if let tab = store.activeTab {
                 Text(tab.kind.displayName)

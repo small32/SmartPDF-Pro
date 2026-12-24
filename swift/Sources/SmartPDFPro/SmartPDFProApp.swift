@@ -21,7 +21,17 @@ struct SmartPDFProApp: App {
                 .font(uiFont)
                 .frame(minWidth: 900, minHeight: 620)
                 .background(LaunchConfirmationProbe())
-                .onAppear { appDelegate.store = store }
+                .onAppear {
+                    appDelegate.store = store
+                    if let tab = store.activeTab {
+                        preferences.applyViewSettings(to: tab)
+                    }
+                }
+                .onChange(of: store.activeTabID) { _ in
+                    if let tab = store.activeTab {
+                        preferences.applyViewSettings(to: tab)
+                    }
+                }
         }
         .commands {
             AppCommands(store: store)
