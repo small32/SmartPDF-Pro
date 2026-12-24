@@ -1,113 +1,16 @@
-name: Build Swift macOS
+name: macOS Release (local build only)
 
-# Swift 版使用独立的 swift-v* tag 发布，与 Rust 版的 v* tag 完全隔离，
-# 两条流水线互不触发对方。版本号单一来源：swift/Sources/SmartPDFPro/Resources/VERSION。
+# macOS Release must be built locally. Publishing is a separate manual step
+# using a locally verified arm64 package; no hosted macOS build jobs run here.
 on:
-  push:
-    branches: [master]
-    tags: ['swift-v*']
   workflow_dispatch:
-  pull_request:
-    branches: [master]
 
 permissions:
   contents: read
 
 jobs:
-  swift-macos:
-    name: Test and build Swift app
-    runs-on: macos-15
+  noop:
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Show Swift version
-        run: swift --version
-
-      - name: Check version consistency
-        run: |
-          set -euo pipefail
-          version="$(tr -d '[:space:]' < swift/Sources/SmartPDFPro/Resources/VERSION)"
-          plist="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' swift/Info.plist)"
-          bundle_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' swift/Info.plist)"
-          test "$version" = "$plist" || { echo "VERSION($version) != Info.plist($plist)"; exit 1; }
-          test "$version" = "$bundle_version" || { echo "VERSION($version) != CFBundleVersion($bundle_version)"; exit 1; }
-          echo "Swift version: $version"
-
-      - name: Run Swift tests
-        run: ./swift/run_tests.sh
-
-      - name: Build Swift app for Apple Silicon
-        run: ./swift/build_app.sh release arm64
-
-      - name: Verify arm64 app
-        run: |
-          set -euo pipefail
-          version="$(tr -d '[:space:]' < swift/Sources/SmartPDFPro/Resources/VERSION)"
-          app="dist/swift/arm64/SmartPDF Pro.app"
-          test -x "$app/Contents/MacOS/SmartPDFPro"
-          test "$(lipo -archs "$app/Contents/MacOS/SmartPDFPro")" = arm64
-          test -f "$app/Contents/Resources/AppIcon.icns"
-          plutil -lint "$app/Contents/Info.plist" >/dev/null
-          bundle_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
-          test "$bundle_version" = "$version" || { echo "$app 版本 $bundle_version 与 VERSION $version 不一致"; exit 1; }
-          codesign --verify --strict --verbose=2 "$app"
-
-      - name: Upload Swift artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: SmartPDF-Pro-Swift-macOS
-          path: dist/swift/SmartPDF-Pro-Swift-macOS-arm64.zip
-          if-no-files-found: error
-
-  # 仅在 swift-v* tag 上签名并发布；与 Rust 版的 v* tag 发布流程相互隔离。
-  swift-release:
-    name: Sign and publish Swift release
-    if: startsWith(github.ref, 'refs/tags/swift-v')
-    needs: swift-macos
-    runs-on: macos-15
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Download build artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: SmartPDF-Pro-Swift-macOS
-          path: dist/swift
-
-      - name: Verify tag matches VERSION
-        run: |
-          set -euo pipefail
-          version="$(tr -d '[:space:]' < swift/Sources/SmartPDFPro/Resources/VERSION)"
-          tag="${GITHUB_REF_NAME#swift-v}"
-          test "$tag" = "$version" || { echo "tag $GITHUB_REF_NAME 与 VERSION $version 不一致"; exit 1; }
-
-      - name: Sign and verify update archives
-        env:
-          UPDATE_KEY: ${{ secrets.SMARTPDF_UPDATE_KEY }}
-        run: |
-          set -euo pipefail
-          test -n "$UPDATE_KEY" || { echo "Missing SMARTPDF_UPDATE_KEY"; exit 1; }
-          umask 077
-          key=$(mktemp "$RUNNER_TEMP/smartpdf-signing.XXXXXXXX")
-          trap 'rm -f "$key"' EXIT
-          printf '%s\n' "$UPDATE_KEY" > "$key"
-          unset UPDATE_KEY
-          signers="swift/Sources/SmartPDFPro/Resources/update-signers"
-          archive="dist/swift/SmartPDF-Pro-Swift-macOS-arm64.zip"
-          ssh-keygen -Y sign -f "$key" -n smartpdf-update "$archive"
-          ssh-keygen -Y verify -f "$signers" -I smartpdf -n smartpdf-update -s "$archive.sig" < "$archive"
-
-      - name: Publish GitHub Release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          gh release create "$GITHUB_REF_NAME" \
-            --title "SmartPDF Pro Swift ${{ github.ref_name }}" \
-            --generate-notes \
-            dist/swift/SmartPDF-Pro-Swift-macOS-arm64.zip \
-            dist/swift/SmartPDF-Pro-Swift-macOS-arm64.zip.sig
+      - name: Local build reminder
+        run: echo 'Build and verify macOS releases locally per README.md.'

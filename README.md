@@ -46,10 +46,10 @@ Swift 版可直接打开 XPS，按文档页序转换为 PDF 阅读和打印。�
 
 ### 发布者配置
 
-- 首次发布前，在 GitHub Actions 中设置 `SMARTPDF_UPDATE_KEY`，内容为与 `packaging/update-signers` 公钥配对的 OpenSSH Ed25519 专用私钥。私钥应单独备份，禁止提交到仓库。限制版本标签及发布工作流的写入权限。
-- 标签发布会为两种架构的 ZIP 生成并验证同名 `.zip.sig` 文件。签名身份为 `smartpdf`，命名空间为 `smartpdf-update`。缺少密钥或签名不匹配会中止发布。普通分支构建和测试不需要私钥。
+- macOS Release 一律在本地构建并校验。发布者使用与 `Resources/update-signers`（Swift）或 `packaging/update-signers`（Rust）公钥配对的 OpenSSH Ed25519 专用私钥，在本地生成并验证同名 `.zip.sig`；签名身份为 `smartpdf`，命名空间为 `smartpdf-update`。私钥应单独备份，禁止提交、上传或写入工作流，普通构建和测试不需要私钥。
+- `.github/workflows` 不再自动构建或发布 macOS 应用；以后由维护者本地执行测试与 `build_app.sh`，检查版本、`lipo`、`plutil` 和 `codesign --verify --strict`，然后在 GitHub Release 手工上传 ZIP、`.zip.sig` 与校验和。缺少更新签名时只能上传手动下载包，应用内自动更新不会将其视为可用更新。
 - 为避免错误升级，Swift 版与 Rust 版资产严格隔离：Swift 使用 `SmartPDF-Pro-Swift-macOS-<arch>.zip` 和 `swift-v*` 标签，Rust 沿用 `SmartPDF-Pro-macOS-<arch>.zip` 和 `v*` 标签；Swift 更新器只接受带 `-Swift-` 标识的资产。
-- 产品版本单一来源为 `swift/Sources/SmartPDFPro/Resources/VERSION`，构建时同步写入 `Info.plist`，CI 校验一致性。密钥轮换前，先用旧密钥签发信任新公钥的过渡版本，并更新签名回归样本 `packaging/update-test.sig`。
+- 产品版本单一来源为 `swift/Sources/SmartPDFPro/Resources/VERSION`，构建时同步写入 `Info.plist`，本地打包校验一致性。密钥轮换前，先用旧密钥签发信任新公钥的过渡版本，并更新签名回归样本 `packaging/update-test.sig`。
 
 ## 功能（原 Rust 版参考清单）
 
@@ -113,10 +113,10 @@ swift run --package-path swift
 open "dist/swift/arm64/SmartPDF Pro.app"
 ```
 
-`.github/workflows/swift-build.yml` 会在 macOS runner 上执行版本一致性检查、`./swift/run_tests.sh`、
-arm64 打包、`lipo`、`plutil` 与 `codesign --verify --strict` 校验，仅上传 `SmartPDF-Pro-Swift-macOS-arm64.zip`。
-推送 `swift-v*` 标签时，独立发布任务用 `SMARTPDF_UPDATE_KEY` 生成并验证 `.zip.sig`，发布 Swift 专用 Release，
-不改动 Rust 版 `v*` 更新包。
+macOS Release 只在本地构建：先执行 `SMARTPDF_WINDOW_TESTS=1 PRINT_WEB_TESTS=1 ./swift/run_tests.sh -j 6`，
+再用 `./swift/build_app.sh release arm64` 打包，核对版本、`lipo`（仅 arm64）、`plutil`、ZIP 完整性及
+`codesign --verify --strict`，然后手工上传 Swift 专用 Release 资产。GitHub Actions 不再触发 macOS 构建或发布，
+改动 Rust 版 `v*` 更新包也采用同样的本地验证与手工上传流程。未提供 `.zip.sig` 时应用内自动更新不会接收该包。
 
 PDF 大纲书签侧栏、OFD 保真报告与相关测试见 `QA_CHECKLIST.md`。
 
@@ -166,7 +166,7 @@ open "dist/SmartPDF Pro.app"               # 单架构构建产物，Finder 双�
 ```
 
 `build_app.sh [release|dev] [all|x86_64|arm64]`：第二参数默认 `all`，一次构建两个架构。
-CI（GitHub Actions）运行回归测试后构建两个架构。在打 `v*` tag 时，将两个 zip 发布到 Release。
+改动 Rust 版时在本地跑回归测试并运行 `./build_app.sh release all`（或按需指定 `x86_64` / `arm64`），校验两个 .app 后手工上传 ZIP 到 Release。GitHub Actions 不再自动构建或发布 macOS 应用；这是 Rust 参考版的发布流程，不妨碍 Swift 版仅支持 arm64。
 压缩包名称会标明架构，但解压后的应用统一命名为 `SmartPDF Pro.app`。
 
 打包内容：

@@ -820,22 +820,20 @@ codesign --verify --strict --verbose=2 "dist/swift/arm64/SmartPDF Pro.app"
 
 ### 9.1 当前 Swift CI
 
-`.github/workflows/swift-build.yml`：
+macOS Release 全部本地构建，GitHub Actions 不再自动构建或发布 macOS 应用：
 
-- 触发：push 到 master、tag `swift-v*`、PR、手动触发。
-- `swift-macos` job（`contents: read`，`macos-15` Apple Silicon runner）：校验 VERSION/Info.plist 一致性（`Resources/VERSION` 为单一来源）、`./swift/run_tests.sh`、`./swift/build_app.sh release arm64`、校验仅 arm64 架构、版本/图标/`plutil`/`codesign --verify --strict`，上传 `SmartPDF-Pro-Swift-macOS` artifact。
-- `swift-release` job（仅 `refs/tags/swift-v*`，`contents: write`，`macos-15`）：校验 tag 与 VERSION 一致，写入从 secret `SMARTPDF_UPDATE_KEY` 临时还原的签名私钥（`umask 077`、trap 清理）、仅对 arm64 zip 做 Ed25519 签名并用内置公钥验证，`gh release create` 发布单一 arm64 资产及签名。
-- CI 默认不设置 `PRINT_WEB_TESTS=1`，需真实 WebKit 的门控测试在本地用 `PRINT_WEB_TESTS=1` 执行；未被门控的 Swift Testing 均运行。
-- 未在真实 GitHub Actions 上验证过 `swift-release` job（本机未推送 tag、未配置仓库 secret）；本地已用临时密钥实测签名/验签命令与 arm64 打包。
-- 未做自动 UI 交互测试；桌面烟测由 CUA/人工完成并记录在 `QA_CHECKLIST.md`。
+- `.github/workflows/swift-build.yml` 与 `build-macos.yml` 仅保留 `workflow_dispatch` 的轻量提示任务（`ubuntu-latest`），无 macOS runner、无构建、无签名发布、无权限写入 Release；推送 master、PR 与 `swift-v*` / `v*` 标签均不触发发布。
+- 本地流程：校验 VERSION/Info.plist 一致性（`Resources/VERSION` 单一来源）、`SMARTPDF_WINDOW_TESTS=1 PRINT_WEB_TESTS=1 ./swift/run_tests.sh -j 6`、`./swift/build_app.sh release arm64`、校验仅 arm64、版本/图标/`plutil`/`codesign --verify --strict` 与 ZIP 完整性。
+- 维护者确认本地包后再手动创建或更新 GitHub Release 并上传 ZIP、`.sha256`。需要应用内自动更新时，在本机使用 `SMARTPDF_UPDATE_KEY` 的 Ed25519 专用私钥生成 `.zip.sig` 并用内置公钥验证；私钥不入库、不上传。无签名包仅供手动下载。
+- 桌面烟测与全文/协议测试均在本机执行并记录在 `QA_CHECKLIST.md`；历史上由 GitHub Actions 触发的构建仅作变更记录，不再沿用为发布入口。
 
 ### 9.2 发布前建议流程
 
 1. 确认 `VERSION` 与 Info.plist 一致（当前 0.6.0），更新变更记录。
 2. Apple Silicon 实机执行 `PRINT_WEB_TESTS=1 ./swift/run_tests.sh -j 3` 和 `./swift/build_app.sh release arm64`。
 3. 用最终 `.app` 做 `QA_CHECKLIST.md` 的界面烟测。
-4. 在 GitHub 仓库设置 `SMARTPDF_UPDATE_KEY`（与 `Resources/update-signers` 配对的 OpenSSH Ed25519 专用私钥，禁止提交）。
-5. 由仓库维护者明确决定创建 `swift-v<version>` tag 并推送，CI 生成签名 Release。
+4. 由维护者在本地使用与 `Resources/update-signers` 配对的 `SMARTPDF_UPDATE_KEY` 对最终 ZIP 签名并验证（禁止将私钥提交、上传或写入工作流）；没有签名时仅作为手动下载包上传。
+5. 由仓库维护者明确决定创建 `swift-v<version>` tag，并在 GitHub Release 页面上传本地校验过的 ZIP、可选 `.zip.sig` 与校验和。不再触发 GitHub Actions 的 macOS 构建或发布。
 6. 用旧版本实机验证更新下载、安装、首帧确认与回滚；真实替换 `/Applications` 属不可逆操作，需要明确授权与备份。
 
 ---
@@ -868,7 +866,7 @@ README、本文档与 QA 清单按日期追加验证记录，历史条目保留�
 
 ### 10.7 UI 自动化与真机矩阵
 
-真实窗口烟测已在 arm64 与解锁期间执行主要路径；尚未实现独立 UI 自动化脚本/CI UI 阶段，Intel 实机、实体打印机与真实 GitHub 发布/原地更新仍需目标环境验证。
+真实窗口烟测已在 arm64 与解锁期间执行主要路径；尚未实现独立 UI 自动化脚本/CI UI 阶段，Intel 实机、实体打印机与真实原地更新仍需目标环境验证；GitHub Release 由本地校验包人工上传。
 
 ---
 
@@ -988,7 +986,7 @@ gh api repos/small32/SmartPDF-Pro/actions/runs/<run-id>/artifacts
 | P1-4 | `CGPDFDocument` 后台渲染、双层 LRU（条数与像素预算）、generation 对账与去重；主阅读区虚拟化页面条按可见区预取并从正文层缓存绘制 | `Services/BackgroundPageRenderer.swift`、`RenderCache.swift`、`PageRenderer.swift`、`Views/BackgroundPDFReaderView.swift`、`ThumbnailsView.swift` |
 | P1-5 | EPUB 完整 spine 与章节导航/阅读位置持久化、FB2 原生解析与 HTML 转义 | `Services/EPUBLibrary.swift`、`FB2Parser.swift`、`Views/EPUBReaderView.swift`、`FB2ReaderView.swift` |
 | P1-6 / P2-1 | 设置窗口（⌘,）、偏好持久化、字体偏好、更新日志；版本单一来源 `Resources/VERSION` 与 CI 一致性断言 | `Services/Preferences.swift`、`Views/SettingsView.swift`、`build_app.sh` |
-| P2-3 | `swift-v*` 独立标签发布任务，使用 `SMARTPDF_UPDATE_KEY` 生成并验证 `.zip.sig` 后发布 Swift 专用 Release | `.github/workflows/swift-build.yml` |
+| P2-3 | 本地 Release 验证后人工上传 Swift 专用资产；如应用内自动更新需要，在本地用 `SMARTPDF_UPDATE_KEY` 生成并验证 `.zip.sig`（GitHub Actions 不再构建或发布 macOS） | `swift/build_app.sh`、GitHub Release |
 | P2-4 | README 区分 Swift 现状与 Rust 参考清单 | `README.md` |
 
 测试入口统一为 `./swift/run_tests.sh`（仅 Command Line Tools 环境下自动启用 Swift Testing 宏插件）。
@@ -1112,4 +1110,4 @@ gh api repos/small32/SmartPDF-Pro/actions/runs/<run-id>/artifacts
 - 以第 1 章、`README.md`、`QA_CHECKLIST.md` 与实际源码/测试为准；§16.13 及更早阶段中“仍未完成”的清单均为历史进度，不代表当前边界。
 - OFD 已实现：Area 并集与 Clip 交集裁剪、Text Area 字形轮廓裁剪、复合图形单元、等量/多对一/一对多 CGTransform、Direct/Repeat/Reflect 轴向与径向渐变（含椭圆）、文字轮廓渐变、Pattern/CellContent 嵌套与镜像平铺、GouraudShd/LaGouraudShd 网格渐变，以及资源缺失/异常输入的分级告警。
 - 格式：XPS 原生解析、无 DRM MOBI/AZW/AZW3 正文解析及 AppKit 真实窗口烟测均已接入；Swift 版仅构建 Apple Silicon（arm64），原 Rust 源码与构建发布配置保持原样供重构参考。
-- 验证：最终全量 `SMARTPDF_WINDOW_TESTS=1 PRINT_WEB_TESTS=1 ./swift/run_tests.sh -j 6 --scratch-path /tmp/sp-lead-full` 连续三轮通过，296 项测试 / 52 套件；OFD 专项 45 项 / 3 套件；本地与 GitHub Actions 均成功构建 0.6.0 arm64 发布包。
+- 验证：后续本地全量 `SMARTPDF_WINDOW_TESTS=1 PRINT_WEB_TESTS=1 ./swift/run_tests.sh -j 6 --scratch-path /tmp/sp-lead-full` 通过 300 项测试 / 52 套件；OFD 专项 45 项 / 3 套件；本地构建并校验 0.6.0 arm64 发布包。GitHub Actions 仅保留历史构建记录，当前 macOS Release 一律本地构建。
