@@ -545,13 +545,18 @@ final class RawPDFSource {
 }
 
 /// PDF 值语法解析器。
-private struct RawPDFSyntaxParser {
+fileprivate struct RawPDFSyntaxParser {
     /// 嵌套深度上限：深层嵌套的数组/字典会线性消耗栈，必须显式拒绝。
     static let maxDepth = 64
 
     let bytes: [UInt8]
     var position: Int
     private var depth = 0
+
+    fileprivate init(bytes: [UInt8], position: Int) {
+        self.bytes = bytes
+        self.position = position
+    }
 
     mutating func skipWhitespace() {
         while position < bytes.count {
