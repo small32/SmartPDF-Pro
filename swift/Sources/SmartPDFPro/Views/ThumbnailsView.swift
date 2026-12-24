@@ -3,8 +3,7 @@ import Combine
 import PDFKit
 import SwiftUI
 
-/// 左侧页缩略图。用稳定的 AppKit 视图承载可见单元，滚动只重绘新进入视口的行，
-/// 不再让 SwiftUI LazyVStack 因全局缩略图缓存变更而销毁、重建可见行。
+/// 左侧页缩略图：宽度跟随 HSplitView 侧栏，滚动时只更新视口内的行。
 struct ThumbnailsView: NSViewRepresentable {
     @ObservedObject var tab: DocumentTab
     @ObservedObject var thumbnails: ThumbnailStore = .shared
@@ -14,26 +13,28 @@ struct ThumbnailsView: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView()
+        let scroll = ThumbnailScrollView()
         scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
+        scroll.autohidesScrollers = false
         scroll.drawsBackground = true
         scroll.backgroundColor = .controlBackgroundColor
         scroll.borderType = .noBorder
-        let documentView = ThumbnailListView(frame: .zero)
-        documentView.coordinator = context.coordinator
-        documentView.autoresizingMask = [.width]
-        scroll.documentView = documentView
+        scroll.contentView.postsBoundsChangedNotifications = true
+        let document = ThumbnailListView(frame: .zero)
+        document.coordinator = context.coordinator
+        document.autoresizingMask = [.width]
+        scroll.documentView = document
         context.coordinator.scrollView = scroll
-        context.coordinator.documentView = documentView
-        context.coordinator.reloadLayout()
+        context.coordinator.documentView = document
+        context.coordinator.startObserving()
+        context.coordinator.reloadLayout(immediately: true)
         return scroll
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.tab = tab
         context.coordinator.thumbnails = thumbnails
-        context.coordinator.reloadLayout()
+        context.coordinator.reloadLayout(immediately: false)
     }
 
     @MainActor
@@ -44,59 +45,104 @@ struct ThumbnailsView: NSViewRepresentable {
         weak var documentView: ThumbnailListView?
         private var pageObserver: AnyCancellable?
         private var thumbObserver: AnyCancellable?
+        private var pendingLayout = false
         private var lastCount = -1
-        private var lastCurrent = -1
 
         init(tab: DocumentTab, thumbnails: ThumbnailStore) {
             self.tab = tab
             self.thumbnails = thumbnails
             super.init()
             pageObserver = tab.objectWillChange.sink { [weak self] in
-                DispatchQueue.main.async { self?.reloadLayout() }
+                DispatchQueue.main.async { self?.reloadLayout(immediately: false) }
             }
             thumbObserver = thumbnails.objectWillChange.sink { [weak self] in
                 DispatchQueue.main.async { self?.reloadVisibleTiles() }
             }
         }
 
-        func reloadLayout() {
+        func startObserving() {
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(viewportDidChange(_:)),
+                name: NSView.boundsDidChangeNotification, object: scrollView?.contentView
+            )
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(viewportDidChange(_:)),
+                name: NSView.frameDidChangeNotification, object: scrollView?.contentView
+            )
+        }
+
+        deinit { NotificationCenter.default.removeObserver(self) }
+
+        func reloadLayout(immediately: Bool) {
+            if !immediately, pendingLayout { return }
+            pendingLayout = true
+            NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(applyLayout), object: nil)
+            if immediately {
+                pendingLayout = false
+                applyLayout()
+            } else {
+                perform(#selector(applyLayout), with: nil, afterDelay: 0.03)
+            }
+        }
+
+        @objc private func viewportDidChange(_ note: Notification) {
+            reloadVisibleTiles()
+        }
+
+        @objc private func applyLayout() {
+            pendingLayout = false
             guard let documentView, let scrollView else { return }
+            let viewport = scrollView.contentView.bounds
             let count = max(0, tab.pageCount)
-            if count != lastCount {
+            let height = ThumbnailListView.contentHeight(forCount: count, width: max(1, viewport.width))
+            if count != lastCount || abs(documentView.frame.width - viewport.width) > 0.5
+                || abs(documentView.frame.height - height) > 0.5 {
                 lastCount = count
-                let height = ThumbnailListView.rowHeight * CGFloat(count) + 20
-                documentView.frame = CGRect(x: 0, y: 0, width: 150,
-                                            height: max(height, scrollView.contentSize.height))
-                documentView.needsDisplay = true
+                documentView.frame = NSRect(x: 0, y: 0, width: max(1, viewport.width), height: height)
             }
-            if tab.currentPageIndex != lastCurrent {
-                lastCurrent = tab.currentPageIndex
-                documentView.currentPage = lastCurrent
-                reloadVisibleTiles()
-            }
+            documentView.tab = tab
+            documentView.thumbnails = thumbnails
+            documentView.currentPage = tab.currentPageIndex
+            documentView.layoutTiles()
         }
 
         func reloadVisibleTiles() {
             guard let documentView else { return }
             documentView.tab = tab
             documentView.thumbnails = thumbnails
-            for tile in documentView.visibleTiles() {
-                tile.update(tab: tab, thumbnails: thumbnails, isCurrent: tile.index == tab.currentPageIndex)
-            }
+            documentView.currentPage = tab.currentPageIndex
+            documentView.reloadVisibleTiles()
         }
+    }
+}
+
+/// 滚轮事件后 NSScrollView 的内容边界可能先变，而 boundsDidChange 稍后才到。
+/// 在滚轮结束时同步排布，避免旧位置的缩略图露出或消失。
+final class ThumbnailScrollView: NSScrollView {
+    override func scrollWheel(with event: NSEvent) {
+        super.scrollWheel(with: event)
+        guard let document = documentView as? ThumbnailListView else { return }
+        contentView.layoutSubtreeIfNeeded()
+        document.layoutTiles()
     }
 }
 
 @MainActor
 final class ThumbnailListView: NSView {
-    static let rowHeight: CGFloat = 166
-    static let width: CGFloat = 150
+    static let margin: CGFloat = 10
+    static let bottomMargin: CGFloat = 14
+    static let horizontalMargin: CGFloat = 12
+    static let labelHeight: CGFloat = 16
+    static let labelGap: CGFloat = 4
+    static let minimumWidth: CGFloat = 100
+    static let maximumWidth: CGFloat = 416
+    static let maximumImageHeight: CGFloat = 600
+
     weak var coordinator: ThumbnailsView.Coordinator?
     var currentPage = -1
     var tab: DocumentTab?
     var thumbnails: ThumbnailStore?
-    private var visibleRowRange: ClosedRange<Int>?
-    private var rowViews: [Int: ThumbnailTile] = [:]
+    private var tiles: [Int: ThumbnailTile] = [:]
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { true }
@@ -104,53 +150,106 @@ final class ThumbnailListView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         NSColor.controlBackgroundColor.setFill()
         dirtyRect.fill()
-        self.tab = coordinator?.tab
-        self.thumbnails = coordinator?.thumbnails
-        let pageIndex = tab?.currentPageIndex ?? -1
-        currentPage = pageIndex
+    }
+
+    private static func geometry(width: CGFloat) -> (image: CGSize, rowHeight: CGFloat) {
+        let wrappedWidth = max(width, minimumWidth)
+        let imageWidth = min(maximumWidth, wrappedWidth - horizontalMargin * 2)
+        let imageHeight = min(maximumImageHeight, max(40, (imageWidth * 150 / 110).rounded()))
+        return (CGSize(width: imageWidth, height: imageHeight),
+                imageHeight + labelGap + labelHeight)
+    }
+
+    static func contentHeight(forCount count: Int, width: CGFloat) -> CGFloat {
+        let height = count > 0 ? margin + CGFloat(count) * geometry(width: width).rowHeight + bottomMargin
+            : margin + bottomMargin
+        return max(height, 1)
+    }
+
+    static func geometryForTesting(width: CGFloat) -> (image: CGSize, rowHeight: CGFloat) {
+        geometry(width: width)
+    }
+
+    override func layout() {
+        super.layout()
+        layoutTiles()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        let widthChanged = abs(newSize.width - frame.width) > 0.5
+        super.setFrameSize(newSize)
+        if widthChanged { layoutTiles() }
+    }
+
+    private func indices(in visible: NSRect, total: Int) -> [Int] {
+        guard total > 0, visible.width > 0, visible.height > 0 else { return [] }
+        let rowHeight = Self.geometry(width: bounds.width).rowHeight
+        guard rowHeight > 0 else { return [] }
+        let first = max(0, Int(floor((visible.minY - Self.margin) / rowHeight)))
+        let last = min(total - 1, Int(ceil((visible.maxY - Self.margin) / rowHeight)))
+        return first <= last ? Array(first...last) : []
+    }
+
+    func layoutTiles() {
         guard let tab, let thumbnails else { return }
-        let count = max(0, tab.pageCount)
-        guard count > 0 else { return }
-        let first = max(0, Int(floor((dirtyRect.minY - 10) / Self.rowHeight)))
-        let last = min(count - 1, Int(floor((dirtyRect.maxY - 10) / Self.rowHeight)))
-        guard first <= last else { return }
-        let wanted = first...last
-        if wanted != visibleRowRange {
-            for (index, tile) in rowViews where !wanted.contains(index) {
-                tile.removeFromSuperview()
-                rowViews[index] = nil
-            }
-            visibleRowRange = wanted
+        let total = max(0, tab.pageCount)
+        let width = max(bounds.width, Self.minimumWidth)
+        let imageSize = Self.geometry(width: width).image
+        let rowHeight = imageSize.height + Self.labelGap + Self.labelHeight
+        let visible = visibleRect
+        let wanted = Set(indices(in: visible, total: total))
+        for (index, tile) in tiles where !wanted.contains(index) {
+            tile.removeFromSuperview()
+            tiles[index] = nil
         }
-        for index in first...last {
-            let tile = rowViews[index] ?? ThumbnailTile(tab: tab, index: index, thumbnails: thumbnails)
-            if rowViews[index] == nil {
+        let x = Self.horizontalMargin
+        for index in wanted {
+            let frame = NSRect(x: x, y: Self.margin + CGFloat(index) * rowHeight,
+                               width: imageSize.width, height: rowHeight)
+            let tile = tiles[index] ?? ThumbnailTile(tab: tab, index: index)
+            if tiles[index] == nil {
                 addSubview(tile)
-                rowViews[index] = tile
+                tiles[index] = tile
             }
-            tile.frame = CGRect(x: 20, y: 10 + CGFloat(index) * Self.rowHeight,
-                                width: 110, height: Self.rowHeight - 6)
-            tile.update(tab: tab, thumbnails: thumbnails, isCurrent: index == pageIndex)
+            if tile.frame != frame {
+                tile.frame = frame
+            }
+            tile.update(tab: tab, thumbnails: thumbnails, isCurrent: index == tab.currentPageIndex,
+                        imageSize: imageSize)
         }
+    }
+
+    func reloadVisibleTiles() {
+        layoutTiles()
     }
 
     func visibleTiles() -> [ThumbnailTile] {
-        Array(rowViews.values)
+        tiles.keys.sorted().compactMap { tiles[$0] }
     }
 }
 
+
 @MainActor
 final class ThumbnailTile: NSView {
-    static let displaySize = CGSize(width: 110, height: 150)
     let index: Int
     private let imageView = NSImageView()
     private let placeholder = NSView()
     private let pageLabel = NSTextField(labelWithString: "")
+    private var imageWidth: CGFloat = 110
+    private var imageHeight: CGFloat = 150
     private var requested = false
+    private var requestedSize: CGSize?
+    private var requestedPageBounds: CGSize?
+    private var requestedRotation = 0
+    private var current = false
+    var displayedImageSize: CGSize { CGSize(width: imageWidth, height: imageHeight) }
+    var hasDisplayedImage: Bool { imageView.image != nil }
 
-    init(tab: DocumentTab, index: Int, thumbnails: ThumbnailStore) {
+    init(tab: DocumentTab, index: Int) {
         self.index = index
         super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
         placeholder.wantsLayer = true
         placeholder.layer?.backgroundColor = NSColor.white.cgColor
         placeholder.layer?.cornerRadius = 3
@@ -158,12 +257,11 @@ final class ThumbnailTile: NSView {
         addSubview(imageView)
         imageView.imageScaling = .scaleProportionallyUpOrDown
         imageView.imageAlignment = .alignCenter
+        imageView.wantsLayer = true
         pageLabel.alignment = .center
         pageLabel.font = .systemFont(ofSize: 11)
-        pageLabel.stringValue = "\(index + 1)"
+        pageLabel.stringValue = String(index + 1)
         addSubview(pageLabel)
-        wantsLayer = true
-        update(tab: tab, thumbnails: thumbnails, isCurrent: index == tab.currentPageIndex)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -171,41 +269,59 @@ final class ThumbnailTile: NSView {
     override var isFlipped: Bool { true }
 
     override func layout() {
-        imageView.frame = CGRect(x: 0, y: 0, width: 110, height: 150)
+        imageView.frame = CGRect(x: 0, y: 0, width: imageWidth, height: imageHeight)
         placeholder.frame = imageView.frame
-        pageLabel.frame = CGRect(x: 0, y: 154, width: 110, height: 14)
+        pageLabel.frame = CGRect(x: 0, y: imageHeight, width: imageWidth, height: ThumbnailListView.labelHeight)
     }
 
-    func update(tab: DocumentTab, thumbnails: ThumbnailStore, isCurrent: Bool? = nil) {
-        let selected = isCurrent ?? (index == tab.currentPageIndex)
-        self.layer?.borderWidth = selected ? 2 : 1
-        self.layer?.borderColor = (selected ? NSColor.controlAccentColor : NSColor.gray.withAlphaComponent(0.3)).cgColor
-        pageLabel.textColor = selected ? .controlAccentColor : .secondaryLabelColor
-        imageView.layer?.borderWidth = selected ? 2 : 1
-        imageView.layer?.borderColor = (selected ? NSColor.controlAccentColor : NSColor.gray.withAlphaComponent(0.3)).cgColor
+    func update(tab: DocumentTab, thumbnails: ThumbnailStore, isCurrent: Bool, imageSize: CGSize) {
+        let size = CGSize(width: max(1, imageSize.width), height: max(1, imageSize.height))
+        if abs(imageWidth - size.width) > 0.5 || abs(imageHeight - size.height) > 0.5 {
+            imageWidth = size.width
+            imageHeight = size.height
+            imageView.frame = CGRect(x: 0, y: 0, width: imageWidth, height: imageHeight)
+            placeholder.frame = imageView.frame
+            pageLabel.frame = CGRect(x: 0, y: imageHeight, width: imageWidth, height: ThumbnailListView.labelHeight)
+        }
+        if current != isCurrent {
+            current = isCurrent
+            let color = (current ? NSColor.controlAccentColor : NSColor.gray.withAlphaComponent(0.3)).cgColor
+            imageView.layer?.borderWidth = current ? 2 : 1
+            imageView.layer?.borderColor = color
+            pageLabel.textColor = current ? .controlAccentColor : .secondaryLabelColor
+        }
         guard let page = tab.page(at: index), let data = tab.renderData else {
             imageView.image = nil
+            placeholder.isHidden = true
             return
         }
-        if let image = thumbnails.image(documentID: tab.id, data: data, pageIndex: index,
-                                        pageBounds: page.bounds(for: .cropBox).size,
-                                        rotation: Int(page.rotation), size: Self.displaySize,
-                                        requestOnMiss: false) {
-            imageView.image = image
-            imageView.isHidden = false
-        } else {
-            imageView.image = nil
-            imageView.isHidden = false
-            // 使用固定白底占位，不用旋转的 ProgressView，避免滚动时出现闪烁。
-            if !requested {
-                requested = true
-                let distance = abs(index - tab.currentPageIndex)
-                let priority = max(0, 100 - distance * 10)
-                thumbnails.request(documentID: tab.id, data: data, pageIndex: index,
-                                   pageBounds: page.bounds(for: .cropBox).size,
-                                   rotation: Int(page.rotation), size: Self.displaySize,
-                                   priority: priority)
+        let pageBounds = page.bounds(for: .cropBox).size
+        let rotation = Int(page.rotation)
+        if let image = thumbnails.image(
+            documentID: tab.id, data: data, pageIndex: index, pageBounds: pageBounds,
+            rotation: rotation, size: size, requestOnMiss: false
+        ) {
+            if imageView.image !== image {
+                imageView.image = image
             }
+            placeholder.isHidden = true
+            return
+        }
+        imageView.image = nil
+        placeholder.isHidden = false
+        let sameRequest = requestedSize.map { abs($0.width - size.width) <= 0.5 && abs($0.height - size.height) <= 0.5 } == true
+            && requestedPageBounds.map { abs($0.width - pageBounds.width) <= 0.5 && abs($0.height - pageBounds.height) <= 0.5 } == true
+            && requestedRotation == rotation
+        if !requested || !sameRequest {
+            requested = true
+            requestedSize = size
+            requestedPageBounds = pageBounds
+            requestedRotation = rotation
+            let distance = min(100, abs(index - tab.currentPageIndex) * 10)
+            thumbnails.request(
+                documentID: tab.id, data: data, pageIndex: index, pageBounds: pageBounds,
+                rotation: rotation, size: size, priority: max(0, 100 - distance)
+            )
         }
     }
 }

@@ -136,6 +136,7 @@ struct ContentView: View {
                 }
                 if tab.pdfDocument != nil {
                     ThumbnailsView(tab: tab)
+                        .frame(minWidth: 124, idealWidth: 150, maxWidth: 440)
                 }
                 ZStack(alignment: .topLeading) {
                     documentContent(for: tab)
