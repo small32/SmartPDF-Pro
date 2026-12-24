@@ -822,7 +822,7 @@ codesign --verify --strict --verbose=2 "dist/swift/arm64/SmartPDF Pro.app"
 
 macOS Release 全部本地构建，GitHub Actions 不再自动构建或发布 macOS 应用：
 
-- `.github/workflows/swift-build.yml` 与 `build-macos.yml` 仅保留 `workflow_dispatch` 的轻量提示任务（`ubuntu-latest`），无 macOS runner、无构建、无签名发布、无权限写入 Release；推送 master、PR 与 `swift-v*` / `v*` 标签均不触发发布。
+- GitHub 仓库已删除 `.github/workflows/swift-build.yml` 和 `build-macos.yml`，并在 GitHub 停用对应的残余工作流；不再有 macOS 构建、自动 Release 或标签触发的发布任务。旧 `swift-rewrite-0.6.0` 分支（仍带旧触发器且无独有提交）已删除；标签和已上传的 Release 资产保留。
 - 本地流程：校验 VERSION/Info.plist 一致性（`Resources/VERSION` 单一来源）、`SMARTPDF_WINDOW_TESTS=1 PRINT_WEB_TESTS=1 ./swift/run_tests.sh -j 6`、`./swift/build_app.sh release arm64`、校验仅 arm64、版本/图标/`plutil`/`codesign --verify --strict` 与 ZIP 完整性。
 - 维护者确认本地包后再手动创建或更新 GitHub Release 并上传 ZIP、`.sha256`。需要应用内自动更新时，在本机使用 `SMARTPDF_UPDATE_KEY` 的 Ed25519 专用私钥生成 `.zip.sig` 并用内置公钥验证；私钥不入库、不上传。无签名包仅供手动下载。
 - 桌面烟测与全文/协议测试均在本机执行并记录在 `QA_CHECKLIST.md`；历史上由 GitHub Actions 触发的构建仅作变更记录，不再沿用为发布入口。

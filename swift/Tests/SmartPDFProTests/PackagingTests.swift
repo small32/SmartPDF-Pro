@@ -35,11 +35,6 @@ struct ReleaseMetadataTests {
         #expect(!version.isEmpty)
         #expect(plist["CFBundleShortVersionString"] as? String == version)
         #expect(plist["CFBundleVersion"] as? String == version)
-        let workflow = try String(contentsOf: Self.repoRoot.appendingPathComponent(".github/workflows/swift-build.yml"), encoding: .utf8)
-        #expect(!workflow.contains("SMARTPDF_UPDATE_KEY"))
-        #expect(!workflow.contains("gh release create"))
-        #expect(!workflow.contains("ssh-keygen -Y sign"))
-        #expect(workflow.contains("runs-on: ubuntu-latest"))
     }
 
     @Test func swiftUpdateAssetsAreNamespacedSeparatelyFromRust() throws {
@@ -55,18 +50,10 @@ struct ReleaseMetadataTests {
         #expect(script.contains("Apple Silicon (arm64)"))
     }
 
-    @Test func swiftWorkflowLeavesReleaseBuildsToLocalMachine() throws {
-        let workflow = try String(contentsOf: Self.repoRoot.appendingPathComponent(".github/workflows/swift-build.yml"), encoding: .utf8)
-        #expect(!workflow.contains("runs-on: macos-"))
-        #expect(!workflow.contains("./swift/run_tests.sh"))
-        #expect(!workflow.contains("./swift/build_app.sh"))
-        #expect(!workflow.contains("gh release create"))
-        #expect(!workflow.contains("SMARTPDF_UPDATE_KEY"))
-        #expect(workflow.contains("workflow_dispatch:"))
-        let rustWorkflow = try String(contentsOf: Self.repoRoot.appendingPathComponent(".github/workflows/build-macos.yml"), encoding: .utf8)
-        #expect(!rustWorkflow.contains("runs-on: macos-"))
-        #expect(!rustWorkflow.contains("gh release ") && !rustWorkflow.contains("action-gh-release"))
-        #expect(!rustWorkflow.contains("./build_app.sh"))
-        #expect(!rustWorkflow.contains("SMARTPDF_UPDATE_KEY"))
+    @Test func githubActionsDoesNotBuildOrPublishMacOSReleases() throws {
+        let workflows = Self.repoRoot.appendingPathComponent(".github/workflows")
+        let files = (try? FileManager.default.contentsOfDirectory(at: workflows, includingPropertiesForKeys: nil))?
+            .filter { ["yml", "yaml"].contains($0.pathExtension.lowercased()) } ?? []
+        #expect(files.isEmpty, "Release 由本地构建，GitHub Actions 不应保留工作流：\(files.map(\.lastPathComponent))")
     }
 }

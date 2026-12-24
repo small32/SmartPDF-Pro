@@ -115,7 +115,7 @@ open "dist/swift/arm64/SmartPDF Pro.app"
 
 macOS Release 只在本地构建：先执行 `SMARTPDF_WINDOW_TESTS=1 PRINT_WEB_TESTS=1 ./swift/run_tests.sh -j 6`，
 再用 `./swift/build_app.sh release arm64` 打包，核对版本、`lipo`（仅 arm64）、`plutil`、ZIP 完整性及
-`codesign --verify --strict`，然后手工上传 Swift 专用 Release 资产。GitHub Actions 不再触发 macOS 构建或发布，
+`codesign --verify --strict`，然后手工上传 Swift 专用 Release 资产。已删除 `.github/workflows` 中的 macOS 构建和 Release 工作流，GitHub 不再自动构建或发布 macOS 应用，
 改动 Rust 版 `v*` 更新包也采用同样的本地验证与手工上传流程。未提供 `.zip.sig` 时应用内自动更新不会接收该包。
 
 PDF 大纲书签侧栏、OFD 保真报告与相关测试见 `QA_CHECKLIST.md`。
@@ -166,7 +166,7 @@ open "dist/SmartPDF Pro.app"               # 单架构构建产物，Finder 双�
 ```
 
 `build_app.sh [release|dev] [all|x86_64|arm64]`：第二参数默认 `all`，一次构建两个架构。
-改动 Rust 版时在本地跑回归测试并运行 `./build_app.sh release all`（或按需指定 `x86_64` / `arm64`），校验两个 .app 后手工上传 ZIP 到 Release。GitHub Actions 不再自动构建或发布 macOS 应用；这是 Rust 参考版的发布流程，不妨碍 Swift 版仅支持 arm64。
+改动 Rust 版时在本地跑回归测试并运行 `./build_app.sh release all`（或按需指定 `x86_64` / `arm64`），校验两个 .app 后手工上传 ZIP 到 Release。GitHub Actions 的 macOS 构建/发布工作流已移除，不在云端自动构建或发布；这是 Rust 参考版的本地发布流程，不妨碍 Swift 版仅支持 arm64。
 压缩包名称会标明架构，但解压后的应用统一命名为 `SmartPDF Pro.app`。
 
 打包内容：
