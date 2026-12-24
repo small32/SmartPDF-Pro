@@ -3,10 +3,11 @@ import Combine
 import PDFKit
 import SwiftUI
 
-/// 左侧页缩略图：宽度跟随 HSplitView 侧栏，滚动时只更新视口内的行。
+/// 左侧页缩略图：宽度跟随侧栏，图片最大宽度不超过传入的 maxWidth（窗口三分之一），滚动时只更新视口内的行。
 struct ThumbnailsView: NSViewRepresentable {
     @ObservedObject var tab: DocumentTab
     @ObservedObject var thumbnails: ThumbnailStore = .shared
+    var maxWidth: CGFloat = ThumbnailListView.maximumWidth
 
     func makeCoordinator() -> Coordinator {
         Coordinator(tab: tab, thumbnails: thumbnails)
@@ -21,6 +22,7 @@ struct ThumbnailsView: NSViewRepresentable {
         scroll.borderType = .noBorder
         scroll.contentView.postsBoundsChangedNotifications = true
         let document = ThumbnailListView(frame: .zero)
+        document.maximumWidth = maxWidth
         document.coordinator = context.coordinator
         document.autoresizingMask = [.width]
         scroll.documentView = document
@@ -34,6 +36,10 @@ struct ThumbnailsView: NSViewRepresentable {
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.tab = tab
         context.coordinator.thumbnails = thumbnails
+        if let document = scrollView.documentView as? ThumbnailListView {
+            document.maximumWidth = maxWidth
+            document.layoutTiles()
+        }
         context.coordinator.reloadLayout(immediately: false)
     }
 
@@ -86,6 +92,7 @@ struct ThumbnailsView: NSViewRepresentable {
         }
 
         @objc private func viewportDidChange(_ note: Notification) {
+            if note.name == NSView.frameDidChangeNotification { reloadLayout(immediately: false) }
             reloadVisibleTiles()
         }
 
@@ -94,7 +101,7 @@ struct ThumbnailsView: NSViewRepresentable {
             guard let documentView, let scrollView else { return }
             let viewport = scrollView.contentView.bounds
             let count = max(0, tab.pageCount)
-            let height = ThumbnailListView.contentHeight(forCount: count, width: max(1, viewport.width))
+            let height = ThumbnailListView.contentHeight(forCount: count, width: max(1, viewport.width), imageLimit: documentView.maximumWidth)
             if count != lastCount || abs(documentView.frame.width - viewport.width) > 0.5
                 || abs(documentView.frame.height - height) > 0.5 {
                 lastCount = count
@@ -135,10 +142,11 @@ final class ThumbnailListView: NSView {
     static let labelHeight: CGFloat = 16
     static let labelGap: CGFloat = 4
     static let minimumWidth: CGFloat = 100
-    static let maximumWidth: CGFloat = 416
+    static let maximumWidth: CGFloat = 440
     static let maximumImageHeight: CGFloat = 600
 
     weak var coordinator: ThumbnailsView.Coordinator?
+    var maximumWidth: CGFloat = maximumWidth
     var currentPage = -1
     var tab: DocumentTab?
     var thumbnails: ThumbnailStore?
@@ -152,22 +160,23 @@ final class ThumbnailListView: NSView {
         dirtyRect.fill()
     }
 
-    private static func geometry(width: CGFloat) -> (image: CGSize, rowHeight: CGFloat) {
-        let wrappedWidth = max(width, minimumWidth)
-        let imageWidth = min(maximumWidth, wrappedWidth - horizontalMargin * 2)
-        let imageHeight = min(maximumImageHeight, max(40, (imageWidth * 150 / 110).rounded()))
+    private static func geometry(width: CGFloat, imageLimit: CGFloat? = nil) -> (image: CGSize, rowHeight: CGFloat) {
+        let wrappedWidth = max(width, Self.minimumWidth)
+        let cap = max(1, imageLimit ?? maximumWidth)
+        let imageWidth = min(cap, wrappedWidth - Self.horizontalMargin * 2)
+        let imageHeight = min(Self.maximumImageHeight, max(40, (imageWidth * 150 / 110).rounded()))
         return (CGSize(width: imageWidth, height: imageHeight),
-                imageHeight + labelGap + labelHeight)
+                imageHeight + Self.labelGap + Self.labelHeight)
     }
 
-    static func contentHeight(forCount count: Int, width: CGFloat) -> CGFloat {
-        let height = count > 0 ? margin + CGFloat(count) * geometry(width: width).rowHeight + bottomMargin
+    static func contentHeight(forCount count: Int, width: CGFloat, imageLimit: CGFloat? = nil) -> CGFloat {
+        let height = count > 0 ? margin + CGFloat(count) * geometry(width: width, imageLimit: imageLimit).rowHeight + bottomMargin
             : margin + bottomMargin
         return max(height, 1)
     }
 
-    static func geometryForTesting(width: CGFloat) -> (image: CGSize, rowHeight: CGFloat) {
-        geometry(width: width)
+    static func geometryForTesting(width: CGFloat, imageLimit: CGFloat? = nil) -> (image: CGSize, rowHeight: CGFloat) {
+        return geometry(width: width, imageLimit: imageLimit)
     }
 
     override func layout() {
@@ -183,7 +192,7 @@ final class ThumbnailListView: NSView {
 
     private func indices(in visible: NSRect, total: Int) -> [Int] {
         guard total > 0, visible.width > 0, visible.height > 0 else { return [] }
-        let rowHeight = Self.geometry(width: bounds.width).rowHeight
+        let rowHeight = Self.geometry(width: bounds.width, imageLimit: maximumWidth).rowHeight
         guard rowHeight > 0 else { return [] }
         let first = max(0, Int(floor((visible.minY - Self.margin) / rowHeight)))
         let last = min(total - 1, Int(ceil((visible.maxY - Self.margin) / rowHeight)))
@@ -194,7 +203,7 @@ final class ThumbnailListView: NSView {
         guard let tab, let thumbnails else { return }
         let total = max(0, tab.pageCount)
         let width = max(bounds.width, Self.minimumWidth)
-        let imageSize = Self.geometry(width: width).image
+        let imageSize = Self.geometry(width: width, imageLimit: maximumWidth).image
         let rowHeight = imageSize.height + Self.labelGap + Self.labelHeight
         let visible = visibleRect
         let wanted = Set(indices(in: visible, total: total))
@@ -237,10 +246,8 @@ final class ThumbnailTile: NSView {
     private let pageLabel = NSTextField(labelWithString: "")
     private var imageWidth: CGFloat = 110
     private var imageHeight: CGFloat = 150
-    private var requested = false
-    private var requestedSize: CGSize?
-    private var requestedPageBounds: CGSize?
-    private var requestedRotation = 0
+    private var displayedKey: String?
+    private var displayedRevision: Int?
     private var current = false
     var displayedImageSize: CGSize { CGSize(width: imageWidth, height: imageHeight) }
     var hasDisplayedImage: Bool { imageView.image != nil }
@@ -297,31 +304,19 @@ final class ThumbnailTile: NSView {
         }
         let pageBounds = page.bounds(for: .cropBox).size
         let rotation = Int(page.rotation)
-        if let image = thumbnails.image(
-            documentID: tab.id, data: data, pageIndex: index, pageBounds: pageBounds,
-            rotation: rotation, size: size, requestOnMiss: false
-        ) {
-            if imageView.image !== image {
-                imageView.image = image
-            }
-            placeholder.isHidden = true
-            return
-        }
-        imageView.image = nil
-        placeholder.isHidden = false
-        let sameRequest = requestedSize.map { abs($0.width - size.width) <= 0.5 && abs($0.height - size.height) <= 0.5 } == true
-            && requestedPageBounds.map { abs($0.width - pageBounds.width) <= 0.5 && abs($0.height - pageBounds.height) <= 0.5 } == true
-            && requestedRotation == rotation
-        if !requested || !sameRequest {
-            requested = true
-            requestedSize = size
-            requestedPageBounds = pageBounds
-            requestedRotation = rotation
+        let key = BackgroundPageStore.cacheKey(layer: .thumbnail, documentID: tab.id, pageIndex: index,
+                                               pageBounds: pageBounds, rotation: rotation, size: size)
+        if displayedKey == key, displayedRevision == tab.renderRevision, imageView.image != nil { return }
+        let image = thumbnails.image(documentID: tab.id, data: data, pageIndex: index, pageBounds: pageBounds,
+                                     rotation: rotation, size: size, requestOnMiss: false)
+        imageView.image = image
+        placeholder.isHidden = image != nil
+        displayedKey = key
+        displayedRevision = tab.renderRevision
+        if image == nil {
             let distance = min(100, abs(index - tab.currentPageIndex) * 10)
-            thumbnails.request(
-                documentID: tab.id, data: data, pageIndex: index, pageBounds: pageBounds,
-                rotation: rotation, size: size, priority: max(0, 100 - distance)
-            )
+            thumbnails.request(documentID: tab.id, data: data, pageIndex: index, pageBounds: pageBounds,
+                               rotation: rotation, size: size, priority: 100 - distance)
         }
     }
 }

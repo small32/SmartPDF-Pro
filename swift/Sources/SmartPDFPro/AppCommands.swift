@@ -70,7 +70,7 @@ struct AppCommands: Commands {
             Button("上一页") { store.activeTab?.movePage(by: -1) }
                 .keyboardShortcut(.upArrow, modifiers: [])
             Divider()
-            Button("显示/隐藏书签侧栏") { store.activeTab?.isBookmarkPanelPresented.toggle() }
+            Button("显示/隐藏书签侧栏") { store.activeTab?.toggleBookmarkSidebar() }
                 .keyboardShortcut("b", modifiers: [.command, .option])
                 .disabled(store.activeTab?.pdfDocument == nil)
             Button("下一书签") { store.activeTab?.moveBookmark(by: 1) }

@@ -129,16 +129,24 @@ struct ContentView: View {
                 }
                 .frame(height: 44)
             }
-            HSplitView {
-                if tab.pdfDocument != nil && tab.isBookmarkPanelPresented {
-                    BookmarkOutlineView(tab: tab)
-                        .frame(minWidth: 190, idealWidth: 220, maxWidth: 300)
-                }
-                if tab.pdfDocument != nil {
-                    ThumbnailsView(tab: tab)
-                        .frame(minWidth: 124, idealWidth: 150, maxWidth: 440)
-                }
-                ZStack(alignment: .topLeading) {
+            GeometryReader { geometry in
+                let maxSidebarWidth = SidebarPanelView.widthLimit(windowWidth: geometry.size.width)
+                HSplitView {
+                    if tab.pdfDocument != nil {
+                        if tab.isSidebarPresented {
+                            SidebarPanelView(tab: tab, maxWidth: maxSidebarWidth)
+                                .frame(minWidth: min(SidebarPanelView.minimumWidth, maxSidebarWidth),
+                                       idealWidth: min(tab.sidebarWidth, maxSidebarWidth),
+                                       maxWidth: maxSidebarWidth)
+                                .onChange(of: geometry.size.width) { _ in
+                                    if tab.sidebarWidth > maxSidebarWidth { tab.sidebarWidth = maxSidebarWidth }
+                                }
+                        } else {
+                            SidebarCollapsedStrip(tab: tab)
+                                .frame(width: 28)
+                        }
+                    }
+                    ZStack(alignment: .topLeading) {
                     documentContent(for: tab)
                         .id(tab.id)
                     if let message = tab.errorMessage ?? tab.notice, tab.pdfDocument != nil || tab.webPageURL != nil {
@@ -156,7 +164,9 @@ struct ContentView: View {
                         .padding(10)
                     }
                 }
-                .frame(minWidth: 500)
+                .frame(minWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         } else {
             VStack(spacing: 12) {
@@ -227,10 +237,10 @@ struct ContentView: View {
                 Button("撤销") { tab.undo() }.disabled(!tab.canUndo)
                 Button("重做") { tab.redo() }.disabled(!tab.canRedo)
                 Button("演示") { tab.isPresenting = true }
-                Button(tab.isBookmarkPanelPresented ? "隐藏书签" : "书签") {
-                    tab.isBookmarkPanelPresented.toggle()
+                Button(tab.isSidebarPresented ? "隐藏侧栏" : "侧栏") {
+                    tab.toggleSidebar()
                 }
-                .help("显示或隐藏 PDF 大纲书签侧栏")
+                .help("显示或隐藏左侧书签/缩略图侧栏")
                 Button("搜索") { tab.isSearchPanelPresented = true }
                     .help("在文档内查找文字（⌘F）")
                 if !tab.fidelityIssues.isEmpty {

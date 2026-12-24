@@ -16,13 +16,19 @@ struct WindowSmokeTests {
         return nil
     }
 
-    private static func makeThumbnailTestPDF(pageCount: Int) throws -> Data {
-        let document = PDFDocument()
-        for index in 0..<pageCount {
-            let page = PDFPage()
-            document.insert(page, at: index)
+    private static func makeThumbnailTestPDF(pageCount: Int, width: CGFloat = 400, height: CGFloat = 600) throws -> Data {
+        let data = NSMutableData()
+        let consumer = CGDataConsumer(data: data as CFMutableData)!
+        var box = CGRect(x: 0, y: 0, width: width, height: height)
+        let context = CGContext(consumer: consumer, mediaBox: &box, nil)!
+        for _ in 0..<pageCount {
+            context.beginPage(mediaBox: &box)
+            context.setFillColor(CGColor(gray: 0.8, alpha: 1))
+            context.fill(CGRect(x: 40, y: 40, width: width - 80, height: height - 80))
+            context.endPage()
         }
-        return try #require(document.dataRepresentation())
+        context.closePDF()
+        return data as Data
     }
 
     private func waitFor(line: Int = #line, _ condition: () -> Bool) async throws {
@@ -90,6 +96,90 @@ struct WindowSmokeTests {
         #expect(!web.configuration.defaultWebpagePreferences.allowsContentJavaScript)
         store.activeTabID = xps.id
         try await waitFor { web.window == nil && descendant(BackgroundPDFReaderNSView.self, in: host)?.window === window }
+    }
+
+    @Test func sidebarHasBookmarksAndThumbnailTabsWithThirdOfWindowLimit() async throws {
+        _ = NSApplication.shared
+        let data = try Self.makeThumbnailTestPDF(pageCount: 5)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("sidebar-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("sidebar-tabs.pdf")
+        try data.write(to: url)
+        let tab = DocumentService.shared.makeTab(for: url)
+        #expect(tab.pdfDocument != nil)
+        let store = DocumentStore()
+        store.tabs = [tab]
+        store.activeTabID = tab.id
+        let host = NSHostingView(rootView: ContentView().environmentObject(store))
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 1200, height: 760),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.order(.below, relativeTo: 0)
+        defer { window.close() }
+        try await waitFor { window.isVisible && descendant(BackgroundPDFReaderNSView.self, in: host) != nil }
+        #expect(tab.isSidebarPresented && !tab.isBookmarkPanelPresented)
+        try await waitFor { descendant(ThumbnailScrollView.self, in: host) != nil }
+        #expect(!tab.isBookmarkPanelPresented, "打开 PDF 默认应显示缩略图标签，不能同时堆叠书签面板")
+        #expect(SidebarPanelView.widthLimit(windowWidth: 1200) == 400)
+        #expect(SidebarPanelView.widthLimit(windowWidth: 600) == 200)
+        #expect(SidebarPanelView.widthLimit(windowWidth: 3000) == 1000)
+        #expect(SidebarPanelView.widthLimit(windowWidth: 240) == 80)
+        let initial = try #require(descendant(ThumbnailScrollView.self, in: host))
+        initial.layoutSubtreeIfNeeded()
+        func splitViews(_ v: NSView) -> [NSSplitView] {
+            (v as? NSSplitView).map { [$0] } ?? v.subviews.flatMap(splitViews)
+        }
+        let split = try #require(splitViews(host).first { $0.arrangedSubviews.count == 2 })
+        split.setPosition(390, ofDividerAt: 0)
+        host.layoutSubtreeIfNeeded()
+        #expect(split.arrangedSubviews[0].frame.width <= 401)
+        split.setPosition(650, ofDividerAt: 0)
+        host.layoutSubtreeIfNeeded()
+        let draggedSidebarWidth = split.arrangedSubviews[0].frame.width
+        #expect(draggedSidebarWidth <= 401, "拖动侧栏不得突破 1/3：\(split.arrangedSubviews.map(\.frame))")
+        let draggedList = try #require(initial.documentView as? ThumbnailListView)
+        let draggedImageWidth = try #require(draggedList.visibleTiles().first).displayedImageSize.width
+        let sidebarImageLimit = max(1, draggedList.frame.width - 2 * ThumbnailListView.horizontalMargin)
+        #expect(draggedImageWidth <= sidebarImageLimit && draggedImageWidth >= sidebarImageLimit - 2,
+                "缩略图图片应占满窗口 1/3 栏内边距后宽度：\(draggedImageWidth)，侧栏=\(draggedSidebarWidth)，内容=\(draggedList.frame.width)")
+        tab.sidebarWidth = draggedSidebarWidth
+        split.setPosition(390, ofDividerAt: 0)
+        #expect(initial.frame.width <= 401, "1200 宽窗口侧栏不得大于约 1/3：\(initial.frame)")
+        tab.sidebarWidth = 400
+        tab.selectSidebarTab(.bookmarks)
+        try await waitFor { descendant(ThumbnailScrollView.self, in: host) == nil }
+        #expect(tab.isSidebarPresented && tab.isBookmarkPanelPresented && tab.sidebarTab == .bookmarks)
+        tab.selectSidebarTab(.thumbnails)
+        try await waitFor { descendant(ThumbnailScrollView.self, in: host) != nil }
+        #expect(tab.isSidebarPresented && !tab.isBookmarkPanelPresented && tab.sidebarTab == .thumbnails)
+        let restore = try #require(descendant(ThumbnailScrollView.self, in: host))
+        restore.layoutSubtreeIfNeeded()
+        var width = restore.frame.width
+        #expect(width <= 401, "即便状态请求 400pt，窗口 1/3 上限仍生效：\(width)")
+        window.setContentSize(NSSize(width: 720, height: 760))
+        host.layoutSubtreeIfNeeded()
+        restore.layoutSubtreeIfNeeded()
+        width = restore.frame.width
+        #expect(width <= 241, "窗口变窄后侧栏应立即收缩到 1/3：\(width)")
+        let narrowSplit = try #require(splitViews(host).first { $0.arrangedSubviews.count == 2 })
+        narrowSplit.setPosition(350, ofDividerAt: 0)
+        host.layoutSubtreeIfNeeded()
+        #expect(narrowSplit.arrangedSubviews[0].frame.width <= 241,
+                "窄窗口拖动侧栏不得突破 1/3：\(narrowSplit.arrangedSubviews.map(\.frame))")
+        let narrowList = try #require(restore.documentView as? ThumbnailListView)
+        let narrowImageWidth = try #require(narrowList.visibleTiles().first).displayedImageSize.width
+        let narrowSidebar = narrowSplit.arrangedSubviews[0].frame.width
+        let narrowContentCap = max(1, narrowList.frame.width - 2 * ThumbnailListView.horizontalMargin)
+        #expect(narrowImageWidth <= narrowContentCap && narrowImageWidth >= min(120, max(1, narrowContentCap - 2)),
+                "窄窗口缩略图图片应随侧栏 1/3 上限缩小：\(narrowImageWidth)，栏=\(narrowSidebar)，内容=\(narrowList.frame.width)")
+        tab.toggleBookmarkSidebar()
+        try await waitFor { tab.isSidebarPresented && tab.sidebarTab == .bookmarks }
+        tab.toggleBookmarkSidebar()
+        #expect(!tab.isSidebarPresented)
+        tab.toggleSidebar()
+        #expect(tab.isSidebarPresented)
     }
 
     @Test func thumbnailScrollingKeepsCurrentVisibleAndDoesNotRestartRows() async throws {
@@ -164,15 +254,21 @@ struct WindowSmokeTests {
         #expect(wide.image.width > narrow.image.width * 1.7)
         #expect(wide.image.height > narrow.image.height * 1.7)
         #expect(abs(wide.image.width / wide.image.height - 110.0 / 150.0) < 0.02)
+        #expect(ThumbnailListView.geometryForTesting(width: 400, imageLimit: 200).image.width == 200)
+        #expect(ThumbnailListView.geometryForTesting(width: 300, imageLimit: 400).image.width == 276)
+        #expect(ThumbnailListView.geometryForTesting(width: 900, imageLimit: 300).image.width == 300)
         #expect(ThumbnailListView.contentHeight(forCount: 30, width: 300)
                 > ThumbnailListView.contentHeight(forCount: 30, width: 150))
 
         let data = try Self.makeThumbnailTestPDF(pageCount: 12)
         let document = try #require(PDFDocument(data: data))
-        let page = try #require(document.page(at: 0))
-        page.setBounds(CGRect(x: 0, y: 0, width: 400, height: 600), for: .cropBox)
-        let tab = DocumentTab(url: URL(fileURLWithPath: "/tmp/thumbnail-resize.pdf"), kind: .pdf,
-                              pdfDocument: document, sourceData: data)
+        #expect(document.page(at: 0)?.bounds(for: .cropBox).size == CGSize(width: 400, height: 600))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("thumb-resize-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("thumbnail-resize.pdf")
+        try data.write(to: url)
+        let tab = DocumentService.shared.makeTab(for: url)
         let store = ThumbnailStore()
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 150, height: 480))
         scroll.contentView.postsBoundsChangedNotifications = true

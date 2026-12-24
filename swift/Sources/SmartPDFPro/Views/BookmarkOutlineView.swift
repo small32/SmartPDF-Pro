@@ -6,20 +6,6 @@ struct BookmarkOutlineView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("书签").font(.headline)
-                Spacer()
-                Button {
-                    tab.isBookmarkPanelPresented = false
-                } label: {
-                    Image(systemName: "xmark")
-                }
-                .buttonStyle(.plain)
-                .help("关闭书签面板")
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            Divider()
             if tab.bookmarks.isEmpty {
                 VStack(spacing: 6) {
                     Image(systemName: "bookmark")

@@ -63,6 +63,19 @@ enum ViewMode: String, CaseIterable, Sendable {
     }
 }
 
+/// 左侧 PDF 导航栏的两个标签页：书签大纲与页面缩略图。
+enum SidebarTab: String, CaseIterable, Hashable, Sendable {
+    case bookmarks
+    case thumbnails
+
+    var title: String {
+        switch self {
+        case .bookmarks: return "书签"
+        case .thumbnails: return "缩略图"
+        }
+    }
+}
+
 enum ZoomMode: String, CaseIterable, Sendable {
     case fitWidth
     case actualSize
@@ -146,7 +159,29 @@ final class DocumentTab: ObservableObject, Identifiable {
     @Published var usesInteractiveCanvas = false
     /// PDF 大纲（书签）；随文档打开或内容修订重建。
     @Published var bookmarks: [PDFBookmark] = []
-    @Published var isBookmarkPanelPresented = false
+    var isBookmarkPanelPresented: Bool { isSidebarPresented && sidebarTab == .bookmarks }
+    @Published var isSidebarPresented = true
+    @Published var sidebarTab: SidebarTab = .thumbnails
+    @Published var sidebarWidth: CGFloat = 150
+
+    /// 书签入口复用同一侧栏并切到书签页；再次触发关闭侧栏。
+    func toggleBookmarkSidebar() {
+        if isSidebarPresented && sidebarTab == .bookmarks {
+            isSidebarPresented = false
+        } else {
+            sidebarTab = .bookmarks
+            isSidebarPresented = true
+        }
+    }
+
+    func toggleSidebar() {
+        isSidebarPresented.toggle()
+    }
+
+    func selectSidebarTab(_ tab: SidebarTab) {
+        sidebarTab = tab
+        isSidebarPresented = true
+    }
     /// 数字签名检测结论（未签名/已签名/未知）。已签名或未知时只读保留：
     /// 编辑入口默认拒绝，避免生成看似保留签名实则失效的文件；未知状态也不提供未签名副本。
     let signatureStatus: PDFSignatureStatus
