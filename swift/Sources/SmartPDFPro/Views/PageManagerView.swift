@@ -1,6 +1,7 @@
 import AppKit
 import PDFKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct PageManagerView: View {
     @ObservedObject var tab: DocumentTab
@@ -33,6 +34,7 @@ struct PageManagerView: View {
 
             HStack {
                 Button("旋转 90°") { rotateSelected() }
+                Button("移至指定页码") { moveSelected() }
                 Button("删除") { deleteSelected() }
                 Button("提取为 PDF") { extractSelected() }
                 Button("合并 PDF 到末尾") { mergePDF() }
@@ -71,62 +73,121 @@ struct PageManagerView: View {
         tab.isPageManagerPresented = false
     }
 
+    /// 编辑前预检：失败时写入 errorMessage 并返回 nil，避免把失败编辑压入撤销栈。
+    private func prepare(_ doc: PDFDocument, pages: [Int], extra: (([Int]) throws -> Void)? = nil) -> [Int]? {
+        do {
+            let indices = try PageEditService.normalizedIndices(pages, pageCount: doc.pageCount)
+            try PageEditService.validatePageAssembly(doc)
+            try extra?(indices)
+            return indices
+        } catch {
+            tab.errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
     private func rotateSelected() {
         guard let doc = tab.pdfDocument else { return }
-        tab.mutate {
-            for index in selectedIndices {
-                guard let page = doc.page(at: index) else { continue }
-                page.rotation = (PageGeometry.snappedRotation(page.rotation) + 90) % 360
+        let indices = selectedIndices
+        guard let data = tab.renderData, prepare(doc, pages: indices) != nil else { return }
+        tab.mutateRaw { _ in try PageEditService.rotateRaw(data, pages: indices) }
+    }
+
+    private func moveSelected() {
+        guard let doc = tab.pdfDocument else { return }
+        let indices = selectedIndices
+        guard !indices.isEmpty else {
+            tab.errorMessage = PageEditError.noPagesSelected.localizedDescription
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "移至指定页码"
+        alert.informativeText = "输入目标页码（1 至 \(doc.pageCount)），选中的 \(indices.count) 页将保持相对顺序整体移到该位置。"
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
+        field.stringValue = "1"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "移动")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard let input = Int(field.stringValue.trimmingCharacters(in: .whitespaces)),
+              (1...doc.pageCount).contains(input) else {
+            tab.errorMessage = "请输入 1 至 \(doc.pageCount) 之间的页码。"
+            return
+        }
+        let finalStart = input - 1
+        guard prepare(doc, pages: indices, extra: { _ in
+            guard finalStart >= 0, finalStart <= doc.pageCount - indices.count else {
+                throw PageEditError.invalidTargetIndex(finalStart)
             }
+        }) != nil else { return }
+        guard let data = tab.renderData else { return }
+        if tab.mutateRaw({ _ in try PageEditService.moveRaw(data, pages: indices, finalStartIndex: finalStart) }) {
+            tab.selectedPages.removeAll()
+            tab.clampPage()
         }
     }
 
     private func deleteSelected() {
         guard let doc = tab.pdfDocument else { return }
-        let remaining = doc.pageCount - tab.selectedPages.count
-        guard remaining >= 1 else {
-            tab.errorMessage = "至少需要保留一页。"
-            return
+        let indices = selectedIndices
+        guard prepare(doc, pages: indices, extra: { _ in
+            guard doc.pageCount - indices.count >= 1 else { throw PageEditError.mustKeepOnePage }
+        }) != nil else { return }
+        guard let data = tab.renderData else { return }
+        if tab.mutateRaw({ _ in try PageEditService.deleteRaw(data, pages: indices) }) {
+            tab.selectedPages.removeAll()
+            tab.clampPage()
         }
-        tab.mutate {
-            for index in selectedIndices.reversed() {
-                doc.removePage(at: index)
-            }
-        }
-        tab.selectedPages.removeAll()
-        tab.clampPage()
     }
 
     private func extractSelected() {
         guard let doc = tab.pdfDocument else { return }
+        let indices = selectedIndices
+        do {
+            _ = try PageEditService.normalizedIndices(indices, pageCount: doc.pageCount)
+            try PageEditService.validateExtraction(doc)
+        } catch {
+            tab.errorMessage = error.localizedDescription
+            return
+        }
+        guard let sourceData = tab.renderData else { return }
+        let output: Data
+        do {
+            // 写出原始对象图（含 OCG 定义/标记内容、AcroForm 与重映射后的 GoTo），而非 PDFKit 压平结果。
+            output = try PageEditService.extractData(from: sourceData, pages: indices)
+        } catch {
+            tab.errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            return
+        }
         let panel = NSSavePanel()
-        panel.allowedFileTypes = ["pdf"]
+        panel.allowedContentTypes = [.pdf]
         panel.nameFieldStringValue = "提取页面.pdf"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        let output = PDFDocument()
-        for (offset, index) in selectedIndices.enumerated() {
-            guard let page = doc.page(at: index) else { continue }
-            output.insert(page, at: offset)
+        do {
+            try output.write(to: url, options: .atomic)
+        } catch {
+            tab.errorMessage = PageEditError.writeFailed.localizedDescription
+            return
         }
-        if !output.write(to: url) {
-            tab.errorMessage = "提取页面失败。"
-        }
+        tab.notice = "已提取 \(indices.count) 页。"
     }
 
     private func mergePDF() {
         guard let doc = tab.pdfDocument else { return }
         let panel = NSOpenPanel()
-        panel.allowedFileTypes = ["pdf"]
-        guard panel.runModal() == .OK, let url = panel.url, let other = PDFDocument(url: url) else { return }
-        guard !other.isEncrypted else {
-            tab.errorMessage = "无法合并加密或受保护的 PDF。"
+        panel.allowedContentTypes = [.pdf]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let other = PDFDocument(url: url) else {
+            tab.errorMessage = "无法打开所选的 PDF 文件。"
             return
         }
-        tab.mutate {
-            for index in 0..<other.pageCount {
-                guard let page = other.page(at: index) else { continue }
-                doc.insert(page, at: doc.pageCount)
-            }
+        do {
+            try PageEditService.validateMerge(target: doc, source: other)
+            let sourceData = try Data(contentsOf: url)
+            guard let targetData = tab.renderData else { return }
+            tab.mutateRaw { _ in try PageEditService.mergeRaw(targetData: targetData, sourceData: sourceData) }
+        } catch {
+            tab.errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }
     }
 }

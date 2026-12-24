@@ -6,6 +6,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var keyMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // 只登记待确认；真正的就绪信号由主窗口首帧探针（LaunchConfirmationProbe）发出。
+        LaunchConfirmation.shared.arm()
+        scheduleAutomaticUpdateCheck()
         let urls = CommandLine.arguments.dropFirst()
             .map { URL(fileURLWithPath: $0) }
             .filter {
@@ -19,7 +22,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, let tab = self.store?.activeTab else { return event }
+            guard let self, let tab = self.store?.activeTab,
+                  tab.pdfDocument != nil, NSApp.modalWindow == nil else { return event }
             switch event.keyCode {
             case 96: // F5
                 tab.isPresenting = true
@@ -40,6 +44,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
     }
 
+    private func scheduleAutomaticUpdateCheck() {
+        Task { @MainActor [weak self] in
+            let service = UpdateService.shared
+            service.onAutomaticUpdateFound = { [weak self] in
+                guard let self, let store = self.store, store.activeTab != nil else { return }
+                store.isUpdatePanelPresented = true
+            }
+            service.hasUnsavedDocuments = { [weak self] in
+                self?.store?.tabs.contains(where: \.isDirty) ?? false
+            }
+            service.isPrintingBusy = { PrintingService.shared.isBusy }
+            guard Preferences.shared.checksForUpdatesAtLaunch else { return }
+            await service.check(automatic: true)
+        }
+    }
+
     func application(_ application: NSApplication, open urls: [URL]) {
         NotificationCenter.default.post(name: .smartPDFOpenFiles, object: urls)
     }
@@ -49,14 +69,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // 安装事务（原子交换 + 新版启动确认）不可被 ⌘Q 打断，否则可能留下未确认的新版与备份。
+        guard !UpdateService.shared.isInstalling else { return .terminateCancel }
         let hasUnsaved = store?.tabs.contains(where: \.isDirty) ?? false
         guard hasUnsaved else { return .terminateNow }
         let alert = NSAlert()
         alert.messageText = "有文档尚未保存"
         alert.informativeText = "退出后未保存的批注和页面修改将丢失。"
-        alert.addButton(withTitle: "放弃并退出")
         alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "放弃并退出").hasDestructiveAction = true
         alert.alertStyle = .warning
-        return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
+        guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+        store?.tabs.forEach { $0.cleanupTempDirectory() }
+        return .terminateNow
     }
 }

@@ -50,6 +50,8 @@ struct PDFCanvasView: NSViewRepresentable {
             view.go(to: page)
             view.applyFitWidthIfNeeded()
         }
+        // 交互画布同样显示搜索命中：全部命中淡黄高亮，当前命中设为当前选择并滚动到视口。
+        context.coordinator.applySearchFeedback(to: view, tab: tab)
     }
 }
 
@@ -58,6 +60,28 @@ extension PDFCanvasView {
         private weak var tab: DocumentTab?
         weak var view: AnnotatablePDFView?
         private var observers: [NSObjectProtocol] = []
+        private var lastSearchKey: String?
+
+        /// 仅在查询/当前命中变化时更新 PDFView 选择与滚动，避免用户手动选择被每次更新覆盖。
+        func applySearchFeedback(to view: PDFView, tab: DocumentTab) {
+            guard let match = tab.currentSearchMatch, let document = tab.pdfDocument else {
+                if lastSearchKey != nil {
+                    lastSearchKey = nil
+                    view.highlightedSelections = nil
+                    view.clearSelection()
+                }
+                return
+            }
+            let key = "\(tab.searchQuery)|\(tab.searchResultIndex)|\(tab.searchResults.count)|\(match.pageIndex)|\(match.rangeLocation)|\(tab.renderRevision)"
+            guard key != lastSearchKey else { return }
+            lastSearchKey = key
+            let selections = tab.searchResults.compactMap { PDFSearchService.selection(for: $0, in: document) }
+            view.highlightedSelections = selections.isEmpty ? nil : selections
+            if let selection = PDFSearchService.selection(for: match, in: document) {
+                view.setCurrentSelection(selection, animate: false)
+                view.go(to: selection)
+            }
+        }
 
         init(tab: DocumentTab) {
             self.tab = tab
@@ -65,7 +89,7 @@ extension PDFCanvasView {
             observers.append(center.addObserver(forName: .PDFViewPageChanged, object: nil, queue: .main) { [weak self] note in
                 guard let self, let observedView = note.object as? PDFView, observedView === self.view else { return }
                 guard let document = observedView.document, let page = observedView.currentPage else { return }
-                let index = (0..<document.pageCount).first { document.page(at: $0) === page } ?? NSNotFound
+                let index = document.index(for: page)
                 if index != NSNotFound, self.tab?.currentPageIndex != index {
                     self.tab?.currentPageIndex = index
                 }
@@ -119,6 +143,7 @@ final class AnnotatablePDFView: PDFView {
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         if let cropIndex = tab?.cropPageIndex, let page = tab?.page(at: cropIndex) {
+            guard self.page(for: point, nearest: false) === page else { return }
             cropPage = page
             cropStart = convert(point, to: page)
             dragStart = cropStart
@@ -165,15 +190,16 @@ final class AnnotatablePDFView: PDFView {
                 width: abs(start.x - end.x),
                 height: abs(start.y - end.y)
             )
-            if rect.width > 4 && rect.height > 4 {
-                mutate { page.setBounds(rect, for: .cropBox) }
-                tab?.errorMessage = nil
+            var cropped = false
+            if let tab, let cropIndex = tab.cropPageIndex, let sourceData = tab.renderData {
+                // 裁剪也走原始对象编辑：保留 OCG 标记内容、表单与链接，并进入统一撤销栈。
+                cropped = tab.mutateRaw { _ in try PageEditService.cropRaw(sourceData, page: cropIndex, rect: rect) }
+                if cropped { tab.errorMessage = nil }
             }
             cropStart = nil
             cropPage = nil
             dragStart = nil
             tab?.cropPageIndex = nil
-            tab?.errorMessage = nil
             return
         }
 
@@ -208,11 +234,11 @@ final class AnnotatablePDFView: PDFView {
         dragPage = nil
     }
 
-    private func mutate(_ block: () -> Void) {
+    @discardableResult
+    private func mutate(_ block: () throws -> Void) -> Bool {
         if let tab {
-            tab.mutate(block)
-        } else {
-            block()
+            return tab.mutate(block)
         }
+        do { try block(); return true } catch { return false }
     }
 }

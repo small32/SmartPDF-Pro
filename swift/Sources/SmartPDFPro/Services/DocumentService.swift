@@ -6,160 +6,125 @@ final class DocumentService {
     static let shared = DocumentService()
 
     func makeTab(for url: URL) -> DocumentTab {
-        let kind = DocumentKind(pathExtension: url.pathExtension)
-        switch kind {
-        case .pdf:
-            guard let data = try? Data(contentsOf: url), let document = PDFDocument(data: data) else {
-                return DocumentTab(url: url, kind: .pdf, errorMessage: "无法打开 PDF 文件，文件可能损坏或已加密。")
-            }
-            return DocumentTab(url: url, kind: .pdf, pdfDocument: document)
-
-        case .image:
-            guard let image = NSImage(contentsOf: url), let page = PDFPage(image: image) else {
-                return DocumentTab(url: url, kind: .image, errorMessage: "无法读取图片。")
-            }
-            let document = PDFDocument()
-            document.insert(page, at: 0)
-            return DocumentTab(url: url, kind: .image, pdfDocument: document)
-
-        case .cbz:
-            return makeCBZTab(url: url)
-
-        case .epub:
-            return makeEPUBTab(url: url)
-
-        case .svg, .fb2:
-            return DocumentTab(url: url, kind: kind, webPageURL: url)
-
-        case .xps, .mobi, .ofd, .unsupported:
-            return DocumentTab(
-                url: url,
-                kind: kind,
-                webPageURL: url,
-                errorMessage: "Swift 版暂不直接解析 \(kind.displayName)，已尝试交给系统快速查看。"
-            )
-        }
-    }
-
-    private func makeCBZTab(url: URL) -> DocumentTab {
-        guard let temp = makeTemporaryDirectory(for: url) else {
-            return DocumentTab(url: url, kind: .cbz, errorMessage: "无法创建临时目录。")
-        }
-        guard let staged = stageArchive(url, in: temp), unzip(staged, to: temp) else {
-            return DocumentTab(url: url, kind: .cbz, errorMessage: "无法解压 CBZ 文件。", tempDirectory: temp)
-        }
-        let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "tiff", "tif", "heic", "bmp", "webp"]
-        let files = (try? FileManager.default.subpathsOfDirectory(atPath: temp.path)) ?? []
-        let images = files
-            .filter { imageExtensions.contains(($0 as NSString).pathExtension.lowercased()) }
-            .sorted(by: NaturalSort.compare)
-            .compactMap { NSImage(contentsOf: temp.appendingPathComponent($0)) }
-        guard !images.isEmpty else {
-            return DocumentTab(url: url, kind: .cbz, errorMessage: "CBZ 中没有可显示的图片。", tempDirectory: temp)
-        }
-        let document = PDFDocument()
-        for image in images {
-            guard let page = PDFPage(image: image) else { continue }
-            document.insert(page, at: document.pageCount)
-        }
-        return DocumentTab(url: url, kind: .cbz, pdfDocument: document, tempDirectory: temp)
-    }
-
-    private func makeEPUBTab(url: URL) -> DocumentTab {
-        guard let temp = makeTemporaryDirectory(for: url) else {
-            return DocumentTab(url: url, kind: .epub, errorMessage: "无法创建临时目录。")
-        }
-        guard let staged = stageArchive(url, in: temp), unzip(staged, to: temp), let chapter = EPUBParser.firstChapter(in: temp) else {
-            return DocumentTab(url: url, kind: .epub, errorMessage: "无法解析 EPUB 目录。", tempDirectory: temp)
-        }
-        return DocumentTab(url: url, kind: .epub, webPageURL: chapter, tempDirectory: temp)
-    }
-
-    private func makeTemporaryDirectory(for url: URL) -> URL? {
-        let name = "SmartPDFPro-" + UUID().uuidString
-        let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(name)
+        let kind = url.lastPathComponent.lowercased().hasSuffix(".fb2.zip") ? .fb2 : DocumentKind(pathExtension: url.pathExtension)
+        let tab = DocumentTab(url: url, kind: kind)
         do {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            return dir
-        } catch {
-            return nil
-        }
-    }
-
-    private func stageArchive(_ url: URL, in directory: URL) -> URL? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        let staged = directory.appendingPathComponent("source." + url.pathExtension)
-        do {
-            try data.write(to: staged, options: .atomic)
-            return staged
-        } catch {
-            return nil
-        }
-    }
-
-    private func unzip(_ archive: URL, to destination: URL) -> Bool {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-        process.arguments = ["-o", "-qq", archive.path, "-d", destination.path]
-        do {
-            try process.run()
-            process.waitUntilExit()
-            return process.terminationStatus == 0
-        } catch {
-            return false
-        }
-    }
-}
-
-private final class EPUBParser: NSObject, XMLParserDelegate {
-    private var rootFilePath: String?
-    private var manifest: [String: String] = [:]
-    private var spine: [String] = []
-    private var currentElement = ""
-    private var currentAttributes: [String: String] = [:]
-    private var isRootFile = false
-
-    static func firstChapter(in directory: URL) -> URL? {
-        let container = directory.appendingPathComponent("META-INF/container.xml")
-        guard let parser = XMLParser(contentsOf: container) else { return nil }
-        let delegate = EPUBParser()
-        parser.delegate = delegate
-        guard parser.parse(), let root = delegate.rootFilePath else { return nil }
-        let opf = directory.appendingPathComponent(root)
-        guard let opfParser = XMLParser(contentsOf: opf) else { return nil }
-        let opfDelegate = EPUBParser()
-        opfDelegate.rootFilePath = root
-        opfParser.delegate = opfDelegate
-        guard opfParser.parse(), let firstID = opfDelegate.spine.first, let href = opfDelegate.manifest[firstID] else {
-            return nil
-        }
-        return opf.deletingLastPathComponent().appendingPathComponent(href)
-    }
-
-    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
-        currentElement = localName(elementName)
-        currentAttributes = attributeDict
-        if currentElement == "rootfile" {
-            rootFilePath = attributeDict["full-path"]
-            isRootFile = true
-        } else if currentElement == "item" {
-            if let id = attributeDict["id"], let href = attributeDict["href"] {
-                manifest[id] = href
+            switch kind {
+            case .pdf:
+                let data = try Data(contentsOf: url)
+                guard let document = PDFDocument(data: data), !document.isLocked, document.pageCount > 0 else {
+                    tab.errorMessage = "无法打开 PDF 文件，文件可能损坏或已加密。"
+                    return tab
+                }
+                let opened = DocumentTab(url: url, kind: kind, pdfDocument: document, sourceData: data)
+                switch opened.signatureStatus.state {
+                case .signed:
+                    opened.notice = "文档包含数字签名，当前以只读方式打开；为避免签名失效，页面编辑、提取/合并与批注写入已禁用。如需编辑，可选择“创建未签名编辑副本…”。"
+                case .unknown where !document.isEncrypted:
+                    opened.notice = "无法确认文档是否包含数字签名，当前以只读保护方式打开；页面编辑、提取/合并与批注写入已禁用，也不提供未签名副本。“另存为 PDF 副本…”会保留原始文件字节。"
+                case .unknown:
+                    break
+                case .unsigned:
+                    break
+                }
+                return opened
+            case .image, .svg:
+                guard let image = NSImage(contentsOf: url), let page = PDFPage(image: image) else {
+                    tab.errorMessage = "无法读取图片。"
+                    return tab
+                }
+                let document = PDFDocument()
+                document.insert(page, at: 0)
+                return DocumentTab(url: url, kind: kind, pdfDocument: document)
+            case .cbz:
+                let root = try DocumentArchive.extract(url)
+                defer { try? FileManager.default.removeItem(at: root) }
+                let extensions: Set<String> = ["png", "jpg", "jpeg", "gif", "tiff", "tif", "heic", "bmp", "webp"]
+                let files = try FileManager.default.subpathsOfDirectory(atPath: root.path)
+                    .filter { !$0.hasPrefix("__MACOSX/") && extensions.contains(($0 as NSString).pathExtension.lowercased()) }
+                    .sorted(by: NaturalSort.compare)
+                let document = PDFDocument()
+                for name in files {
+                    autoreleasepool {
+                        guard let image = NSImage(contentsOf: root.appendingPathComponent(name)), let page = PDFPage(image: image) else { return }
+                        document.insert(page, at: document.pageCount)
+                    }
+                }
+                guard document.pageCount > 0 else {
+                    tab.errorMessage = "CBZ 中没有可显示的图片。"
+                    return tab
+                }
+                return DocumentTab(url: url, kind: kind, pdfDocument: document)
+            case .epub:
+                let root = try DocumentArchive.extract(url)
+                tab.tempDirectory = root
+                let book = try EPUBLibrary.load(rootURL: root)
+                tab.epub = book
+                tab.printURLs = book.chapters.map(\.fileURL)
+                tab.webPageURL = tab.printURLs.first
+            case .fb2:
+                let source: URL
+                if url.pathExtension.lowercased() == "zip" {
+                    let extracted = try DocumentArchive.extract(url)
+                    tab.tempDirectory = extracted
+                    let files = try FileManager.default.subpathsOfDirectory(atPath: extracted.path)
+                        .filter { !$0.hasPrefix("__MACOSX/") && $0.lowercased().hasSuffix(".fb2") }
+                    guard files.count == 1 else { throw CocoaError(.fileReadCorruptFile) }
+                    source = extracted.appendingPathComponent(files[0])
+                } else {
+                    source = url
+                }
+                let book = try FB2Parser.parse(data: Data(contentsOf: source))
+                tab.cleanupTempDirectory()
+                let folder = FileManager.default.temporaryDirectory.appendingPathComponent("SmartPDFPro-\(UUID())")
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                tab.tempDirectory = folder
+                let html = folder.appendingPathComponent("book.html")
+                try book.exportHTML(to: html)
+                tab.fb2 = book
+                tab.printURLs = [html]
+                tab.webPageURL = html
+            case .mobi:
+                let book = try MOBIReader.parse(data: Data(contentsOf: url, options: .mappedIfSafe))
+                let folder = FileManager.default.temporaryDirectory.appendingPathComponent("SmartPDFPro-\(UUID())")
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                tab.tempDirectory = folder
+                let html = folder.appendingPathComponent("book.html")
+                try book.html.write(to: html, atomically: true, encoding: .utf8)
+                tab.mobiHTML = book.html
+                tab.webPageURL = html
+                tab.printURLs = [html]
+                if !book.warnings.isEmpty { tab.notice = book.warnings.joined(separator: "；") }
+            case .ofd, .xps:
+                let root = try DocumentArchive.extract(url)
+                defer { try? FileManager.default.removeItem(at: root) }
+                var warnings: [String] = []
+                let pdfData: Data
+                if kind == .xps {
+                    (pdfData, warnings) = try XPSReader.convert(root: root)
+                } else {
+                    let parsed = try OFDParser.parse(packageRoot: root, warnings: &warnings)
+                    (pdfData, _) = try OFDRenderer.render(document: parsed, warnings: &warnings)
+                }
+                guard let document = PDFDocument(data: pdfData), document.pageCount > 0 else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                let converted = DocumentTab(url: url, kind: kind, pdfDocument: document, sourceData: pdfData)
+                let issues = OFDRenderer.structuredIssues(from: warnings)
+                converted.fidelityIssues = issues
+                if !issues.isEmpty {
+                    let categories = Set(issues.map(\.category)).sorted()
+                    converted.notice = "\(kind.displayName) 部分内容已跳过或降级处理：共 \(issues.count) 条（\(categories.joined(separator: "、"))）。可在状态栏“保真报告”查看逐页明细并跳转核对。"
+                }
+                return converted
+            case .unsupported:
+                tab.webPageURL = url
+                tab.notice = "Swift 版无法原生阅读 \(kind.displayName)，仅尝试系统快速查看。如无法预览，请使用 Rust 版或先转换为 PDF。"
             }
-        } else if currentElement == "itemref" {
-            if let idref = attributeDict["idref"] {
-                spine.append(idref)
-            }
+        } catch {
+            tab.cleanupTempDirectory()
+            tab.errorMessage = "无法打开 \(kind.displayName)：\(error.localizedDescription)"
         }
-    }
-
-    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
-        currentElement = ""
-        currentAttributes = [:]
-        if localName(elementName) == "rootfile" { isRootFile = false }
-    }
-
-    private func localName(_ name: String) -> String {
-        name.components(separatedBy: ":").last ?? name
+        return tab
     }
 }

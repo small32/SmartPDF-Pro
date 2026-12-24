@@ -54,6 +54,33 @@
 				<string>local.smartpdf.pro.ofd</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleTypeName</key><string>XPS 文档</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>LSHandlerRank</key><string>Alternate</string>
+			<key>LSItemContentTypes</key><array><string>local.smartpdf.pro.xps</string></array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key><string>MOBI 电子书</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>LSHandlerRank</key><string>Alternate</string>
+			<key>LSItemContentTypes</key><array><string>local.smartpdf.pro.mobi</string></array>
+		</dict>
+	</array>
+	<key>UTImportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key><string>local.smartpdf.pro.xps</string>
+			<key>UTTypeConformsTo</key><array><string>public.data</string></array>
+			<key>UTTypeTagSpecification</key>
+			<dict><key>public.filename-extension</key><array><string>xps</string></array></dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key><string>local.smartpdf.pro.mobi</string>
+			<key>UTTypeConformsTo</key><array><string>public.data</string></array>
+			<key>UTTypeTagSpecification</key>
+			<dict><key>public.filename-extension</key><array><string>mobi</string><string>azw</string><string>azw3</string></array></dict>
+		</dict>
 	</array>
 	<key>UTExportedTypeDeclarations</key>
 	<array>

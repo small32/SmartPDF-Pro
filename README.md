@@ -15,27 +15,28 @@
 
 ***
 
-## 为什么这么做
+## 由来与当前技术栈
 
 原仓库是 SumatraPDF 的完整 C++ 源码（约 190 个源文件、321MB 依赖），
 UI 完全绑定 Windows 的 Win32/WPF，本身不支持 macOS。逐文件移植不现实。
+项目先用 Rust 从零重写外壳（MuPDF + ofd-core + egui），随后转向 Swift 原生实现；
+当前以 Swift 版为准，Rust 版保留作参考与回退。
 
-因此本项目以 **Rust 从零重写阅读器外壳**，复用互联网上成熟的引擎：
+| 层 | Swift 版选型 | 说明 |
+| --- | --- | --- |
+| UI | SwiftUI + AppKit | 主窗口、标签栏、面板、菜单命令 |
+| PDF | `CGPDFDocument` 后台渲染 + PDFKit 交互 | 默认阅读用虚拟化页面条显示正文层缓存位图；文字选择、链接、批注、页面编辑与打印由 PDFKit 提供 |
+| OFD | 自研 `OFDParser` / `OFDRenderer` | 原生解析 GB/T 33190—2016 并渲染到 PDF 页面；文本填充/勾边、路径、图片、模板/图层、多文档体；降级项按页保真报告 |
+| EPUB / FB2 | `XMLParser` + `WKWebView` | 完整 spine、章节导航、资源加载与阅读位置持久化 |
+| 图片 / CBZ | AppKit + 原生 ZIP 解包 | 逐页转 PDF，解包做路径穿越与符号链接防护 |
+| 渲染缓存 | `CGPDFDocument` + 双层 LRU | 后台渲染，正文层与缩略图层独立预算 |
+| 更新 | 显式 `URLSessionDownloadTask` + CryptoKit + `ssh-keygen` | `swift-v*` 独立列车、实时进度/限流/重定向白名单、SHA-256 与 Ed25519、原子替换、首帧确认、回滚与事务日志恢复 |
 
-| 层         | 选型                                                       | 说明                                                |
-| --------- | -------------------------------------------------------- | ------------------------------------------------- |
-| 文档内核      | [`mupdf`](https://crates.io/crates/mupdf)（MuPDF 官方安全绑定）  | 与 SumatraPDF 同源——SumatraPDF 本身深度定制了 MuPDF，天然覆盖多格式 |
-| 文档内核（OFD） | [`ofd-core`](https://github.com/ofd-utility/ofd-utility) | MuPDF 不支持 OFD，由纯 Rust 的 ofd-core 负责解析与渲染页面像素      |
-| GUI       | [`eframe/egui`](https://crates.io/crates/eframe) 0.36    | 纯 Rust 即时模式 GUI，跨平台，macOS 原生运行                    |
-| 文件对话框     | [`rfd`](https://crates.io/crates/rfd)                    | 调用 macOS 系统原生面板                                   |
-
-MuPDF 内置解析器：**PDF、EPUB、MOBI/AZW3、FB2、CBZ、XPS、SVG** ——
-与 SumatraPDF 的多格式卖点一一对应。**OFD（GB/T 33190—2016）** 不在 MuPDF 之列，
-由项目依赖的 `ofd-core` 渲染。
+Swift 版可直接打开 XPS，按文档页序转换为 PDF 阅读和打印。复杂画刷、字形定位等降级内容请结合保真报告核对。
 
 ## 在线更新
 
-在 macOS 菜单 **SmartPDF Pro → 检查更新…** 中查看版本、更新说明和更新设置。默认每次启动仅向 GitHub 查询一次最新正式版，不上传文档内容或文件路径。可以关闭启动检查，或忽略指定版本。手动检查仍会显示被忽略的版本。
+在 macOS 菜单 **SmartPDF Pro → 检查更新…** 中查看版本、更新说明和更新设置。默认每次启动仅向 GitHub Releases 列表查询一次并筛选 Swift 独立发布列车（`swift-v*`）的最新正式版，不上传文档内容或文件路径。可以关闭启动检查，或忽略指定版本。手动检查仍会显示被忽略的版本。
 
 - 选择 **下载更新** 后，应用按当前运行版本的架构下载 ZIP，显示进度并允许取消。关闭应用后需要重新下载。
 - 选择 **安装并重新启动** 前，请先另存未保存的修改，并完成打印任务。旧窗口会保留到新版完成首帧并确认启动。启动失败或 45 秒内没有收到确认时，应用会尝试回滚。若回滚失败，错误消息会显示旧版备份位置。更新日志在 `~/Library/Logs/SmartPDF Pro/update.log`。
@@ -47,9 +48,12 @@ MuPDF 内置解析器：**PDF、EPUB、MOBI/AZW3、FB2、CBZ、XPS、SVG** —�
 
 - 首次发布前，在 GitHub Actions 中设置 `SMARTPDF_UPDATE_KEY`，内容为与 `packaging/update-signers` 公钥配对的 OpenSSH Ed25519 专用私钥。私钥应单独备份，禁止提交到仓库。限制版本标签及发布工作流的写入权限。
 - 标签发布会为两种架构的 ZIP 生成并验证同名 `.zip.sig` 文件。签名身份为 `smartpdf`，命名空间为 `smartpdf-update`。缺少密钥或签名不匹配会中止发布。普通分支构建和测试不需要私钥。
-- 标签、Cargo 版本和 Info.plist 版本需一致。密钥轮换前，先用旧密钥签发信任新公钥的过渡版本，并更新签名回归样本 `packaging/update-test.sig`。
+- 为避免错误升级，Swift 版与 Rust 版资产严格隔离：Swift 使用 `SmartPDF-Pro-Swift-macOS-<arch>.zip` 和 `swift-v*` 标签，Rust 沿用 `SmartPDF-Pro-macOS-<arch>.zip` 和 `v*` 标签；Swift 更新器只接受带 `-Swift-` 标识的资产。
+- 产品版本单一来源为 `swift/Sources/SmartPDFPro/Resources/VERSION`，构建时同步写入 `Info.plist`，CI 校验一致性。密钥轮换前，先用旧密钥签发信任新公钥的过渡版本，并更新签名回归样本 `packaging/update-test.sig`。
 
-## 功能
+## 功能（原 Rust 版参考清单）
+
+> 下列清单描述原 Rust 实现的行为，供对照迁移；Swift 版当前能力见「Swift 版构建 & 运行」一节。
 
 - ✅ 多格式打开：`⌘O`、**命令行传参**（`smartpdf-pro 文档.pdf`）
 
@@ -93,32 +97,44 @@ MuPDF 内置解析器：**PDF、EPUB、MOBI/AZW3、FB2、CBZ、XPS、SVG** —�
 
 ## Swift 版构建 & 运行
 
-依赖：macOS 13+、Xcode 15+（含 Swift 5.9）、Xcode Command Line Tools。
+依赖：Apple Silicon（arm64）Mac、macOS 13+、Xcode 15+（含 Swift 5.9）、Xcode Command Line Tools。Swift 版不再支持或提供 Intel 构建；原 Rust 版源码与构建配置保留作重构参考。
 
 ```bash
 # 直接用 SwiftPM 构建并运行
 swift build --package-path swift
 swift run --package-path swift
 
-# 运行单元测试
-swift test --package-path swift
+# 运行单元测试（本机仅有 Command Line Tools 时自动使用 Swift Testing）
+./swift/run_tests.sh
 
-# 打包为 .app（默认 release，两个架构）
+# 打包为 .app（默认 release，Swift 版仅支持 Apple Silicon）
 ./swift/build_app.sh
 ./swift/build_app.sh release arm64
 open "dist/swift/arm64/SmartPDF Pro.app"
 ```
 
-`.github/workflows/swift-build.yml` 会在 macOS runner 上执行 `swift test`、双架构打包、
-`plutil` 与 `codesign --verify --strict` 校验，并上传 `SmartPDF-Pro-Swift-macOS-<arch>.zip` 构建产物。
-该工作流只做构建验证，不发布 Release，也不改动 Rust 版更新包。
+`.github/workflows/swift-build.yml` 会在 macOS runner 上执行版本一致性检查、`./swift/run_tests.sh`、
+arm64 打包、`lipo`、`plutil` 与 `codesign --verify --strict` 校验，仅上传 `SmartPDF-Pro-Swift-macOS-arm64.zip`。
+推送 `swift-v*` 标签时，独立发布任务用 `SMARTPDF_UPDATE_KEY` 生成并验证 `.zip.sig`，发布 Swift 专用 Release，
+不改动 Rust 版 `v*` 更新包。
 
-Swift 版当前实现：PDF 阅读/连续与单页视图/缩略图/统一页宽/缩放、批注工具与面板、Skim 批注导入、
-页面旋转/删除/提取/合并/裁剪、撤销重做、保存副本、打印与预览、最近文件、检查更新与签名包验证。
-EPUB/CBZ/图片可打开；OFD/XPS/MOBI 等格式通过系统快速查看尽力预览，仍需原生解析器才能达到 Rust 版完整度。
+PDF 大纲书签侧栏、OFD 保真报告与相关测试见 `QA_CHECKLIST.md`。
 
-Swift 版相对 Rust 版尚未覆盖：MuPDF/ofd-core 的多格式原生渲染与页尺寸契约、完整后台渲染线程与双层 LRU 纹理缓存、
-带回滚和启动确认的在线安装、Swift 版 CI 签名发布、字体设置、复杂 PDF 合并中的链接/图层/表单保真。
+全文搜索、书签大纲、EPUB 解析前离线阻断、OFD 保真报告、Skim 导入前预览、非 PDF 打印预检、加密权限拒绝、更新事务恢复与高级对象级保真的说明与证据见 `QA_CHECKLIST.md`。
+
+测试入口与界面烟测记录见 `QA_CHECKLIST.md`。
+
+Swift 版当前实现：
+
+- PDF 阅读（连续/单页、缩略图、统一页宽、缩放、演示模式）：主阅读区是虚拟化页面条，无批注页面由每文档后台队列用 `CGPDFDocument.getDrawingTransform` 逐页光栅化（支持全部旋转角）并从正文层 LRU 取图，缩略图使用独立 LRU 层；Retina 下按显示密度渲染，最高 4px/pt（覆盖 2x fit-width 与 200% 缩放）。带批注页面由 PDFKit 主线程合成包含批注外观的页面并按文档修订缓存。默认位图视图也支持 URI/GoTo 链接点击与全文搜索命中高亮（当前橙色描边、其它淡黄）；文字选择、复制、批注或裁剪时通过状态栏/视图菜单“精确交互（文字/链接）”或选择批注工具切换到 PDFKit 交互画布，退出后恢复默认阅读路径。
+- 七类批注、批注面板、Skim 导入（真实 NSKeyedArchiver UID、RTF/RTFD、逐行四边形、多笔画、旋转页坐标、自报告与导入前原位叠层预览/勾选）与打印标志。
+- 页面旋转、删除、移至指定页码、提取、合并、裁剪：界面编辑走原生 PDF 对象级读写器（`RawPDFDocument.swift`），保留目录级 OCG `/OCProperties`、`/OC` 标记内容流、显式跨文档 GoTo 目标映射、AcroForm 字段值与 Widget `/AP` 外观、命名目的地 `/Names/Dests`、提取后的 `/Outlines` 大纲；同名字段合并自动重命名，并清理指向被删/未提取页的链接与回复链。合并时按完整限定名重命名冲突字段分支，命名目的地同名时生成稳定后缀并重写来源链接；签名/加密 PDF 编辑仍有边界，见 QA 清单。
+- OFD 原生解析与渲染（多文档体、模板、文本填充/勾边、路径填描边/弧线、图片、mm→pt 与 A4 回退），Info.plist 声明为默认处理器；路径 `Clips/Clip` 支持 Area 并集、Clip 交集与 Area CTM 的真实裁剪（Text 裁剪使用 CoreText 字形轮廓）；`CompositeObject` 可解析内联或 `BaseLoc` 外置 `CompositeGraphicUnit` 并递归绘制（父变换栈、CTM、对象/单元 Alpha、12 层循环保护）；路径填充/描边支持 Direct 线性与径向渐变、Extend 延伸与颜色 Alpha（支持按离心率和角度绘制椭圆径向渐变；文字渐变按字形轮廓填充或描边，转换后该部分文字不可搜索；Repeat/Reflect 按 MapUnit 重复或镜像，周期参数无效或展开过大时按 Direct 近似，不同色标透明度采用首个色标，降级时告警）。图案填充（Pattern/CellContent）支持 Width/Height、XStep/YStep、Normal/Row/Column/RowAndColumn 镜像、RelativeTo=Object/Page、CTM、Alpha 与多层嵌套（含 CellContent 内再以 Pattern 填充）；总平铺单元预算、解析/渲染深度上限与非法 CTM 告警保护并行安全。网格渐变支持 GouraudShd（EdgeFlag 0/1/2、BackColor/Extend）与 LaGouraudShd（VerticesPerRow 规则网格），顶点与路径在同一对象局部坐标解释，可在对象 CTM、CompositeObject 和 Pattern CellContent 内正确对齐。超限或非法输入告警并跳过或回退。签名/签章、注释/批注、未知图元/资源或缺失资源表等未实现/降级项逐页或全文档分类显示在「保真报告」并可跳转，不再静默忽略。
+- EPUB 完整 spine 与章节导航、FB2 原生解析与转义安全 HTML、阅读位置持久化；CBZ/图片原生解包转页。
+- 非 PDF 打印转换（像素预算、进度与取消、临时文件清理）、检查更新（按 `swift-v*` 独立发布列车筛选）、显式 `URLSessionDownloadTask` 流式进度/256MB 中途上限/重定向白名单、验签、原子安装/首帧确认/回滚、
+  打印预检（各章预计页数、DPI/像素与真实首屏缩略图、勾选后预览/打印）、设置窗口（⌘,）、偏好持久化与更新日志 `~/Library/Logs/SmartPDF Pro/update.log`。新版被旧实例拉起后，仅当主窗口完成首帧绘制并可见才发送启动确认。更新只从 `swift-v*` 正式发布列车选择版本，下载重定向仅允许 GitHub 所属 HTTPS 域名。
+
+Swift 版仍有的边界：MOBI/AZW/AZW3 支持无 DRM 的未压缩、PalmDOC 及 HUFF/CDIC 正文，部分组合书可回退旧版正文。KF8 目前按记录顺序显示，不重组分片、样式和导航；HUFF/CDIC 仅用自制夹具验证。XPS 支持常用路径、文字和图片，复杂画刷与字形索引定位可能降级；OFD 签名/注释渲染尚不支持（按页记入保真报告或告警回退）；文字渐变与网格渐变转换后分别是矢量轮廓与位图，不保留可搜索文本或矢量可编辑性。文字裁剪使用实际字形轮廓；内嵌字体的 CGTransform 支持等量映射、多对一连字及一对多展开；两端均多于一个的非等量簇仍告警回退 Unicode。页面编辑通过原生 PDF 对象级读写器保留 OCG 图层定义与标记内容、显式跨文档 GoTo 重映射、AcroForm 字段值与 Widget 外观、命名目的地与提取大纲；全文搜索（⌘F / ⌘G，默认后台阅读也显示命中高亮）、PDF 大纲书签（⌥⌘B）、打印预检/首页缩略预览已实现。带签名或签名状态无法确认的 PDF 只读打开，拒绝页面编辑与批注写入。状态无法确认时也不允许创建未签名编辑副本。“另存为 PDF 副本”保留已签名文件的原始字节。“创建未签名编辑副本”须单独确认，只重绘正文，不保留签名、表单、批注、链接和书签，也不覆盖已有文件。未进行 CMS 验签。
 
 原 Rust 实现及其构建说明保留在下方，供对照迁移行为。
 
@@ -211,5 +227,5 @@ cargo test        # 渲染 worker 闭环 + 页码跳转钳制
 
 - 文件打开（解析元数据）为同步操作，超大文档首次打开须等待片刻。
 
-- PDF 编辑适用于未加密、未签名且允许修改的 PDF。裁剪只调整可见区域，框外内容仍保留在 PDF 中。提取页面和合并进来的页面保留表单外观，表单值随页面固定。文字选择和文字标记需要 PDF 自带的文字层。只有扫描图像的页面可以使用画笔和文本框。书签和搜索尚未实现。
+- PDF 编辑适用于未加密、未签名且允许修改的 PDF。裁剪只调整可见区域，框外内容仍保留在 PDF 中。提取页面和合并进来的页面保留表单外观，表单值随页面固定。文字选择和文字标记需要 PDF 自带的文字层。只有扫描图像的页面可以使用画笔和文本框。支持全文查找、大纲书签、默认后台阅读区链接点击、命名目的地保留及同名冲突重写、深层字段树冲突分支自动重命名；签名 PDF 默认只读拒绝编辑，字段级计算脚本重写与自动移除签名尚未实现。
 

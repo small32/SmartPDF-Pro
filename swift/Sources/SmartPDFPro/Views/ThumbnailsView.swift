@@ -21,10 +21,21 @@ struct ThumbnailsView: View {
 
 private struct PageThumbnailRow: View {
     @ObservedObject var tab: DocumentTab
-    @ObservedObject var thumbnails: ThumbnailStore
+    @ObservedObject var thumbnails: BackgroundPageStore
     let index: Int
 
     private var thumbnailSize: CGSize { CGSize(width: 110, height: 150) }
+
+    /// 当前页及其相邻页优先渲染，其余按距当前页远近排队。
+    private func priority(for target: Int) -> Int {
+        let distance = abs(target - tab.currentPageIndex)
+        switch distance {
+        case 0: return 100
+        case 1: return 90
+        case 2: return 80
+        default: return max(0, 50 - distance)
+        }
+    }
 
     var body: some View {
         Button {
@@ -32,8 +43,16 @@ private struct PageThumbnailRow: View {
         } label: {
             VStack(spacing: 4) {
                 Group {
-                    if let page = tab.page(at: index),
-                       let image = thumbnails.image(for: page, documentID: tab.id, index: index, size: thumbnailSize) {
+                    if let page = tab.page(at: index), let data = tab.renderData,
+                       let image = thumbnails.image(
+                        documentID: tab.id,
+                        data: data,
+                        pageIndex: index,
+                        pageBounds: page.bounds(for: .cropBox).size,
+                        rotation: Int(page.rotation),
+                        size: thumbnailSize,
+                        requestOnMiss: false
+                       ) {
                         Image(nsImage: image)
                             .resizable()
                             .scaledToFit()
@@ -41,9 +60,7 @@ private struct PageThumbnailRow: View {
                         ProgressView()
                             .controlSize(.small)
                             .onAppear {
-                                if let page = tab.page(at: index) {
-                                    thumbnails.request(page: page, documentID: tab.id, index: index, size: thumbnailSize)
-                                }
+                                requestIfNeeded()
                             }
                     }
                 }
@@ -62,5 +79,18 @@ private struct PageThumbnailRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    private func requestIfNeeded() {
+        guard let page = tab.page(at: index), let data = tab.renderData else { return }
+        thumbnails.request(
+            documentID: tab.id,
+            data: data,
+            pageIndex: index,
+            pageBounds: page.bounds(for: .cropBox).size,
+            rotation: Int(page.rotation),
+            size: thumbnailSize,
+            priority: priority(for: index)
+        )
     }
 }

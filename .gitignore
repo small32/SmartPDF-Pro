@@ -1,3 +1,4 @@
 /target
+/swift/.build/
 /dist
 .DS_Store

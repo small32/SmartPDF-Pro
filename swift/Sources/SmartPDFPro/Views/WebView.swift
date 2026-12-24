@@ -1,19 +1,15 @@
-import AppKit
 import SwiftUI
-import WebKit
 
-struct WebView: NSViewRepresentable {
-    let url: URL
+struct BookReaderView: View {
+    let tab: DocumentTab
 
-    func makeNSView(context: Context) -> WKWebView {
-        let view = WKWebView(frame: .zero)
-        view.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
-        return view
-    }
-
-    func updateNSView(_ view: WKWebView, context: Context) {
-        if view.url != url {
-            view.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
+    var body: some View {
+        if let book = tab.epub {
+            EPUBReaderView(book: book, storageKey: tab.url.absoluteString)
+        } else if let book = tab.fb2 {
+            FB2ReaderView(book: book, storageKey: tab.url.absoluteString)
+        } else if let html = tab.mobiHTML {
+            OfflineBookWebView(html: html, storageKey: tab.url.absoluteString)
         }
     }
 }

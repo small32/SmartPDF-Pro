@@ -101,7 +101,9 @@ private struct AnnotationRow: View {
                 let pageIndex = row.pageIndex
                 let annotation = row.annotation
                 tab.mutate {
-                    tab.page(at: pageIndex)?.removeAnnotation(annotation)
+                    if let page = tab.page(at: pageIndex) {
+                        AnnotationWriter.remove(annotation, from: page)
+                    }
                 }
             }
         }

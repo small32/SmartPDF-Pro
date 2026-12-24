@@ -20,6 +20,6 @@ enum PageGeometry {
         let safeSize = finiteSize(size)
         let dimensionLimit = maxSide / max(safeSize.width, safeSize.height)
         let budgetLimit = sqrt(CGFloat(pixelBudget) / (safeSize.width * safeSize.height))
-        return max(0.05, min(scale, dimensionLimit, budgetLimit))
+        return min(scale.isFinite && scale > 0 ? scale : 1, dimensionLimit, budgetLimit)
     }
 }

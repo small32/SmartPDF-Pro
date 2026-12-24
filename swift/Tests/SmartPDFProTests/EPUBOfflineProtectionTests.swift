@@ -1,0 +1,82 @@
+import Foundation
+import Testing
+import WebKit
+@testable import SmartPDFPro
+
+@Suite("EPUB 解析前资源阻断", .serialized)
+@MainActor
+struct EPUBOfflineProtectionTests {
+    private static let webTestsEnabled = ProcessInfo.processInfo.environment["PRINT_WEB_TESTS"] == "1"
+
+    private func makeBook(files: [String: String]) throws -> EPUBBook {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EPUBOffline-\\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        for (relative, content) in files {
+            let url = root.appendingPathComponent(relative)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try content.write(to: url, atomically: true, encoding: .utf8)
+        }
+        return try EPUBLibrary.load(rootURL: root)
+    }
+
+    @Test func protectionUnavailableBlocksChapterLoadingUntilRuleInstalled() throws {
+        let book = try makeBook(files: [
+            "META-INF/container.xml": """
+            <container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>
+            """,
+            "OEBPS/content.opf": """
+            <package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>t</dc:title></metadata><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>
+            """,
+            "OEBPS/ch1.xhtml": "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>本地正文</p></body></html>"
+        ])
+        defer { try? FileManager.default.removeItem(at: book.rootURL) }
+        let coordinator = ChapterWebViewCoordinator(book: book, storageKey: nil)
+        // 规则尚未安装：sync 必须只记下待加载章节，不能提前调用 loadFileURL。
+        coordinator.sync(to: 0)
+        #expect(!coordinator.isOfflineProtected)
+        #expect(coordinator.webView.url == nil)
+    }
+
+    @Test(.disabled(if: !webTestsEnabled, "需要 PRINT_WEB_TESTS=1（真实 WebKit 实测）"))
+    func remoteResourcesAreBlockedBeforeParsingWhileLocalContentRenders() async throws {
+        let book = try makeBook(files: [
+            "META-INF/container.xml": """
+            <container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>
+            """,
+            "OEBPS/content.opf": """
+            <package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>离线</dc:title></metadata><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>
+            """,
+            "OEBPS/ch1.xhtml": """
+            <html xmlns="http://www.w3.org/1999/xhtml"><head>
+            <link rel="stylesheet" href="http://127.0.0.1:9/tracker.css"/>
+            </head><body style="font-size:20px">
+            <p id="local">本地正文仍可阅读</p>
+            <img src="http://127.0.0.1:9/remote.png" width="20" height="20"/>
+            <img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" width="20" height="20"/>
+            </body></html>
+            """
+        ])
+        defer { try? FileManager.default.removeItem(at: book.rootURL) }
+        let coordinator = ChapterWebViewCoordinator(book: book, storageKey: nil)
+        await coordinator.installOfflineProtection()
+        #expect(coordinator.isOfflineProtected)
+        #expect(!coordinator.isProtectionFailed)
+        coordinator.sync(to: 0)
+        let deadline = Date().addingTimeInterval(10)
+        while coordinator.webView.isLoading && Date() < deadline {
+            try await Task.sleep(nanoseconds: 30_000_000)
+        }
+        try await Task.sleep(nanoseconds: 120_000_000)
+        let text = try await coordinator.webView.evaluateJavaScript("document.getElementById('local') ? document.getElementById('local').textContent : ''") as? String
+        #expect(text == "本地正文仍可阅读")
+        // 远程图片在解析阶段即被内容规则阻断：自然宽度不会是 20，且本地 data URI 图片正常。
+        let remoteWidth = try await coordinator.webView.evaluateJavaScript("document.images[0].naturalWidth") as? Int ?? -1
+        let localWidth = try await coordinator.webView.evaluateJavaScript("document.images[1].naturalWidth") as? Int ?? -1
+        #expect(remoteWidth == 0, "远程图片不应被加载解析，实际 naturalWidth=\\(remoteWidth)")
+        #expect(localWidth == 1, "本地内嵌图片应正常加载，实际 naturalWidth=\\(localWidth)")
+        // WebKit 不会把被内容规则拦截的资源加载成为文档内可访问图像；且脚本注入没有留下外链属性。
+        let remoteSrc = try await coordinator.webView.evaluateJavaScript("document.images[0].getAttribute('src')") as? String
+        #expect(remoteSrc == nil, "documentStart 清洗脚本应已移除远程 src 属性，实际=\\(String(describing: remoteSrc))")
+    }
+}

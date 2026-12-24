@@ -1,41 +1,43 @@
-import XCTest
+import CoreGraphics
+import Testing
 @testable import SmartPDFPro
 
-final class CoreLogicTests: XCTestCase {
-    func testVersionCompare() {
-        XCTAssertTrue(VersionCompare.isNewer("0.6.1", than: "0.6.0"))
-        XCTAssertFalse(VersionCompare.isNewer("0.6.0", than: "0.6.0"))
-        XCTAssertFalse(VersionCompare.isNewer("0.5.9", than: "0.6.0"))
-        XCTAssertFalse(VersionCompare.isNewer("0.6.0-beta.1", than: "0.6.0"))
+@Suite("核心逻辑")
+struct CoreLogicTests {
+    @Test func versionCompare() {
+        #expect(VersionCompare.isNewer("0.6.1", than: "0.6.0"))
+        #expect(!VersionCompare.isNewer("0.6.0", than: "0.6.0"))
+        #expect(!VersionCompare.isNewer("0.5.9", than: "0.6.0"))
+        #expect(!VersionCompare.isNewer("0.6.0-beta.1", than: "0.6.0"))
     }
 
-    func testNaturalSort() {
+    @Test func naturalSort() {
         let files = ["page10.png", "page2.png", "page1.png"]
         let sorted = files.sorted(by: NaturalSort.compare)
-        XCTAssertEqual(sorted, ["page1.png", "page2.png", "page10.png"])
+        #expect(sorted == ["page1.png", "page2.png", "page10.png"])
     }
 
-    func testFinitePageSizeFallback() {
+    @Test func finitePageSizeFallback() {
         let size = PageGeometry.finiteSize(CGSize(width: CGFloat.nan, height: -1))
-        XCTAssertEqual(size.width, 612)
-        XCTAssertEqual(size.height, 792)
+        #expect(size.width == 612)
+        #expect(size.height == 792)
     }
 
-    func testRotationSnap() {
-        XCTAssertEqual(PageGeometry.snappedRotation(60), 90)
-        XCTAssertEqual(PageGeometry.snappedRotation(350), 0)
-        XCTAssertEqual(PageGeometry.snappedRotation(180), 180)
+    @Test func rotationSnap() {
+        #expect(PageGeometry.snappedRotation(60) == 90)
+        #expect(PageGeometry.snappedRotation(350) == 0)
+        #expect(PageGeometry.snappedRotation(180) == 180)
     }
 
-    func testRenderScaleClamp() {
+    @Test func renderScaleClamp() {
         let scale = PageGeometry.clampScale(10, for: CGSize(width: 4000, height: 6000), maxSide: 2048, pixelBudget: 4_000_000)
-        XCTAssertLessThanOrEqual(scale, 2048.0 / 6000.0)
+        #expect(scale <= 2048.0 / 6000.0)
     }
 
-    func testDocumentKindRouting() {
-        XCTAssertEqual(DocumentKind(pathExtension: "PDF"), .pdf)
-        XCTAssertEqual(DocumentKind(pathExtension: "cbz"), .cbz)
-        XCTAssertEqual(DocumentKind(pathExtension: "unknown"), .unsupported)
-        XCTAssertFalse(DocumentKind(pathExtension: "djvu").isSupported)
+    @Test func documentKindRouting() {
+        #expect(DocumentKind(pathExtension: "PDF") == .pdf)
+        #expect(DocumentKind(pathExtension: "cbz") == .cbz)
+        #expect(DocumentKind(pathExtension: "unknown") == .unsupported)
+        #expect(!DocumentKind(pathExtension: "djvu").isSupported)
     }
 }

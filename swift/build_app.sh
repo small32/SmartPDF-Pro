@@ -1,11 +1,14 @@
 #!/bin/bash
 # 构建 Swift 版 SmartPDF Pro 的 macOS 应用包。
-# 用法：./swift/build_app.sh [release|debug] [all|arm64|x86_64]
+# 用法：./swift/build_app.sh [release|debug] [arm64]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 MODE="${1:-release}"
-ARCH="${2:-all}"
+if [[ $# -gt 2 || ( $# -eq 2 && "$2" != "arm64" ) ]]; then
+  echo 'Swift 版仅支持 Apple Silicon (arm64)' >&2
+  exit 1
+fi
 
 case "$MODE" in
   release) SWIFT_FLAGS="-c release" ;;
@@ -13,20 +16,13 @@ case "$MODE" in
   *) echo "未知模式: $MODE（应为 release|debug）" >&2; exit 1 ;;
 esac
 
-case "$ARCH" in
-  arm64)  ARCHS="arm64" ;;
-  x86_64) ARCHS="x86_64" ;;
-  all)    ARCHS="arm64 x86_64" ;;
-  *) echo "未知架构: $ARCH（应为 all|arm64|x86_64）" >&2; exit 1 ;;
-esac
-
 ICON="assets/icon-1024.png"
 
 generate_icon() {
   local icns="$1"
   if [ ! -f "$ICON" ]; then
-    echo "缺少图标源 $ICON，跳过图标生成" >&2
-    return 0
+    echo "缺少图标源 $ICON，无法生成更新器必需的应用图标" >&2
+    exit 1
   fi
   local work
   work="$(mktemp -d)"
@@ -48,6 +44,14 @@ assemble_app() {
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
   cp "$bin" "$app/Contents/MacOS/SmartPDFPro"
   cp "swift/Info.plist" "$app/Contents/Info.plist"
+  # 版本号单一来源：VERSION 文件覆盖 Info.plist 中的版本字段。
+  local version
+  version="$(tr -d '[:space:]' < swift/Sources/SmartPDFPro/Resources/VERSION)"
+  case "$version" in
+    ''|*[!0-9.]*) echo "VERSION 文件格式无效: $version" >&2; exit 1 ;;
+  esac
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$app/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $version" "$app/Contents/Info.plist"
   if [ -f "$icns" ]; then
     cp "$icns" "$app/Contents/Resources/AppIcon.icns"
   fi
@@ -57,34 +61,21 @@ assemble_app() {
   codesign --verify --verbose=2 "$app"
 }
 
-for arch in $ARCHS; do
-  echo "==> 构建 $MODE / $arch"
-  swift build $SWIFT_FLAGS --arch "$arch" --package-path swift
-  BIN_DIR="$(swift build $SWIFT_FLAGS --arch "$arch" --package-path swift --show-bin-path)"
-  ICNS="$BIN_DIR/AppIcon.icns"
-  generate_icon "$ICNS"
-  case "$ARCH" in
-    all)
-      assemble_app "dist/swift/$arch/SmartPDF Pro.app" "$BIN_DIR/SmartPDFPro" "$ICNS"
-      ;;
-    *)
-      assemble_app "dist/swift/SmartPDF Pro.app" "$BIN_DIR/SmartPDFPro" "$ICNS"
-      ;;
-  esac
-done
+ARCH="arm64"
+echo "==> 构建 $MODE / $ARCH"
+swift build $SWIFT_FLAGS --arch "$ARCH" --package-path swift
+BIN_DIR="$(swift build $SWIFT_FLAGS --arch "$ARCH" --package-path swift --show-bin-path)"
+ICNS="$BIN_DIR/AppIcon.icns"
+generate_icon "$ICNS"
+APP="dist/swift/$ARCH/SmartPDF Pro.app"
+assemble_app "$APP" "$BIN_DIR/SmartPDFPro" "$ICNS"
 
 if [ "$MODE" = release ]; then
   echo "==> 打包 release zip"
   mkdir -p dist/swift
-  for arch in $ARCHS; do
-    case "$ARCH" in
-      all) app="dist/swift/$arch/SmartPDF Pro.app" ;;
-      *)   app="dist/swift/SmartPDF Pro.app" ;;
-    esac
-    archive="dist/swift/SmartPDF-Pro-macOS-$arch.zip"
-    ditto -c -k --sequesterRsrc --keepParent "$app" "$archive"
-    echo "$archive"
-  done
+  archive="dist/swift/SmartPDF-Pro-Swift-macOS-$ARCH.zip"
+  ditto -c -k --sequesterRsrc --keepParent "$APP" "$archive"
+  echo "$archive"
 fi
 
 echo "==> 完成"

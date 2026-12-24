@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @EnvironmentObject var store: DocumentStore
+    @ObservedObject private var printing = PrintingService.shared
 
     var body: some View {
         VStack(spacing: 0) {
@@ -33,6 +34,38 @@ struct ContentView: View {
                 PageManagerView(tab: tab)
             }
         }
+        .sheet(isPresented: Binding(
+            get: { store.activeTab?.isFidelityPanelPresented ?? false },
+            set: { store.activeTab?.isFidelityPanelPresented = $0 }
+        )) {
+            if let tab = store.activeTab {
+                FidelityReportView(tab: tab)
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { store.activeTab?.isSearchPanelPresented ?? false },
+            set: { store.activeTab?.isSearchPanelPresented = $0 }
+        )) {
+            if let tab = store.activeTab {
+                SearchPanelView(tab: tab)
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { store.activeTab?.isPrintPreflightPresented ?? false },
+            set: { store.activeTab?.isPrintPreflightPresented = $0 }
+        )) {
+            if let tab = store.activeTab {
+                PrintPreflightView(tab: tab)
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { store.activeTab?.isSkimImportPreviewPresented ?? false },
+            set: { store.activeTab?.isSkimImportPreviewPresented = $0 }
+        )) {
+            if let tab = store.activeTab, let report = tab.pendingSkimImport {
+                SkimImportPreviewView(tab: tab, report: report)
+            }
+        }
         .sheet(isPresented: $store.isUpdatePanelPresented) {
             UpdateView()
                 .environmentObject(store)
@@ -51,7 +84,7 @@ struct ContentView: View {
                     Button {
                         store.select(tabID: tab.id)
                     } label: {
-                        Text(tab.title)
+                        Text(tab.isDirty ? "\(tab.title) · 已修改" : tab.title)
                             .lineLimit(1)
                             .frame(maxWidth: 180)
                     }
@@ -97,21 +130,28 @@ struct ContentView: View {
                 .frame(height: 44)
             }
             HSplitView {
+                if tab.pdfDocument != nil && tab.isBookmarkPanelPresented {
+                    BookmarkOutlineView(tab: tab)
+                        .frame(minWidth: 190, idealWidth: 220, maxWidth: 300)
+                }
                 if tab.pdfDocument != nil {
                     ThumbnailsView(tab: tab)
                 }
                 ZStack(alignment: .topLeading) {
                     documentContent(for: tab)
-                    if let error = tab.errorMessage {
-                        VStack {
-                            Text(error)
-                                .font(.caption)
-                                .foregroundColor(.white)
-                                .padding(8)
-                                .background(Color.red.opacity(0.8))
-                                .cornerRadius(4)
-                            Spacer()
+                        .id(tab.id)
+                    if let message = tab.errorMessage ?? tab.notice, tab.pdfDocument != nil || tab.webPageURL != nil {
+                        HStack {
+                            Text(message).textSelection(.enabled)
+                            Button {
+                                if tab.errorMessage != nil { tab.errorMessage = nil } else { tab.notice = nil }
+                            } label: { Label("关闭提示", systemImage: "xmark") }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.plain)
                         }
+                        .font(.callout)
+                        .padding(10)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
                         .padding(10)
                     }
                 }
@@ -133,13 +173,16 @@ struct ContentView: View {
     @ViewBuilder
     private func documentContent(for tab: DocumentTab) -> some View {
         if tab.pdfDocument != nil {
-            PDFCanvasView(tab: tab)
-        } else if let url = tab.webPageURL {
-            if tab.kind == .epub || tab.kind == .svg || tab.kind == .fb2 {
-                WebView(url: url)
+            if tab.showsInteractiveCanvas {
+                PDFCanvasView(tab: tab)
             } else {
-                QuickLookView(url: url)
+                // 主阅读路径：后台 CGPDFDocument 按页渲染，正文层 LRU 缓存供虚拟化页面条显示。
+                BackgroundPDFReaderView(tab: tab)
             }
+        } else if tab.epub != nil || tab.fb2 != nil || tab.mobiHTML != nil {
+            BookReaderView(tab: tab).id(tab.id)
+        } else if let url = tab.webPageURL {
+            QuickLookView(url: url)
         } else {
             Text(tab.errorMessage ?? "无法打开此文档")
                 .foregroundColor(.secondary)
@@ -148,7 +191,7 @@ struct ContentView: View {
 
     private var statusBar: some View {
         HStack(spacing: 16) {
-            if let tab = store.activeTab {
+            if let tab = store.activeTab, tab.pdfDocument != nil {
                 Text("\(tab.currentPageIndex + 1) / \(max(tab.pageCount, 1))")
                 Text(tab.kind.displayName)
                 Picker("工具", selection: Binding(
@@ -163,16 +206,62 @@ struct ContentView: View {
                 Button("撤销") { tab.undo() }.disabled(!tab.canUndo)
                 Button("重做") { tab.redo() }.disabled(!tab.canRedo)
                 Button("演示") { tab.isPresenting = true }
+                Button(tab.isBookmarkPanelPresented ? "隐藏书签" : "书签") {
+                    tab.isBookmarkPanelPresented.toggle()
+                }
+                .help("显示或隐藏 PDF 大纲书签侧栏")
+                Button("搜索") { tab.isSearchPanelPresented = true }
+                    .help("在文档内查找文字（⌘F）")
+                if !tab.fidelityIssues.isEmpty {
+                    Button("保真报告 \(tab.fidelityIssues.count)") {
+                        tab.isFidelityPanelPresented = true
+                    }
+                    .foregroundColor(.orange)
+                    .help("查看解析或渲染时被跳过/降级的对象，并可跳转到对应页核对")
+                }
+                Button(tab.showsInteractiveCanvas ? "退出精确交互" : "文字/链接") {
+                    if tab.showsInteractiveCanvas {
+                        tab.usesInteractiveCanvas = false
+                        if tab.tool != .none { tab.tool = .none }
+                    } else {
+                        tab.usesInteractiveCanvas = true
+                    }
+                }
+                .help("精确交互模式由 PDFKit 提供文字选择、复制与链接点击；默认阅读由后台渲染")
                 Text(tab.zoomMode.title)
                 Slider(value: Binding(
                     get: { tab.scale },
                     set: { tab.scale = $0; tab.zoomMode = .custom; tab.invalidate() }
                 ), in: 0.25...6.0)
                 .frame(width: 160)
+            } else if let tab = store.activeTab {
+                Text(tab.kind.displayName)
+                if let book = tab.epub { Text("共 \(book.chapters.count) 章") }
+                if let book = tab.fb2 { Text(book.title) }
+                if !PrintingService.printableWebURLs(for: tab).isEmpty {
+                    Button("打印预检") { tab.isPrintPreflightPresented = true }
+                        .help("查看预计页数、分辨率并选择要打印的章节")
+                }
             } else {
                 Text("就绪")
             }
             Spacer()
+            if let status = printing.conversionStatus {
+                if let progress = printing.conversionProgress {
+                    ProgressView(value: progress)
+                        .frame(width: 90)
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+                Text(status).lineLimit(1)
+                if printing.isConversionCancellable {
+                    Button("取消转换") { printing.cancelConversion() }
+                        .keyboardShortcut(.cancelAction)
+                }
+            } else if printing.isBusy {
+                ProgressView().controlSize(.small)
+                Text("正在打印…")
+            }
         }
         .font(.caption)
         .padding(.horizontal, 12)
@@ -183,15 +272,24 @@ struct ContentView: View {
         ZStack {
             Color.black.ignoresSafeArea()
             if tab.pdfDocument != nil {
-                PDFCanvasView(tab: tab)
+                if let page = tab.page(at: tab.currentPageIndex), !page.annotations.isEmpty {
+                    PDFCanvasView(tab: tab)
+                        .background(Color.black)
+                } else {
+                    PresentationPageView(tab: tab)
+                }
             }
             KeyCatchingView { event in
                 switch event.keyCode {
                 case 53:
                     tab.isPresenting = false
-                case 47 where event.modifierFlags.contains(.command):
+                case 44 where event.modifierFlags.contains(.command):
                     tab.isPresenting = false
-                case 123, 126, 116, 115:
+                case 115:
+                    tab.goToPage(0)
+                case 119:
+                    tab.goToPage(tab.pageCount - 1)
+                case 123, 126, 116:
                     tab.movePage(by: -1)
                 case 124, 125, 121, 49:
                     tab.movePage(by: 1)

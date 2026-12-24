@@ -1,5 +1,7 @@
 import AppKit
 import Foundation
+import Combine
+import UniformTypeIdentifiers
 import PDFKit
 
 enum DocumentKind: String, Sendable {
@@ -127,6 +129,7 @@ final class DocumentTab: ObservableObject, Identifiable {
     @Published var pdfDocument: PDFDocument?
     @Published var webPageURL: URL?
     @Published var errorMessage: String?
+    @Published var notice: String?
     @Published var currentPageIndex: Int = 0
     @Published var viewMode: ViewMode = .continuous
     @Published var zoomMode: ZoomMode = .fitWidth
@@ -139,10 +142,43 @@ final class DocumentTab: ObservableObject, Identifiable {
     @Published var isPresenting = false
     @Published var cropPageIndex: Int?
     @Published var tempDirectory: URL?
+    /// 用户显式开启的 PDFKit 精确交互（文字选择、链接点击）。批注工具或裁剪激活时也会自动进入。
+    @Published var usesInteractiveCanvas = false
+    /// PDF 大纲（书签）；随文档打开或内容修订重建。
+    @Published var bookmarks: [PDFBookmark] = []
+    @Published var isBookmarkPanelPresented = false
+    /// 数字签名检测结论（未签名/已签名/未知）。已签名或未知时只读保留：
+    /// 编辑入口默认拒绝，避免生成看似保留签名实则失效的文件；未知状态也不提供未签名副本。
+    let signatureStatus: PDFSignatureStatus
+    var hasDigitalSignatures: Bool { signatureStatus.hasSignatures }
+    var signatureReasons: [String] { signatureStatus.reasons }
+    var isSignatureInspectionUnknown: Bool { signatureStatus.state == .unknown }
+    /// 由解析/渲染/编辑降级产生的保真报告条目（如 OFD 跳过对象、字体替代）。
+    @Published var fidelityIssues: [FidelityIssue] = []
+    @Published var isFidelityPanelPresented = false
+    /// 全文搜索结果与面板状态。
+    @Published var searchQuery = ""
+    @Published var searchResults: [PDFSearchMatch] = []
+    @Published var searchResultIndex: Int = 0
+    @Published var searchError: String?
+    @Published var isSearchPanelPresented = false
+    @Published var isPrintPreflightPresented = false
+    /// Skim 导入前待确认的差异报告与预览状态。
+    @Published var pendingSkimImport: SkimImportReport?
+    @Published var isSkimImportPreviewPresented = false
+    /// 当前搜索命中在页文本中的选择（交互画布高亮；后台位图不直接绘制）。
+    @Published var searchSelection: PDFSelection?
 
     private var undoStack: [Data] = []
     private var redoStack: [Data] = []
-    private var savedSnapshot: Data?
+    private(set) var renderData: Data?
+    /// 文档内容修订号：每次成功编辑、撤销或重做递增，供后台正文视图判断快照是否变化。
+    private(set) var renderRevision = 0
+    var epub: EPUBBook?
+    var fb2: FB2Book?
+    var mobiHTML: String?
+    var printURLs: [URL] = []
+    private var originalInHistory = true
 
     init(
         url: URL,
@@ -151,7 +187,8 @@ final class DocumentTab: ObservableObject, Identifiable {
         pdfDocument: PDFDocument? = nil,
         webPageURL: URL? = nil,
         errorMessage: String? = nil,
-        tempDirectory: URL? = nil
+        tempDirectory: URL? = nil,
+        sourceData: Data? = nil
     ) {
         self.url = url
         let base = url.deletingPathExtension().lastPathComponent
@@ -161,62 +198,270 @@ final class DocumentTab: ObservableObject, Identifiable {
         self.webPageURL = webPageURL
         self.errorMessage = errorMessage
         self.tempDirectory = tempDirectory
-        self.savedSnapshot = self.pdfDocument?.dataRepresentation()
+        let initialData = sourceData ?? pdfDocument?.dataRepresentation()
+        self.renderData = initialData
+        if let initialData {
+            self.signatureStatus = PDFSignatureInspector.inspect(data: initialData)
+        } else if let pdfDocument {
+            // PDFKit 无法导出字节时无法排除签名，检测结论为未知而非未签名。
+            self.signatureStatus = PDFSignatureInspector.inspect(document: pdfDocument)
+        } else {
+            self.signatureStatus = .unsigned
+        }
+        if let pdfDocument { self.bookmarks = PDFOutlineBuilder.build(from: pdfDocument) }
+    }
+
+    func pdfCopyData() throws -> Data {
+        // 已签名或检测未知时保留原始字节：PDFKit 重写可能剥掉签名结构或改变字节范围。
+        guard let data = signatureStatus.blocksEditing ? renderData : pdfDocument?.dataRepresentation() else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        return data
+    }
+
+    func writeUnsignedCopy(to destination: URL) throws {
+        // 仅已确认含签名的文档允许创建未签名副本；未知状态无法排除签名，同样拒绝。
+        guard signatureStatus.state == .signed, let renderData, let provider = CGDataProvider(data: renderData as CFData),
+              let source = CGPDFDocument(provider), source.numberOfPages > 0, source.allowsCopying else {
+            throw CocoaError(.fileReadNoPermission)
+        }
+        let output = NSMutableData()
+        guard let consumer = CGDataConsumer(data: output), let context = CGContext(consumer: consumer, mediaBox: nil, nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        // 只重绘页面内容流，不复制签名字段、批注或目录权限。
+        for index in 1...source.numberOfPages {
+            guard let page = source.page(at: index) else { throw CocoaError(.fileReadCorruptFile) }
+            let size = page.getBoxRect(.cropBox).standardized.size
+            var box = CGRect(origin: .zero, size: BackgroundPageRenderer.rotatedSize(size, rotation: Int(page.rotationAngle)))
+            guard box.width.isFinite, box.height.isFinite, box.width > 0, box.height > 0 else { throw CocoaError(.fileReadCorruptFile) }
+            context.beginPage(mediaBox: &box)
+            context.concatenate(page.getDrawingTransform(.cropBox, rect: box, rotate: 0, preserveAspectRatio: true))
+            context.drawPDFPage(page)
+            context.endPage()
+        }
+        context.closePDF()
+        let bytes = output as Data
+        guard PDFDocument(data: bytes)?.pageCount == source.numberOfPages, PDFSignatureInspector.inspect(data: bytes).state == .unsigned else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        try bytes.write(to: destination, options: .withoutOverwriting)
+    }
+
+    var activeBookmarkID: String? {
+        PDFOutlineBuilder.activeBookmark(in: bookmarks, currentPage: currentPageIndex)?.id
+    }
+
+    func jumpToBookmark(_ bookmark: PDFBookmark) {
+        guard let target = bookmark.pageIndex, target >= 0, target < pageCount else { return }
+        goToPage(target)
+    }
+
+    /// 跳转到上一节/下一节书签（direction < 0 上一节，> 0 下一节）。
+    func moveBookmark(by delta: Int) {
+        if let target = PDFOutlineBuilder.adjacent(in: bookmarks, currentPage: currentPageIndex, direction: delta) {
+            jumpToBookmark(target)
+        }
     }
 
     var pageCount: Int {
         pdfDocument?.pageCount ?? 0
     }
 
+    var currentSearchMatch: PDFSearchMatch? {
+        guard searchResults.indices.contains(searchResultIndex) else { return nil }
+        return searchResults[searchResultIndex]
+    }
+
+    /// 执行全文搜索（纯 PDFKit 文本抽取），跳转到首个命中所在页并更新可复制选择。
+    @discardableResult
+    func performSearch(caseSensitive: Bool = false, wholeWords: Bool = false) -> Bool {
+        guard let document = pdfDocument else {
+            searchResults = []
+            searchError = nil
+            searchSelection = nil
+            return false
+        }
+        do {
+            let results = try PDFSearchService.search(
+                in: document, query: searchQuery,
+                options: PDFSearchOptions(caseSensitive: caseSensitive, wholeWords: wholeWords)
+            )
+            searchResults = results
+            searchError = results.isEmpty ? "未找到匹配项" : nil
+            searchResultIndex = 0
+            applySearchSelection()
+            return !results.isEmpty
+        } catch {
+            searchResults = []
+            searchResultIndex = 0
+            searchSelection = nil
+            searchError = error.localizedDescription
+            return false
+        }
+    }
+
+    /// 跳到下一/上一命中（循环）；更新 currentPageIndex、选择与高亮。
+    func moveSearchResult(by delta: Int) {
+        guard !searchResults.isEmpty else { return }
+        searchResultIndex = (searchResultIndex + delta % searchResults.count + searchResults.count) % searchResults.count
+        applySearchSelection()
+    }
+
+    func selectSearchResult(at index: Int) {
+        guard searchResults.indices.contains(index) else { return }
+        searchResultIndex = index
+        applySearchSelection()
+    }
+
+    private func applySearchSelection() {
+        guard let document = pdfDocument, let match = currentSearchMatch else {
+            searchSelection = nil
+            return
+        }
+        searchSelection = PDFSearchService.selection(for: match, in: document)
+        goToPage(match.pageIndex)
+    }
+
+    func clearSearch() {
+        searchQuery = ""
+        searchResults = []
+        searchResultIndex = 0
+        searchError = nil
+        searchSelection = nil
+    }
+
     var canUndo: Bool { !undoStack.isEmpty }
     var canRedo: Bool { !redoStack.isEmpty }
 
+    /// 是否需要 PDFKit 交互层：显式文字/链接模式、任一绘图/文字批注工具、或裁剪模式。
+    var showsInteractiveCanvas: Bool {
+        usesInteractiveCanvas || tool != .none || cropPageIndex != nil
+    }
+
     func invalidate() {
-        refreshDirty()
         objectWillChange.send()
     }
 
-    func markSaved() {
-        savedSnapshot = snapshot()
-        refreshDirty()
+    private static func signatureRefusalMessage(_ status: PDFSignatureStatus) -> String {
+        switch status.state {
+        case .signed: return PDFSignatureInspector.signedEditMessage
+        case .unknown: return PDFSignatureInspector.unknownEditMessage(reasons: status.reasons)
+        case .unsigned: return "当前文档状态不允许编辑。"
+        }
     }
 
-    private func refreshDirty() {
-        isDirty = snapshot() != savedSnapshot
-    }
-
-    func snapshot() -> Data? {
-        pdfDocument?.dataRepresentation()
-    }
-
-    func mutate(_ block: () -> Void) {
-        guard let before = snapshot() else { return }
-        block()
+    @discardableResult
+    func mutate(_ block: () throws -> Void) -> Bool {
+        guard let document = pdfDocument, !document.isEncrypted else {
+            errorMessage = "无法编辑加密或受保护的文档。"
+            return false
+        }
+        // 签名判定先于其它保护检查给出更精确的拒绝原因；未知状态同样禁止编辑。
+        guard !signatureStatus.blocksEditing else {
+            errorMessage = Self.signatureRefusalMessage(signatureStatus)
+            return false
+        }
+        guard let before = renderData, document.allowsDocumentChanges else {
+            errorMessage = "无法编辑加密或受保护的文档。"
+            return false
+        }
+        do {
+            try block()
+        } catch {
+            // 修改中途失败：恢复调用前快照、保留可读错误、不污染撤销栈。
+            pdfDocument = PDFDocument(data: before)
+            renderData = before
+            errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            PageRenderer.shared.invalidate(documentID: id)
+            invalidate()
+            return false
+        }
+        guard let after = pdfDocument?.dataRepresentation(), PDFDocument(data: after) != nil else {
+            pdfDocument = PDFDocument(data: before)
+            renderData = before
+            errorMessage = "无法保存本次修改，已恢复原文档。"
+            PageRenderer.shared.invalidate(documentID: id)
+            invalidate()
+            return false
+        }
         undoStack.append(before)
-        if undoStack.count > 100 { undoStack.removeFirst() }
+        while undoStack.count > 1 && (undoStack.count > 100 || undoStack.reduce(0, { $0 + $1.count }) > 128 * 1024 * 1024) {
+            undoStack.removeFirst()
+            originalInHistory = false
+        }
         redoStack.removeAll()
-        PageRenderer.shared.invalidate(documentID: id)
-        ThumbnailStore.shared.invalidate(documentID: id)
-        invalidate()
+        refreshDocument(after)
+        return true
+    }
+
+    /// 对象级编辑事务：闭包基于当前原始 PDF 数据返回新的原始字节，保存 OCG、GoTo、表单等 PDFKit
+    /// 重写会丢失的结构。失败时不改动当前文档；成功后进入同一撤销/重做栈，renderData 即保真原始数据。
+    @discardableResult
+    func mutateRaw(_ block: (PDFDocument) throws -> Data) -> Bool {
+        guard let document = pdfDocument, !document.isEncrypted else {
+            errorMessage = "无法编辑加密或受保护的文档。"
+            return false
+        }
+        guard !signatureStatus.blocksEditing else {
+            errorMessage = Self.signatureRefusalMessage(signatureStatus)
+            return false
+        }
+        guard let before = renderData, document.allowsDocumentChanges else {
+            errorMessage = "无法编辑加密或受保护的文档。"
+            return false
+        }
+        do {
+            let newData = try block(document)
+            guard let replacement = PDFDocument(data: newData), replacement.pageCount > 0 else {
+                throw PageEditError.writeFailed
+            }
+            undoStack.append(before)
+            while undoStack.count > 1 && (undoStack.count > 100 || undoStack.reduce(0, { $0 + $1.count }) > 128 * 1024 * 1024) {
+                undoStack.removeFirst()
+                originalInHistory = false
+            }
+            redoStack.removeAll()
+            pdfDocument = replacement
+            refreshDocument(newData)
+            return true
+        } catch {
+            errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            return false
+        }
     }
 
     func undo() {
-        guard let before = undoStack.popLast(), let current = snapshot() else { return }
+        guard let before = undoStack.last, let current = renderData, let restored = PDFDocument(data: before) else { return }
+        undoStack.removeLast()
         redoStack.append(current)
-        pdfDocument = PDFDocument(data: before)
-        PageRenderer.shared.invalidate(documentID: id)
-        ThumbnailStore.shared.invalidate(documentID: id)
-        clampPage()
-        invalidate()
+        pdfDocument = restored
+        refreshDocument(before)
     }
 
     func redo() {
-        guard let after = redoStack.popLast(), let current = snapshot() else { return }
+        guard let after = redoStack.last, let current = renderData, let restored = PDFDocument(data: after) else { return }
+        redoStack.removeLast()
         undoStack.append(current)
-        pdfDocument = PDFDocument(data: after)
+        pdfDocument = restored
+        refreshDocument(after)
+    }
+
+    private func refreshDocument(_ data: Data) {
+        renderData = data
+        renderRevision &+= 1
+        isDirty = !originalInHistory || !undoStack.isEmpty
+        selectedPages = selectedPages.filter { $0 < pageCount }
+        selectedText = nil
         PageRenderer.shared.invalidate(documentID: id)
-        ThumbnailStore.shared.invalidate(documentID: id)
         clampPage()
+        if let pdfDocument { bookmarks = PDFOutlineBuilder.build(from: pdfDocument) }
+        // 内容修订后旧搜索命中不再可信：清空结果与选择，由用户重新搜索。
+        if searchResultIndex != 0 || !searchResults.isEmpty || searchSelection != nil {
+            searchResults = []
+            searchResultIndex = 0
+            searchSelection = nil
+        }
         invalidate()
     }
 
@@ -249,12 +494,20 @@ final class DocumentTab: ObservableObject, Identifiable {
     func cleanupTempDirectory() {
         guard let tempDirectory else { return }
         try? FileManager.default.removeItem(at: tempDirectory)
+        self.tempDirectory = nil
     }
 }
 
 final class DocumentStore: ObservableObject {
     @Published var tabs: [DocumentTab] = []
-    @Published var activeTabID: UUID?
+    private var activeChanges: AnyCancellable?
+    @Published var activeTabID: UUID? {
+        didSet {
+            activeChanges = activeTab?.objectWillChange.sink { [weak self] in
+                self?.objectWillChange.send()
+            }
+        }
+    }
     @Published var recentURLs: [URL] = RecentFilesStore.shared.urls
     @Published var isUpdatePanelPresented = false
 
@@ -293,11 +546,12 @@ final class DocumentStore: ObservableObject {
             let alert = NSAlert()
             alert.messageText = "“\(tab.title)” 有尚未保存的修改"
             alert.informativeText = "关闭后这些修改将丢失。"
-            alert.addButton(withTitle: "放弃并关闭")
             alert.addButton(withTitle: "取消")
+            alert.addButton(withTitle: "放弃并关闭").hasDestructiveAction = true
             alert.alertStyle = .warning
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
         }
+        PageRenderer.shared.invalidate(documentID: tab.id)
         tab.cleanupTempDirectory()
         tabs.remove(at: index)
         if activeTabID == tabID {
@@ -319,7 +573,7 @@ final class DocumentStore: ObservableObject {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
-        panel.allowedFileTypes = ["pdf", "epub", "cbz", "png", "jpg", "jpeg", "gif", "tiff", "heic", "svg", "fb2", "xps", "mobi", "ofd"]
+        panel.allowedContentTypes = ["pdf", "epub", "cbz", "zip", "png", "jpg", "jpeg", "gif", "tif", "tiff", "heic", "bmp", "svg", "fb2", "xps", "mobi", "azw3", "azw", "ofd"].compactMap { UTType(filenameExtension: $0) }
         if panel.runModal() == .OK {
             open(urls: panel.urls)
         }
