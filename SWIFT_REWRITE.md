@@ -1096,11 +1096,20 @@ gh api repos/small32/SmartPDF-Pro/actions/runs/<run-id>/artifacts
 - 新增测试 `compositeGraphicUnitsRenderRecursivelyWithTransformAlphaAndCycleGuard`：CTM 0.5 路径缩放定位、Alpha=128 半透明混合、嵌套 Composite(60,60)→unit2(10,10)→路径、BaseLoc 外置单元、缺失 ResourceID 告警、自引用循环深度保护全部通过；原空 `CompositeGraphicUnit` 保真报告断言更新为“复合对象”分类的“不包含可绘制对象”告警。
 - 验证：`PRINT_WEB_TESTS=1 ./swift/run_tests.sh -j 3 --scratch-path /tmp/sp-plan-phase2` → **205 tests / 48 suites passed**；`./swift/build_app.sh release all` 成功，版本 0.6.0、签名与 plutil 校验通过。文档能力与边界同步；渐变/图案、Text 精确裁剪、CGTransform、MOBI/KF8、XPS 与 UI 自动化仍待后续阶段。
 
-### 16.13 规划第三阶段：OFD 渐变填充/描边（2026-12-24 13:18 后）
+### 16.13 规划第三阶段：OFD 渐变填充/描边（2026-12-24 13:18 后，历史阶段记录）
+
+> 本节及以下更早的阶段条目仅记录当时进度；当前能力以第 1 章与 §16.14 为准。
 
 - `OFDColor` 增加 `gradient: OFDGradientSpec?`；`parseColor` 解析 `<FillColor/StrokeColor>` 下的 `AxialShd`/`RadialShd`、`Segment` 颜色与位置（缺省均匀分布）、Extend、MapType、MapUnit、Start/EndPoint、Start/EndRadius、Eccentricity、Angle。
 - `OFDRenderer.drawGradient`：颜色 Alpha 与对象 Alpha 合并；轴向着色用 `CGGradient.drawLinearGradient`，径向用 `drawRadialGradient`；Extend 1 起始延伸、2 结束延伸、3 双向；路径填充以填充路径裁剪后画渐变；渐变描边以 `replacePathWithStrokedPath` + 裁剪后画渐变。`DrawParam` 的渐变 FillColor/StrokeColor 同样生效。
 - 降级策略：少于两个色标/非法起止点回退纯色；`MapType=Repeat/Reflect` 告警并按 Direct 绘制；径向 `Eccentricity>0` 告警并按圆形近似；文字渐变等尚无渐变着色能力的路径由 `resolveColor` 取中间色标近似并告警，分类为“渐变”。
 - 新增 `axialRadialAndStrokeGradientsRenderWithExtendModes` 像素测试：100mm 线性红→蓝渐变的左/中/右颜色与单调趋势、Extend=2 在终点后继续蓝色、径向中心红→半径中部过渡→半径外白底、4mm 宽渐变描边左红右蓝；Direct 渐变无告警。全量 **206 tests / 48 suites passed**（`/tmp/sp-plan-phase3`）。
 - 双架构重新打包：arm64 13:17:59、x86_64 13:18:26，版本 0.6.0，签名/plutil/Mach-O 校验通过。
-- 仍未完成：Text Area 精确字形轮廓裁剪、CGTransform 字形映射、图案/网格渐变与复杂映射、MOBI/KF8、XPS、真实 UI 自动化。
+- 仍未完成（当时状态，已由后续阶段补齐）：Text Area 精确字形轮廓裁剪、CGTransform 字形映射、图案/网格渐变与复杂映射、MOBI/KF8、XPS、真实 UI 自动化。
+
+### 16.14 阶段收尾与当前能力基准（2026-12-24）
+
+- 以第 1 章、`README.md`、`QA_CHECKLIST.md` 与实际源码/测试为准；§16.13 及更早阶段中“仍未完成”的清单均为历史进度，不代表当前边界。
+- OFD 已实现：Area 并集与 Clip 交集裁剪、Text Area 字形轮廓裁剪、复合图形单元、等量/多对一/一对多 CGTransform、Direct/Repeat/Reflect 轴向与径向渐变（含椭圆）、文字轮廓渐变、Pattern/CellContent 嵌套与镜像平铺、GouraudShd/LaGouraudShd 网格渐变，以及资源缺失/异常输入的分级告警。
+- 格式：XPS 原生解析、无 DRM MOBI/AZW/AZW3 正文解析及 AppKit 真实窗口烟测均已接入；Swift 版仅构建 Apple Silicon（arm64），原 Rust 源码与构建发布配置保持原样供重构参考。
+- 验证：最终全量 `SMARTPDF_WINDOW_TESTS=1 PRINT_WEB_TESTS=1 ./swift/run_tests.sh -j 6 --scratch-path /tmp/sp-lead-full` 连续三轮通过，296 项测试 / 52 套件；OFD 专项 45 项 / 3 套件；本地与 GitHub Actions 均成功构建 0.6.0 arm64 发布包。
