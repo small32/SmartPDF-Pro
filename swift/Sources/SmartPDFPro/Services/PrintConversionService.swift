@@ -188,32 +188,46 @@ struct PrintBitmapPage {
     let boundsPt: CGRect
 }
 
-enum PrintPDFWriter {
-    /// 位图页转 PDFPage；setBounds 保持每页原始 pt 尺寸，位图缩放到该尺寸。
-    static func page(for bitmap: PrintBitmapPage) -> PDFPage? {
-        let bounds = bitmap.boundsPt
-        guard bounds.width.isFinite, bounds.height.isFinite, bounds.width > 0, bounds.height > 0 else { return nil }
-        let image = NSImage(cgImage: bitmap.image, size: NSSize(width: bounds.width, height: bounds.height))
-        guard let page = PDFPage(image: image) else { return nil }
-        page.setBounds(bounds, for: .mediaBox)
-        return page
-    }
+/// 按页把位图写入 PDF 文件：调用方每页绘制完即可释放 CGImage，避免累积整本位图。
+final class PrintPDFWriter {
+    private let context: CGContext
+    private(set) var pageCount = 0
+    private var isClosed = false
 
-    static func document(bitmaps: [PrintBitmapPage]) -> PDFDocument? {
-        guard !bitmaps.isEmpty else { return nil }
-        let document = PDFDocument()
-        for bitmap in bitmaps {
-            guard let page = PrintPDFWriter.page(for: bitmap) else { continue }
-            document.insert(page, at: document.pageCount)
-        }
-        return document.pageCount == bitmaps.count ? document : nil
-    }
-
-    static func write(_ document: PDFDocument, to url: URL) throws {
-        guard let data = document.dataRepresentation() else {
+    init(url: URL) throws {
+        guard let context = CGContext(url as CFURL, mediaBox: nil, nil) else {
             throw CocoaError(.fileWriteUnknown)
         }
-        try data.write(to: url, options: .atomic)
+        self.context = context
+    }
+
+    func append(_ bitmap: PrintBitmapPage) throws {
+        guard !isClosed else { throw CocoaError(.fileWriteUnknown) }
+        let bounds = bitmap.boundsPt
+        guard bounds.width.isFinite, bounds.height.isFinite, bounds.width > 0, bounds.height > 0 else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        let mediaBox = CGRect(origin: .zero, size: bounds.size)
+        let boxData = withUnsafeBytes(of: mediaBox) { raw in
+            Data(bytes: raw.baseAddress!, count: raw.count) as CFData
+        }
+        context.beginPDFPage([kCGPDFContextMediaBox: boxData] as CFDictionary)
+        context.draw(bitmap.image, in: mediaBox)
+        context.endPDFPage()
+        pageCount += 1
+    }
+
+    func finish() throws {
+        guard !isClosed else { return }
+        isClosed = true
+        context.closePDF()
+        guard pageCount > 0 else { throw CocoaError(.fileWriteUnknown) }
+    }
+
+    func abort() {
+        guard !isClosed else { return }
+        isClosed = true
+        context.closePDF()
     }
 }
 

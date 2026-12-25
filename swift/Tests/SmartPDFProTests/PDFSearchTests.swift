@@ -88,6 +88,20 @@ struct PDFSearchTests {
         #expect(try PDFSearchService.search(in: document, query: "不存在的词xyz").isEmpty)
     }
 
+    @Test func longIndentedSnippetKeepsMatchVisible() throws {
+        let line = String(repeating: " ", count: 40)
+            + String(repeating: "a", count: 60) + "TARGET" + String(repeating: "b", count: 134) + "\n"
+        let text = "首页\n" + line + "末行\n"
+        let nsRange = (text as NSString).range(of: "TARGET")
+        let match = try #require(Range(nsRange, in: text))
+        let snippet = PDFSearchService.snippet(in: text, range: match, maxLength: 80)
+        #expect(snippet.contains("TARGET"), "长缩进行摘要不得因行首空白偏移而漏掉命中词：\(snippet)")
+        #expect(snippet.hasPrefix("…") && snippet.hasSuffix("…"))
+        let short = "    缩进命中\n"
+        let shortRange = try #require(Range((short as NSString).range(of: "命中"), in: short))
+        #expect(PDFSearchService.snippet(in: short, range: shortRange) == "缩进命中")
+    }
+
     @Test func maxResultsCapsOutput() throws {
         let document = try #require(PDFDocument(data: makeTextPDF()))
         let results = try PDFSearchService.search(in: document, query: "swift", options: PDFSearchOptions(caseSensitive: false, wholeWords: false, maxResults: 2))

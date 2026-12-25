@@ -130,42 +130,42 @@ struct ContentView: View {
                 .frame(height: 44)
             }
             GeometryReader { geometry in
-                let maxSidebarWidth = SidebarPanelView.widthLimit(windowWidth: geometry.size.width)
-                HSplitView {
-                    if tab.pdfDocument != nil {
-                        if tab.isSidebarPresented {
-                            SidebarPanelView(tab: tab, maxWidth: maxSidebarWidth)
-                                .frame(minWidth: min(SidebarPanelView.minimumWidth, maxSidebarWidth),
-                                       idealWidth: min(tab.sidebarWidth, maxSidebarWidth),
-                                       maxWidth: maxSidebarWidth)
-                                .onChange(of: geometry.size.width) { _ in
-                                    if tab.sidebarWidth > maxSidebarWidth { tab.sidebarWidth = maxSidebarWidth }
-                                }
-                        } else {
-                            SidebarCollapsedStrip(tab: tab)
-                                .frame(width: 28)
+                let maxSidebarWidth = SidebarPanelView.maximumWidth
+                SidebarSplitView(
+                    tab: tab,
+                    hasSidebar: tab.pdfDocument != nil,
+                    sidebar: AnyView(Group {
+                        if tab.pdfDocument != nil {
+                            if tab.isSidebarPresented {
+                                SidebarPanelView(tab: tab, maxWidth: maxSidebarWidth)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            } else {
+                                SidebarCollapsedStrip(tab: tab)
+                                    .frame(width: SidebarPanelView.collapsedWidth)
+                            }
+                        }
+                    }),
+                    detail: AnyView(ZStack(alignment: .topLeading) {
+                        documentContent(for: tab)
+                            .id(tab.id)
+                        if let message = tab.errorMessage ?? tab.notice, tab.pdfDocument != nil || tab.webPageURL != nil {
+                            HStack {
+                                Text(message).textSelection(.enabled)
+                                Button {
+                                    if tab.errorMessage != nil { tab.errorMessage = nil } else { tab.notice = nil }
+                                } label: { Label("关闭提示", systemImage: "xmark") }
+                                .labelStyle(.iconOnly)
+                                .buttonStyle(.plain)
+                            }
+                            .font(.callout)
+                            .padding(10)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
+                            .padding(10)
                         }
                     }
-                    ZStack(alignment: .topLeading) {
-                    documentContent(for: tab)
-                        .id(tab.id)
-                    if let message = tab.errorMessage ?? tab.notice, tab.pdfDocument != nil || tab.webPageURL != nil {
-                        HStack {
-                            Text(message).textSelection(.enabled)
-                            Button {
-                                if tab.errorMessage != nil { tab.errorMessage = nil } else { tab.notice = nil }
-                            } label: { Label("关闭提示", systemImage: "xmark") }
-                            .labelStyle(.iconOnly)
-                            .buttonStyle(.plain)
-                        }
-                        .font(.callout)
-                        .padding(10)
-                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
-                        .padding(10)
-                    }
-                }
-                .frame(minWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
-                }
+                    .frame(minWidth: min(SidebarPanelView.readerMinimumWidth, max(0, geometry.size.width - maxSidebarWidth - SidebarPanelView.dividerWidth)),
+                           maxWidth: .infinity, maxHeight: .infinity))
+                )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         } else {

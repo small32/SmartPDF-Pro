@@ -2,7 +2,7 @@
 
 > 本文档面向在 macOS 上继续完善 SmartPDF Pro Swift 版的开发者。  
 > 基准提交：`4162cdf`（分支 `swift-rewrite-0.6.0`，`master` 同指针）。  
-> 产品版本：`0.6.0`。SwiftPM tools 版本：`5.9`。CI 实际工具链：`Swift 6.1.2`。  
+> 产品版本：`0.6.1`。SwiftPM tools 版本：`5.9`。CI 实际工具链：`Swift 6.1.2`。
 > 文档中的路径均相对仓库根目录 `repo/`。
 
 ---
@@ -15,11 +15,11 @@ SmartPDF Pro 已从 Rust/egui 主线切换为 SwiftUI + AppKit 实现。Swift �
 
 当前已经确认：
 
-- Swift 源码位于 `swift/`，原 Rust 源码及 Rust 构建/发布流程原样保留作重构参考，本次不修改 Rust。
-- **架构变更：Swift 版仅支持 Apple Silicon（arm64）。** 不再构建或分发 Intel 版 Swift 应用，更新服务只识别 `SmartPDF-Pro-Swift-macOS-arm64.zip`，安装校验拒绝非 arm64 可执行文件。Rust 版仍按原配置保留自己的架构支持。
+- Swift 源码位于 `swift/`；原 Rust 代码与构建配置已移除，仓库只保留 Swift 原生实现。
+- **架构变更：Swift 版仅支持 Apple Silicon（arm64）。** 不再构建或分发 Intel 版 Swift 应用，更新服务只识别 `SmartPDF-Pro-Swift-macOS-arm64.zip`，安装校验拒绝非 arm64 可执行文件。Swift 版不提供 Intel 构建。
 - 本地验证环境为 macOS + Command Line Tools 的 Swift Testing；`./swift/run_tests.sh` 在无 XCTest 的 CLT 环境自动加载测试宏插件，在完整 Xcode 环境使用 `swift test`。
 - 全量自动化：`SMARTPDF_WINDOW_TESTS=1 PRINT_WEB_TESTS=1 ./swift/run_tests.sh -j 3` 最新为 **296 项测试 / 52 个套件通过**（含真实 WKWebView 打印、预检、EPUB 离线规则实测）。
-- Swift 版 `.app` / zip 由 `./swift/build_app.sh release arm64` 生成：版本 `0.6.0`，仅含 arm64 Mach-O；`plutil` 与 `codesign --verify --strict` 通过；Swift 专用发布资产为 `SmartPDF-Pro-Swift-macOS-arm64.zip`。下文历史记录中的 Intel / 双架构条目已不再适用。
+- Swift 版 `.app` / zip 由 `./swift/build_app.sh release arm64` 生成：版本 `0.6.1`，仅含 arm64 Mach-O；`plutil` 与 `codesign --verify --strict` 通过；Swift 专用发布资产为 `SmartPDF-Pro-Swift-macOS-arm64.zip`。下文历史记录中的 Intel / 双架构条目已不再适用。
 - 真实窗口烟测（arm64）：主窗口、默认后台阅读 `demo.pdf`、全文搜索高亮与跳页、书签侧栏、OFD 保真报告跳转、EPUB 阅读、打印预检测量与缩略预览/打印预览均已实际核对；详细记录见 `QA_CHECKLIST.md`。
 - 独立只读复测（全新上下文）曾给出限定范围 `PASS`；随后独立复核给出 `REVISE`，指出 OFD 对裁剪/渐变/签章等静默漏报、GRAY/颜色 Alpha 与勾边线宽偏差、文档残留过期状态及最终窗口证据不同步。本轮已完成对应整改并等待最新独立复审判定。
 - 历史 CI 记录：早期曾推送 master、运行 `swift-build.yml` 并通过构建；**仍未创建 `swift-v*` 标签、未发布 GitHub Release、未真实替换 `/Applications` 中的已安装应用**。真实发布/原地升级需用户明确决定。
@@ -60,7 +60,7 @@ SmartPDF Pro 已从 Rust/egui 主线切换为 SwiftUI + AppKit 实现。Swift �
 3. **UI 与状态分离**：SwiftUI 视图读取 `DocumentStore` / `DocumentTab`，状态集中在 `ObservableObject`。
 4. **所有 PDF 变更走快照式撤销**：批注/撤销重做走 `DocumentTab.mutate`；页面旋转/删除/移动/合并/提取/裁剪走原始字节级 `mutateRaw`，保持对象级保真并进入同一撤销栈。
 5. **安全边界明确**：更新只从 `swift-v*` 正式发布列车选版，校验大小、SHA-256 和发布者签名；显式 `URLSessionDownloadTask` 上报进度/中途限流/重定向白名单；原子交换、首帧确认与失败回滚、事务日志恢复均已实现。
-6. **Rust 版作为行为参考**：遇到“原版怎么做”的问题，优先查 `src/` 与 `README.md` 的原 Rust 行为描述。
+6. **纯 Swift 原生实现**：仓库只保留 `swift/` 源码与必要资源；原 Rust 实现已移除，不再作为构建目标或回退方案。
 
 ---
 
@@ -72,16 +72,16 @@ SmartPDF Pro 已从 Rust/egui 主线切换为 SwiftUI + AppKit 实现。Swift �
 repo/
 ├── README.md
 ├── SWIFT_REWRITE.md              # 本文档
-├── Cargo.toml                    # 原 Rust 版配置，保留作参考
-├── src/                          # 原 Rust 源码，保留作参考
-├── packaging/                    # 原 Rust 打包与签名资源
-├── .github/workflows/
-│   ├── build-macos.yml           # Rust 版 CI 与 Release
-│   └── swift-build.yml           # Swift 版构建验证 CI
+├── LICENSE / NO-CLAUDE.md
+├── QA_CHECKLIST.md
+├── assets/                       # 图标源图
+├── samples/                      # Swift 测试样本
+├── dist/swift/                   # 本地构建产物（未跟踪）
 └── swift/
     ├── Package.swift
     ├── Info.plist
     ├── build_app.sh
+    ├── run_tests.sh
     ├── Sources/SmartPDFPro/
     └── Tests/SmartPDFProTests/
 ```
@@ -93,7 +93,7 @@ repo/
 | `Package.swift` | SwiftPM 包定义，macOS 13+，可执行目标 + 测试目标 | 已验证 |
 | `Info.plist` | bundle id、版本、文档类型、UTI 声明 | 已验证；OFD 声明为 Owner 并已原生解析渲染 |
 | `build_app.sh` | 构建、图标必需性校验、组装 `.app`、ad-hoc 签名、Swift 专用 zip | 已验证；资产名 `SmartPDF-Pro-Swift-macOS-<arch>.zip` |
-| `Sources/SmartPDFPro/Resources/VERSION` | 产品版本单一来源 0.6.0 | 构建与 CI 校验一致 |
+| `Sources/SmartPDFPro/Resources/VERSION` | 产品版本单一来源 0.6.1 | 构建与 CI 校验一致 |
 | `SmartPDFProApp.swift` / `AppDelegate.swift` | SwiftUI 入口、DocumentStore、命令行/Finder 打开、首帧确认 arm、退出保护、自动检查 | 已实现 |
 | `AppCommands.swift` | 菜单命令与快捷键（查找、书签、打印预检、精确交互等） | 已实现 |
 | `Models/DocumentModels.swift` | 文档类型、标签、撤销栈、`mutate`/`mutateRaw`、搜索/书签/保真状态 | 已实现并有测试 |
@@ -683,16 +683,16 @@ repo/
 
 当前：
 
-- 产品版本：`0.6.0`
+- 产品版本：`0.6.1`
 - `Package.swift` tools：`5.9`
 - CI 实际 Swift：`6.1.2`
-- `UpdateService` 默认值：`0.6.0`
-- `Info.plist`：`0.6.0`
+- `UpdateService` 默认值：`0.6.1`
+- `Info.plist`：`0.6.1`
 - Rust `Cargo.toml`：`0.5.3`
 
 建议：
 
-1. 明确 `0.6.0` 是产品版本，不是 Swift 工具链版本。
+1. 明确 `0.6.1` 是产品版本，不是 Swift 工具链版本。
 2. 用单一配置文件或构建脚本生成 `Info.plist` 版本和 Swift 常量。
 3. CI 增加版本一致性断言。
 4. README 区分产品版本和工具链版本。
@@ -829,7 +829,7 @@ macOS Release 全部本地构建，GitHub Actions 不再自动构建或发布 ma
 
 ### 9.2 发布前建议流程
 
-1. 确认 `VERSION` 与 Info.plist 一致（当前 0.6.0），更新变更记录。
+1. 确认 `VERSION` 与 Info.plist 一致（当前 0.6.1），更新变更记录。
 2. Apple Silicon 实机执行 `PRINT_WEB_TESTS=1 ./swift/run_tests.sh -j 3` 和 `./swift/build_app.sh release arm64`。
 3. 用最终 `.app` 做 `QA_CHECKLIST.md` 的界面烟测。
 4. 由维护者在本地使用与 `Resources/update-signers` 配对的 `SMARTPDF_UPDATE_KEY` 对最终 ZIP 签名并验证（禁止将私钥提交、上传或写入工作流）；没有签名时仅作为手动下载包上传。

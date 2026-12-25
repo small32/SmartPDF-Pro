@@ -74,7 +74,8 @@ enum OFDParser {
                 titles.append(body.title ?? "")
                 continue
             }
-            let parsed = try parseDocumentBody(docRoot: loc, packageRoot: packageRoot, warnings: &warnings)
+            let parsed = try parseDocumentBody(docRoot: loc, packageRoot: packageRoot,
+                                               pageOffset: pages.count, warnings: &warnings)
             titles.append(body.title ?? "")
             pages.append(contentsOf: parsed)
         }
@@ -84,7 +85,7 @@ enum OFDParser {
 
     // MARK: Document.xml
 
-    private static func parseDocumentBody(docRoot: URL, packageRoot: URL,
+    private static func parseDocumentBody(docRoot: URL, packageRoot: URL, pageOffset: Int,
                                           warnings: inout [String]) throws -> [OFDParsedPage] {
         let base = docRoot.deletingLastPathComponent()
         let document = try readXML(docRoot, warnings: &warnings)
@@ -131,7 +132,7 @@ enum OFDParser {
                 addWarning(&warnings, "页「\(attr(pageRef, "ID") ?? "?")」内容文件缺失或无法读取，已跳过。")
                 continue
             }
-            let pageNumber = pages.count + 1
+            let pageNumber = pageOffset + pages.count + 1
             let page = parsePageObject(pageObject, pageNumber: pageNumber, warnings: &warnings)
 
             // 页级资源在文档资源之上合并。
@@ -155,7 +156,7 @@ enum OFDParser {
                     addWarning(&warnings, "模板 \(ref.templateID) 的内容文件缺失，已跳过。")
                     continue
                 }
-                let tpl = parsePageObject(tplNode, pageNumber: pages.count + 1, warnings: &warnings)
+                let tpl = parsePageObject(tplNode, pageNumber: pageNumber, warnings: &warnings)
                 let zOrder = ref.zOrder ?? def.zOrder
                 if zOrder?.lowercased() == "foreground" { fg.append(tpl) } else { bg.append(tpl) }
             }
@@ -291,8 +292,8 @@ enum OFDParser {
             at: packageRoot, includingPropertiesForKeys: [.isRegularFileKey],
             options: [.skipsHiddenFiles]
         ) else { return }
-        var signFile: String?
-        var annotFile: String?
+        var signCandidates: [String] = []
+        var annotCandidates: [String] = []
         let rootPath = packageRoot.standardizedFileURL.path
         for case let url as URL in enumerator {
             let values = try? url.resourceValues(forKeys: [.isRegularFileKey])
@@ -301,14 +302,23 @@ enum OFDParser {
             let relative = path.hasPrefix(rootPath + "/") ? String(path.dropFirst(rootPath.count + 1)) : url.lastPathComponent
             let components = relative.lowercased().split(separator: "/").map(String.init)
             guard let file = components.last else { continue }
-            if signFile == nil, components.contains(where: { $0.contains("sign") || $0.contains("seal") })
+            // 按规范 Signs 目录与签名清单/签名后缀识别签章，兼容嵌套 Signs 组件；
+            // 不按任意文件名子串猜测，避免 design.png 等普通资源误报签章。
+            if components.contains("signs") || file == "signatures.xml"
                 || file.hasSuffix(".sig") || file.hasSuffix(".p7s") {
-                signFile = relative
+                signCandidates.append(relative)
             }
-            if annotFile == nil, components.contains(where: { $0.contains("annot") }) {
-                annotFile = relative
+            if components.contains(where: { $0.contains("annot") }) {
+                annotCandidates.append(relative)
             }
         }
+        let signFile = signCandidates.sorted {
+            let lhs = $0.lowercased(), rhs = $1.lowercased()
+            let lhsManifest = lhs == "signatures.xml" || lhs.hasSuffix("/signatures.xml")
+            let rhsManifest = rhs == "signatures.xml" || rhs.hasSuffix("/signatures.xml")
+            return lhsManifest != rhsManifest ? lhsManifest : $0 < $1
+        }.first
+        let annotFile = annotCandidates.sorted().first
         if let signFile {
             addWarning(&warnings, "OFD 包包含电子签章/签名数据（\(signFile)），当前版本未验证签名有效性或签章外观，已忽略签章处理。")
         }

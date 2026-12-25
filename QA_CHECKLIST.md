@@ -20,7 +20,7 @@
 | `file .../Contents/MacOS/SmartPDFPro` / `lipo -archs` | 仅 arm64 Mach-O |
 | zip 结构检查 | 仅 `SmartPDF-Pro-Swift-macOS-arm64.zip`，含 `Contents/Info.plist` 与 `AppIcon.icns` |
 
-> **架构变更（2026-12-24）**：按用户要求去除 Swift 版 Intel 支持，以下仅保留 arm64 构建、更新与发布；Rust 版源码、构建和发布配置原样保留作参考。早期记录中的双架构/Intel 条目为历史证据，不再代表当前交付。
+> **架构变更（2026-12-24）**：按用户要求去除 Swift 版 Intel 支持，以下仅保留 arm64 构建、更新与发布；Rust 版源码、构建和发布配置已移除，仓库仅保留 Swift 原生实现。早期记录中的双架构/Intel 条目为历史证据，不再代表当前交付。
 
 第四轮独立复核后的整改回归（2026-12-24）：
 

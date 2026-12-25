@@ -250,4 +250,51 @@ struct OFDFidelityReportTests {
             #expect(tab.fidelityIssues.contains { $0.category == "资源" } && tab.notice?.contains("保真报告") == true)
         }
     }
+
+    private static func minimalPackage(with extra: [(String, String)]) throws -> URL {
+        let header = "<ofd:OFD xmlns:ofd=\"http://www.ofdspec.org/2016\" Version=\"1.0\" DocType=\"OFD\"><ofd:DocBody><ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot></ofd:DocBody></ofd:OFD>"
+        let doc = "<ofd:Document xmlns:ofd=\"http://www.ofdspec.org/2016\"><ofd:CommonData><ofd:PageArea><ofd:PhysicalBox>0 0 210 297</ofd:PhysicalBox></ofd:PageArea></ofd:CommonData><ofd:Pages><ofd:Page ID=\"1\" BaseLoc=\"Pages/Page_0/Content.xml\"/></ofd:Pages></ofd:Document>"
+        let page = "<ofd:Page xmlns:ofd=\"http://www.ofdspec.org/2016\"><ofd:Content><ofd:Layer Type=\"Body\"/></ofd:Content></ofd:Page>"
+        return try Self.makeZip([
+            ("OFD.xml", header), ("Doc_0/Document.xml", doc),
+            ("Doc_0/Pages/Page_0/Content.xml", page),
+        ] + extra)
+    }
+
+    @Test @MainActor func ordinaryFilenamesWithSignSubstringAreNotReportedAsSignatures() throws {
+        let url = try Self.minimalPackage(with: [
+            ("Doc_0/media/design.png", "ignored"),
+            ("Doc_0/media/assignment.txt", "ignored"),
+            ("Doc_0/notes/design-annot.txt", "ignored"),
+            ("Doc_0/SealOfApproval.txt", "ignored"),
+        ])
+        defer { try? FileManager.default.removeItem(at: url) }
+        let (raw, issues) = try Self.report(for: url)
+        #expect(!raw.contains("电子签章/签名数据"), "raw=\(raw)")
+        #expect(!issues.contains { $0.category == "签名/签章" }, "raw=\(raw)")
+        #expect(issues.contains { $0.pageIndex == nil && $0.category == "注释/批注" && $0.message.contains("design-annot.txt") },
+                "原批注检测范围不应缩窄：raw=\(raw)")
+    }
+
+    @Test @MainActor func canonicalAndNestedSignsDirectoriesAreReported() throws {
+        let url = try Self.minimalPackage(with: [
+            ("Signs/Sign_1/Signature.xml", "<ofd:Signature/>"),
+            ("Signs/Signatures.xml", "<ofd:Signatures/>"),
+        ])
+        defer { try? FileManager.default.removeItem(at: url) }
+        let (raw, issues) = try Self.report(for: url)
+        let signIssues = issues.filter { $0.pageIndex == nil && $0.category == "签名/签章" }
+        #expect(signIssues.count == 1, "raw=\(raw)")
+        #expect(signIssues.first?.message.contains("Signs/Signatures.xml") == true, "raw=\(raw)")
+
+        let nested = try Self.minimalPackage(with: [
+            ("Doc_0/Signs/Sign_1/Signature.xml", "<ofd:Signature/>"),
+        ])
+        defer { try? FileManager.default.removeItem(at: nested) }
+        let (nestedRaw, nestedIssues) = try Self.report(for: nested)
+        #expect(nestedIssues.contains {
+            $0.pageIndex == nil && $0.category == "签名/签章"
+                && $0.message.contains("Doc_0/Signs/Sign_1/Signature.xml")
+        }, "raw=\(nestedRaw)")
+    }
 }

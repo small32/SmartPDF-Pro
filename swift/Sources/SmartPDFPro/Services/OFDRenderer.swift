@@ -54,18 +54,24 @@ enum OFDRenderer {
             throw OFDError.corrupt("无法创建 PDF 绘图上下文")
         }
         var sizes: [CGSize] = []
+        let maxPageSide: CGFloat = 14_000
         for page in document.pages {
             let s = mmToPt
             let area = page.area
-            // PDF 页面尺寸上限 14400pt（200 英寸），超大页面按比例截断。
-            let width = min(area.width * s, 14_000)
-            let height = min(area.height * s, 14_000)
+            // PDF 页面尺寸上限 14400pt（200 英寸），超大页面以同一比例缩放画布与坐标变换。
+            let fit = min(1, maxPageSide / max(area.width * s, area.height * s))
+            let pageScale = s * fit
+            let width = area.width * pageScale
+            let height = area.height * pageScale
             mediaBox = CGRect(x: 0, y: 0, width: width, height: height)
             ctx.beginPage(mediaBox: &mediaBox)
             // OFD 页面对象坐标（毫米，y 向下）→ PDF 点（y 向上）：缩放并翻转。
-            let pageMatrix = CGAffineTransform(a: s, b: 0, c: 0, d: -s,
-                                               tx: -area.x * s, ty: (area.y + area.height) * s)
+            let pageMatrix = CGAffineTransform(a: pageScale, b: 0, c: 0, d: -pageScale,
+                                               tx: -area.x * pageScale, ty: (area.y + area.height) * pageScale)
             let renderer = OFDPageRenderer(ctx: ctx, pageMatrix: pageMatrix, resources: page.resources)
+            if fit < 1 {
+                renderer.warnings.append("页面尺寸超过输出上限，已按 \(String(format: "%.3f", fit)) 倍等比缩放。")
+            }
             for template in page.backgroundTemplates { renderer.render(template) }
             renderer.render(page.page)
             for template in page.foregroundTemplates { renderer.render(template) }
@@ -106,6 +112,39 @@ enum OFDRenderer {
             ))
         }
         return result
+    }
+}
+
+/// 图像解码预算：所有尺寸先有界化再转整数，避免极大缩放矩阵溢出或未知元数据回退超出像素上限。
+struct OFDImageSamplingBudget {
+    static let maxSourcePixels = 16_000_000
+    static let maxSide = 8192
+    static let sampleScale: CGFloat = 2.0
+
+    static func plan(widthPt: CGFloat, heightPt: CGFloat,
+                     sourceWidth: Int?, sourceHeight: Int?) -> (directDecode: Bool, maxPixelSize: Int) {
+        func boundedSide(_ pt: CGFloat) -> Double {
+            let scaled = pt * sampleScale
+            guard scaled.isFinite else { return Double(maxSide) }
+            return min(max(scaled, 1), Double(maxSide))
+        }
+        let neededWidth = boundedSide(widthPt)
+        let neededHeight = boundedSide(heightPt)
+        let pixelCap = min(Double(maxSourcePixels), neededWidth * neededHeight,
+                           Double(maxSide) * Double(maxSide))
+        let sourcePixels = sourceWidth.flatMap { w in sourceHeight.map { Double(w) * Double($0) } }
+        let directDecode = sourceWidth.map { $0 > 0 && $0 <= maxSide } == true
+            && sourceHeight.map { $0 > 0 && $0 <= maxSide } == true
+            && sourcePixels.map { $0 <= pixelCap } == true
+        let ceiling = min(floor(sqrt(pixelCap)), Double(maxSide))
+        let maxPixelSize: Int
+        if let sourceWidth, let sourceHeight, let sourcePixels, sourcePixels > 0 {
+            let ratio = sqrt(pixelCap / sourcePixels)
+            maxPixelSize = max(1, Int(min(ceiling, floor(Double(max(sourceWidth, sourceHeight)) * ratio))))
+        } else {
+            maxPixelSize = max(1, Int(ceiling))
+        }
+        return (directDecode, maxPixelSize)
     }
 }
 
@@ -1291,8 +1330,7 @@ private final class OFDPageRenderer {
     private func drawImage(_ obj: OFDImageObject) {
         guard let url = resources.media[obj.resourceID],
               let data = try? Data(contentsOf: url),
-              let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else {
             warn("图像 \(obj.resourceID) 加载失败或格式不支持，已跳过。")
             return
         }
@@ -1302,14 +1340,19 @@ private final class OFDPageRenderer {
             return
         }
         var matrix: CGAffineTransform
-        if let ctm = obj.ctm, ctm.count == 6 {
+        if let ctm = obj.ctm, ctm.count == 6, ctm.allSatisfy(\.isFinite) {
             matrix = CGAffineTransform(a: ctm[0], b: ctm[1], c: ctm[2], d: ctm[3], tx: ctm[4], ty: ctm[5])
         } else {
             matrix = CGAffineTransform(scaleX: CGFloat(max(obj.boundary.width, 0.0001)),
                                        y: CGFloat(max(obj.boundary.height, 0.0001)))
         }
         matrix = matrix.concatenating(CGAffineTransform(translationX: obj.boundary.x, y: obj.boundary.y))
-            .concatenating(pageMatrix)
+        for parent in compositeTransformStack.reversed() { matrix = matrix.concatenating(parent) }
+        matrix = matrix.concatenating(pageMatrix)
+        guard isFinite(matrix), let image = decodedImage(source, resourceID: obj.resourceID, matrix: matrix) else {
+            ctx.restoreGState()
+            return
+        }
         ctx.concatenate(matrix)
         ctx.setAlpha(CGFloat(alphaFactor(obj.alpha)))
         // OFD 坐标系 y 向下，而 CG 绘制在翻转 CTM 下会上下颠倒；
@@ -1318,6 +1361,43 @@ private final class OFDPageRenderer {
         ctx.scaleBy(x: 1, y: -1)
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
         ctx.restoreGState()
+    }
+
+    /// 按图像元数据与页面输出分辨率限制解码像素，避免小体积高像素图像造成内存峰值。
+    private func decodedImage(_ source: CGImageSource, resourceID: String,
+                              matrix: CGAffineTransform) -> CGImage? {
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let sourceWidth = (properties?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue
+        let sourceHeight = (properties?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue
+        let origin = CGPoint.zero.applying(matrix)
+        let unitX = CGPoint(x: 1, y: 0).applying(matrix)
+        let unitY = CGPoint(x: 0, y: 1).applying(matrix)
+        let widthPt = hypot(unitX.x - origin.x, unitX.y - origin.y)
+        let heightPt = hypot(unitY.x - origin.x, unitY.y - origin.y)
+        let budget = OFDImageSamplingBudget.plan(widthPt: widthPt, heightPt: heightPt,
+                                                 sourceWidth: sourceWidth, sourceHeight: sourceHeight)
+        if budget.directDecode {
+            guard let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                warn("图像 \(resourceID) 加载失败或格式不支持，已跳过。")
+                return nil
+            }
+            return image
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: budget.maxPixelSize,
+            kCGImageSourceCreateThumbnailWithTransform: false,
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            warn("图像 \(resourceID) 加载失败或格式不支持，已跳过。")
+            return nil
+        }
+        if let sourceWidth, let sourceHeight {
+            warn("图像 \(resourceID) 原始像素 \(sourceWidth)×\(sourceHeight) 超过输出采样预算，已降采样至 \(image.width)×\(image.height) 绘制。")
+        } else {
+            warn("图像 \(resourceID) 缺少像素元数据，已按输出采样预算降采样至 \(image.width)×\(image.height) 绘制。")
+        }
+        return image
     }
 
     // MARK: 颜色与绘制参数

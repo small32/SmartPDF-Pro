@@ -61,11 +61,8 @@ private struct NSTableViewOutlineView: NSViewRepresentable {
         context.coordinator.tab = tab
         guard let table = scrollView.documentView as? NSOutlineView else { return }
         // 仅在书签树或高亮项变化时重载，避免随页码滚动反复重建。
-        let signature = Self.signature(of: tab.bookmarks)
-        if signature != context.coordinator.signature {
-            context.coordinator.signature = signature
-            table.reloadData()
-            context.coordinator.expandAll(table)
+        if Coordinator.signature(for: tab.bookmarks) != context.coordinator.signature {
+            context.coordinator.reload()
         }
         let active = tab.activeBookmarkID
         if active != context.coordinator.selectedID {
@@ -80,10 +77,6 @@ private struct NSTableViewOutlineView: NSViewRepresentable {
         }
     }
 
-    private static func signature(of bookmarks: [PDFBookmark]) -> [String] {
-        PDFOutlineBuilder.flatten(bookmarks).map { "\($0.id)|\($0.pageIndex ?? -1)|\($0.title)" }
-    }
-
     final class Coordinator: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate {
         weak var tab: DocumentTab?
         weak var table: NSOutlineView?
@@ -96,13 +89,19 @@ private struct NSTableViewOutlineView: NSViewRepresentable {
         func reload() {
             itemsByID.removeAll()
             signature = Self.signature(for: tab?.bookmarks ?? [])
-            table?.reloadData()
+            guard let table else { return }
+            table.reloadData()
             expandAll(table)
         }
 
         func expandAll(_ table: NSOutlineView?) {
             guard let table else { return }
-            for item in itemsByID.values { table.expandItem(item) }
+            func expand(_ bookmark: PDFBookmark) {
+                let wrapper = wrapperOrCreate(bookmark)
+                if bookmark.hasChildren { table.expandItem(wrapper) }
+                for child in bookmark.children { expand(child) }
+            }
+            for bookmark in tab?.bookmarks ?? [] { expand(bookmark) }
         }
 
         func item(forID id: String) -> BookmarkWrapper? { itemsByID[id] }

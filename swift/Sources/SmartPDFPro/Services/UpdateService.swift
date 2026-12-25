@@ -119,13 +119,19 @@ final class UpdateService: ObservableObject {
     private var installPanel: InstallProgressDialog?
     private var downloadGeneration = 0
 
+    /// 检查、下载、安装三个更新事务互斥，避免检查使已暂存包失效时与安装读取竞争。
+    var isUpdateBusy: Bool { isChecking || isDownloading || isInstalling }
+
     // 测试注入点：默认走真实网络/校验；仅在单元测试中替换以覆盖成功、失败、取消状态。
+    var releaseFetcher: (() async throws -> [UpdateRelease])?
     var signatureFetcher: ((URL, Int) async throws -> Data)?
     var archiveFetcher: ((UpdateAsset, Int) async throws -> URL)?
     var archiveVerifier: ((URL, Data, InstallableUpdate) async throws -> Void)?
     var archiveStager: ((URL) throws -> URL)?
     /// 仅供传输层端到端测试指向本地 HTTP 服务；生产默认只允许 https://github.com 初始地址。
     var archiveStartValidator: (URL) -> Bool = ArchiveDownloadDelegate.isAllowedStartURL
+    /// 仅供传输层端到端测试验证逐跳重定向策略；生产默认只允许 GitHub 所属 HTTPS 域。
+    var redirectValidator: (URL?) -> Bool = ArchiveDownloadDelegate.allowedUpdateRedirect
     /// 仅供测试注入自定义 URLSessionConfiguration（例如本地服务器/协议桩）；生产使用 ephemeral 配置。
     var downloadConfigurationFactory: () -> URLSessionConfiguration = {
         let configuration = URLSessionConfiguration.ephemeral
@@ -135,7 +141,7 @@ final class UpdateService: ObservableObject {
     }
 
     func check(automatic: Bool = false) async {
-        guard !isChecking, !isDownloading, !isInstalling else { return }
+        guard !isUpdateBusy else { return }
         guard let currentVersion = AppVersion.current else {
             errorMessage = "无法读取当前版本号，请重新安装应用。"
             return
@@ -145,11 +151,16 @@ final class UpdateService: ObservableObject {
         infoMessage = nil
         defer { isChecking = false }
         do {
-            let (data, response) = try await URLSession.shared.data(from: endpoint)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                throw URLError(.badServerResponse)
+            let releases: [UpdateRelease]
+            if let releaseFetcher {
+                releases = try await releaseFetcher()
+            } else {
+                let (data, response) = try await URLSession.shared.data(from: endpoint)
+                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                    throw URLError(.badServerResponse)
+                }
+                releases = try JSONDecoder().decode([UpdateRelease].self, from: data)
             }
-            let releases = try JSONDecoder().decode([UpdateRelease].self, from: data)
             guard let decoded = Self.selectSwiftRelease(from: releases) else {
                 release = nil
                 isUpdateAvailable = false
@@ -255,7 +266,7 @@ final class UpdateService: ObservableObject {
     }
 
     func startInstall() {
-        guard let staged = stagedPackage, !isInstalling, !isDownloading else { return }
+        guard let staged = stagedPackage, !isUpdateBusy else { return }
         guard preferences.allowsOnlineInstall else {
             errorMessage = "设置中已关闭在线安装，无法安装更新。"
             return
@@ -340,41 +351,58 @@ final class UpdateService: ObservableObject {
 
     // MARK: - 下载与校验
 
-    private func fetchSmall(_ url: URL, limit: Int) async throws -> Data {
-        guard url.scheme?.lowercased() == "https", url.host == "github.com" else {
-            throw UpdateDownloadError.badResponse
-        }
-        let (data, response) = try await URLSession.shared.data(from: url)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-              data.count > 0, data.count <= limit else {
-            throw UpdateDownloadError.badResponse
-        }
-        return data
-    }
-
-    /// 生产下载：使用显式 URLSessionDownloadTask，确保会话级 delegate 的进度、超限取消、
-    /// 重定向策略与完成回调真实送达（async `download(from:)` 会创建任务级 delegate 覆盖会话代理）。
-    func downloadArchive(_ asset: UpdateAsset, limit: Int) async throws -> URL {
-        guard archiveStartValidator(asset.browserDownloadURL) else {
-            throw UpdateDownloadError.badResponse
-        }
+    /// 签名文件与安装包共用受限传输：逐跳重定向策略与接收过程中的字节上限由同一代理执行。
+    private func downloadBounded(
+        _ url: URL,
+        limit: Int64,
+        expectedSize: Int64?,
+        progress: ((Int64, Int64?) -> Void)? = nil
+    ) async throws -> URL {
+        guard archiveStartValidator(url) else { throw UpdateDownloadError.badResponse }
         let configuration = downloadConfigurationFactory()
         configuration.timeoutIntervalForRequest = min(configuration.timeoutIntervalForRequest, 60)
         configuration.timeoutIntervalForResource = min(configuration.timeoutIntervalForResource, 900)
-        let generation = downloadGeneration
         let delegate = ArchiveDownloadDelegate()
-        delegate.limit = min(asset.size, Int64(limit))
-        delegate.onProgress = { [weak self] written, expected in
-            let total = expected ?? asset.size
-            Task { @MainActor in
-                guard let self, self.isDownloading, self.downloadGeneration == generation, !Task.isCancelled else { return }
-                self.downloadProgress = total > 0 ? min(Double(written) / Double(total), 1.0) : nil
+        delegate.limit = limit
+        delegate.redirectPolicy = redirectValidator
+        // 合并主线程更新：始终读取最新已接收字节，避免主队列拥塞时堆积过期进度任务。
+        let progressGate = NSLock()
+        var progressScheduled = false
+        var progressTask: Task<Void, Never>?
+        if let progress {
+            delegate.onProgress = { [weak delegate] _, _ in
+                guard let delegate else { return }
+                let shouldSchedule = progressGate.withLock {
+                    guard !progressScheduled else { return false }
+                    progressScheduled = true
+                    return true
+                }
+                guard shouldSchedule else { return }
+                let task = Task { @MainActor in
+                    while true {
+                        let snapshot = delegate.progressSnapshot
+                        progress(snapshot.written, snapshot.expected)
+                        let isLatest = progressGate.withLock {
+                            let latest = delegate.progressSnapshot
+                            guard latest.written == snapshot.written && latest.expected == snapshot.expected else { return false }
+                            progressScheduled = false
+                            return true
+                        }
+                        if isLatest { return }
+                    }
+                }
+                progressGate.withLock { progressTask = task }
             }
         }
         delegate.onLimitExceeded = { [weak delegate] in delegate?.markLimitExceeded() }
+        // 显式 URLSessionDownloadTask 保证会话级 delegate 的进度、超限取消、重定向与完成回调真实送达。
         let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
-        let location = try await delegate.download(asset.browserDownloadURL, session: session)
+        let location = try await delegate.download(url, session: session)
+        // 主线程拥塞时也必须先把已接收字节的进度发布出去，再进入事务收尾清理。
+        if let pending = progressGate.withLock({ progressTask }) {
+            await pending.value
+        }
         guard !delegate.exceededLimit else {
             try? FileManager.default.removeItem(at: location)
             throw UpdateDownloadError.sizeMismatch
@@ -384,11 +412,37 @@ final class UpdateService: ObservableObject {
             throw UpdateDownloadError.badResponse
         }
         let size = (try? FileManager.default.attributesOfItem(atPath: location.path)[.size] as? Int) ?? 0
-        guard size > 0, Int64(size) <= limit, Int64(size) == asset.size else {
+        guard size > 0, Int64(size) <= limit, expectedSize == nil || Int64(size) == expectedSize else {
             try? FileManager.default.removeItem(at: location)
             throw UpdateDownloadError.sizeMismatch
         }
         return location
+    }
+
+    private func fetchSmall(_ url: URL, limit: Int) async throws -> Data {
+        let location: URL
+        do {
+            location = try await downloadBounded(url, limit: Int64(limit), expectedSize: nil)
+        } catch UpdateDownloadError.sizeMismatch {
+            throw UpdateDownloadError.badResponse
+        }
+        defer { try? FileManager.default.removeItem(at: location) }
+        return try Data(contentsOf: location)
+    }
+
+    func downloadArchive(_ asset: UpdateAsset, limit: Int) async throws -> URL {
+        let generation = downloadGeneration
+        return try await downloadBounded(
+            asset.browserDownloadURL,
+            limit: min(asset.size, Int64(limit)),
+            expectedSize: asset.size
+        ) { [weak self] written, expected in
+            let total = expected ?? asset.size
+            Task { @MainActor in
+                guard let self, self.isDownloading, self.downloadGeneration == generation, !Task.isCancelled else { return }
+                self.downloadProgress = total > 0 ? min(Double(written) / Double(total), 1.0) : nil
+            }
+        }
     }
 
     private func verifyArchive(_ archiveURL: URL, signature: Data, against update: InstallableUpdate) async throws {
@@ -577,6 +631,13 @@ final class ArchiveDownloadDelegate: NSObject, URLSessionDownloadDelegate, URLSe
     private var transferError: Error?
     private var cancelRequested = false
     private var _httpStatusCode: Int?
+    private var _lastWritten: Int64 = 0
+    private var _lastExpected: Int64?
+
+    var progressSnapshot: (written: Int64, expected: Int64?) {
+        lock.lock(); defer { lock.unlock() }
+        return (_lastWritten, _lastExpected)
+    }
 
     var exceededLimit: Bool {
         lock.lock(); defer { lock.unlock() }
@@ -639,11 +700,14 @@ final class ArchiveDownloadDelegate: NSObject, URLSessionDownloadDelegate, URLSe
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                     totalBytesExpectedToWrite: Int64) {
-        onProgress?(totalBytesWritten, totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : nil)
+        let expected = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : nil
         lock.lock()
+        _lastWritten = totalBytesWritten
+        _lastExpected = expected
         let over = totalBytesWritten > limit
         if over { _exceededLimit = true }
         lock.unlock()
+        onProgress?(totalBytesWritten, expected)
         if over {
             onLimitExceeded?()
             downloadTask.cancel()

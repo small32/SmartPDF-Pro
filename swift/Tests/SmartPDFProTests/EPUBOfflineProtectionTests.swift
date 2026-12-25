@@ -3,6 +3,23 @@ import Testing
 import WebKit
 @testable import SmartPDFPro
 
+private actor AsyncGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        if isOpen { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func open() {
+        isOpen = true
+        let pending = waiters
+        waiters.removeAll()
+        pending.forEach { $0.resume() }
+    }
+}
+
 @Suite("EPUB 解析前资源阻断", .serialized)
 @MainActor
 struct EPUBOfflineProtectionTests {
@@ -36,6 +53,52 @@ struct EPUBOfflineProtectionTests {
         coordinator.sync(to: 0)
         #expect(!coordinator.isOfflineProtected)
         #expect(coordinator.webView.url == nil)
+    }
+
+    @Test func rapidChapterSwitchDuringRuleInstallationLoadsLatestChapter() async throws {
+        let key = "epub-m6-\(UUID().uuidString)"
+        let book = try makeBook(files: [
+            "META-INF/container.xml": """
+            <container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>
+            """,
+            "OEBPS/content.opf": """
+            <package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>t</dc:title></metadata><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/><item id="c3" href="ch3.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/><itemref idref="c2"/><itemref idref="c3"/></spine></package>
+            """,
+            "OEBPS/ch1.xhtml": "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>第一章</p></body></html>",
+            "OEBPS/ch2.xhtml": "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>第二章</p></body></html>",
+            "OEBPS/ch3.xhtml": "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>第三章</p></body></html>"
+        ])
+        defer { try? FileManager.default.removeItem(at: book.rootURL) }
+
+        let store = try #require(WKContentRuleListStore.default())
+        let rules = try #require(try? await store.compileContentRuleList(
+            forIdentifier: "SmartPDFPro-EPUBM6-\(UUID().uuidString)",
+            encodedContentRuleList: EPUBOfflineRules.rulesJSON
+        ))
+        let coordinator = ChapterWebViewCoordinator(book: book, storageKey: key)
+        let started = AsyncGate()
+        let release = AsyncGate()
+        coordinator.compileOfflineRules = {
+            await started.open()
+            await release.wait()
+            return rules
+        }
+
+        // 模拟 makeNSView：规则安装前只登记初始章节。
+        coordinator.sync(to: 0)
+        #expect(EPUBReadingPosition.savedChapterIndex(key: key) == nil)
+
+        let installTask = Task { await coordinator.installOfflineProtection() }
+        await started.wait()
+        // 安装期间快速切章，安装完成后必须加载最新待处理章节。
+        coordinator.sync(to: 1)
+        coordinator.sync(to: 2)
+        await release.open()
+        await installTask.value
+
+        #expect(coordinator.isOfflineProtected)
+        #expect(!coordinator.isProtectionFailed)
+        #expect(EPUBReadingPosition.savedChapterIndex(key: key) == 2)
     }
 
     @Test(.disabled(if: !webTestsEnabled, "需要 PRINT_WEB_TESTS=1（真实 WebKit 实测）"))

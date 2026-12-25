@@ -401,23 +401,15 @@ final class DocumentTab: ObservableObject, Identifiable {
             errorMessage = "无法编辑加密或受保护的文档。"
             return false
         }
+        let previousPageIndex = currentPageIndex
         do {
             try block()
         } catch {
-            // 修改中途失败：恢复调用前快照、保留可读错误、不污染撤销栈。
-            pdfDocument = PDFDocument(data: before)
-            renderData = before
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            PageRenderer.shared.invalidate(documentID: id)
-            invalidate()
+            rollback(to: before, pageIndex: previousPageIndex, message: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
             return false
         }
         guard let after = pdfDocument?.dataRepresentation(), PDFDocument(data: after) != nil else {
-            pdfDocument = PDFDocument(data: before)
-            renderData = before
-            errorMessage = "无法保存本次修改，已恢复原文档。"
-            PageRenderer.shared.invalidate(documentID: id)
-            invalidate()
+            rollback(to: before, pageIndex: previousPageIndex, message: "无法保存本次修改，已恢复原文档。")
             return false
         }
         undoStack.append(before)
@@ -480,6 +472,13 @@ final class DocumentTab: ObservableObject, Identifiable {
         undoStack.append(current)
         pdfDocument = restored
         refreshDocument(after)
+    }
+
+    private func rollback(to data: Data, pageIndex: Int, message: String) {
+        pdfDocument = PDFDocument(data: data)
+        currentPageIndex = pageIndex
+        refreshDocument(data)
+        errorMessage = message
     }
 
     private func refreshDocument(_ data: Data) {

@@ -168,10 +168,13 @@ enum AnnotationWriter {
         on page: PDFPage
     ) -> PDFAnnotationInk? {
         let ink = PDFAnnotationInk(bounds: bounds, forType: .ink, withProperties: nil)
+        let origin = bounds.origin
         for stroke in strokes where isValidPoints(stroke) {
             let path = NSBezierPath()
-            path.move(to: stroke[0])
-            for point in stroke.dropFirst() { path.line(to: point) }
+            path.move(to: NSPoint(x: stroke[0].x - origin.x, y: stroke[0].y - origin.y))
+            for point in stroke.dropFirst() {
+                path.line(to: NSPoint(x: point.x - origin.x, y: point.y - origin.y))
+            }
             path.lineWidth = 2
             ink.add(path)
         }

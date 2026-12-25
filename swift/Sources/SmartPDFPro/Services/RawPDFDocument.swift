@@ -68,6 +68,7 @@ final class RawPDFSource {
     private var entries: [Int: XRefEntry] = [:]
     private var cache: [Int: RawPDFValue] = [:]
     private var objectStreamCache: [Int: [Int: RawPDFValue]] = [:]
+    private var activeObjects: Set<Int> = []
     private(set) var trailer: [String: RawPDFValue] = [:]
 
     init(data: Data) throws {
@@ -111,8 +112,17 @@ final class RawPDFSource {
         }
     }
 
+    static let maxObjectDepth = 64
+
     func object(_ number: Int) throws -> RawPDFValue {
         if let cached = cache[number] { return cached }
+        guard activeObjects.insert(number).inserted else {
+            throw RawPDFError.malformed("对象 \(number) 存在循环依赖")
+        }
+        defer { activeObjects.remove(number) }
+        guard activeObjects.count <= Self.maxObjectDepth else {
+            throw RawPDFError.malformed("对象解析深度超过上限")
+        }
         guard let entry = entries[number] else { throw RawPDFError.malformed("缺少对象 \(number)") }
         let value: RawPDFValue
         switch entry {
@@ -410,16 +420,28 @@ final class RawPDFSource {
                 else if let array = try resolvedArray(dict["DecodeParms"]), index < array.count {
                     parameters = try dictionary(array[index])
                 }
-                if let parameters, let predictor = parameters["Predictor"]?.integerValue, predictor >= 10 {
-                    let columns = parameters["Columns"]?.integerValue ?? 1
-                    let colors = parameters["Colors"]?.integerValue ?? 1
-                    let bits = parameters["BitsPerComponent"]?.integerValue ?? 8
-                    // 参数越界会让 rowBytes = columns * bytesPerPixel 溢出崩溃。
-                    guard columns > 0, columns <= 65_535, colors > 0, colors <= 4, bits > 0, bits <= 32 else {
-                        throw RawPDFError.unsupported("PNG 预测器参数越界")
+                if let parameters, let predictor = try resolvedInteger(parameters["Predictor"]) {
+                    let columns = try resolvedInteger(parameters["Columns"]) ?? 1
+                    let colors = try resolvedInteger(parameters["Colors"]) ?? 1
+                    let bits = try resolvedInteger(parameters["BitsPerComponent"]) ?? 8
+                    switch predictor {
+                    case 1:
+                        break
+                    case 2:
+                        guard columns > 0, columns <= 65_535, colors > 0, colors <= 4, bits == 8 else {
+                            throw RawPDFError.unsupported("TIFF 预测器参数不支持")
+                        }
+                        result = try Self.removeTIFFPredictor(result, columns: columns, colors: colors)
+                    case 10...15:
+                        // 参数越界会让 rowBytes = columns * bytesPerPixel 溢出崩溃。
+                        guard columns > 0, columns <= 65_535, colors > 0, colors <= 4, bits > 0, bits <= 32 else {
+                            throw RawPDFError.unsupported("PNG 预测器参数越界")
+                        }
+                        let bpp = max(1, (colors * bits + 7) / 8)
+                        result = try Self.removePNGPredictor(result, columns: columns, bytesPerPixel: bpp)
+                    default:
+                        throw RawPDFError.unsupported("流预测器 \(predictor) 不支持")
                     }
-                    let bpp = max(1, (colors * bits + 7) / 8)
-                    result = try Self.removePNGPredictor(result, columns: columns, bytesPerPixel: bpp)
                 }
             case "ASCIIHexDecode", "AHx":
                 result = Self.decodeASCIIHex(result)
@@ -428,6 +450,12 @@ final class RawPDFSource {
             }
         }
         return result
+    }
+
+    private func resolvedInteger(_ value: RawPDFValue?) throws -> Int? {
+        guard let value else { return nil }
+        if case .reference(let id) = value { return try object(id).integerValue }
+        return value.integerValue
     }
 
     private func resolvedArray(_ value: RawPDFValue?) throws -> [RawPDFValue]? {
@@ -535,6 +563,29 @@ final class RawPDFSource {
             }
             output.append(contentsOf: current)
             previous = current
+        }
+        return Data(output)
+    }
+
+    private static func removeTIFFPredictor(_ data: Data, columns: Int, colors: Int) throws -> Data {
+        guard columns > 0, colors > 0 else { throw RawPDFError.unsupported("TIFF 预测器参数无效") }
+        let rowBytes = columns * colors
+        let bytes = [UInt8](data)
+        guard bytes.count % rowBytes == 0 else {
+            throw RawPDFError.unsupported("TIFF 预测行长度不匹配")
+        }
+        var output = [UInt8](repeating: 0, count: bytes.count)
+        for rowStart in Swift.stride(from: 0, to: bytes.count, by: rowBytes) {
+            // 水平差分按颜色分量独立进行：同类分量跨 colors 字节累加。
+            for component in 0..<colors {
+                var previous: UInt8 = 0
+                for sample in 0..<columns {
+                    let index = rowStart + sample * colors + component
+                    let value = bytes[index] &+ previous
+                    output[index] = value
+                    previous = value
+                }
+            }
         }
         return Data(output)
     }
@@ -947,13 +998,13 @@ final class RawPDFAssembler {
             if let mutator = pageMutators[ObjectIdentifier(source)]?[page.objectNumber] {
                 try mutator(&rawDict)
             }
-            // 过滤指向未包含页面的显式 GoTo 链接（提取/删除）。
+            // 解引用 /Annots 并过滤指向未保留页面的目的地（含间接批注数组与间接目标数组）。
             if let selected = selectedPages[ObjectIdentifier(source)],
-               let annots = rawDict["Annots"]?.arrayValue {
+               let annots = try resolvedInSource(rawDict["Annots"], in: source)?.arrayValue {
                 let allowed = Set(selected)
                 var kept: [RawPDFValue] = []
                 for annot in annots {
-                    if try Self.isLinkTargetingOmittedPage(annot, source: source, allowed: allowed) { continue }
+                    if try isAnnotTargetingOmittedPage(annot, source: source, allowed: allowed) { continue }
                     kept.append(annot)
                 }
                 if kept.isEmpty { rawDict.removeValue(forKey: "Annots") } else { rawDict["Annots"] = .array(kept) }
@@ -968,19 +1019,52 @@ final class RawPDFAssembler {
         }
     }
 
-    private static func isLinkTargetingOmittedPage(_ annot: RawPDFValue, source: RawPDFSource, allowed: Set<Int>) throws -> Bool {
-        guard let dict = try source.dictionary(annot), dict["Subtype"]?.nameValue == "Link" else { return false }
+    private func resolvedInSource(_ value: RawPDFValue?, in source: RawPDFSource) throws -> RawPDFValue? {
+        var current = value
+        var seen = Set<Int>()
+        while case .reference(let id)? = current {
+            guard seen.insert(id).inserted else { throw RawPDFError.malformed("源文档引用 \(id) 存在循环") }
+            current = try source.object(id)
+        }
+        return current
+    }
+
+    private func isPageObject(_ number: Int, in source: RawPDFSource) -> Bool {
+        guard let dict = try? source.object(number).dictionaryValue else { return false }
+        if let type = dict["Type"]?.nameValue { return type == "Page" }
+        guard let parentRef = dict["Parent"]?.referenceValue,
+              let parent = try? source.object(parentRef).dictionaryValue else { return false }
+        return parent["Type"]?.nameValue == "Pages"
+    }
+
+    private func destinationTargetsOmittedPage(_ value: RawPDFValue?, in source: RawPDFSource) -> Bool {
+        guard let allowed = selectedPages[ObjectIdentifier(source)],
+              let resolved = try? resolvedInSource(value, in: source),
+              let array = resolved.arrayValue,
+              case .reference(let pageRef)? = array.first,
+              isPageObject(pageRef, in: source) else { return false }
+        return !allowed.contains(pageRef)
+    }
+
+    private func actionTargetsOmittedPage(_ value: RawPDFValue?, in source: RawPDFSource) -> Bool {
+        guard let action = try? resolvedInSource(value, in: source)?.dictionaryValue,
+              action["S"]?.nameValue == "GoTo" else { return false }
+        return destinationTargetsOmittedPage(action["D"], in: source)
+    }
+
+    private func isAnnotTargetingOmittedPage(_ annot: RawPDFValue, source: RawPDFSource, allowed: Set<Int>) throws -> Bool {
+        guard let dict = try resolvedInSource(annot, in: source)?.dictionaryValue else { return false }
         var destinations: [RawPDFValue] = []
         if let dest = dict["Dest"] { destinations.append(dest) }
-        if let actionDict = try source.dictionary(dict["A"]), actionDict["S"]?.nameValue == "GoTo", let d = actionDict["D"] {
+        if let actionDict = try resolvedInSource(dict["A"], in: source)?.dictionaryValue,
+           actionDict["S"]?.nameValue == "GoTo", let d = actionDict["D"] {
             destinations.append(d)
         }
         for dest in destinations {
-            let resolved: RawPDFValue
-            if case .reference(let id) = dest { resolved = try source.object(id) } else { resolved = dest }
-            if let array = resolved.arrayValue, case .reference(let pageRef)? = array.first, !allowed.contains(pageRef) {
-                return true
-            }
+            guard let resolved = try resolvedInSource(dest, in: source), let array = resolved.arrayValue,
+                  case .reference(let pageRef)? = array.first,
+                  isPageObject(pageRef, in: source) else { continue }
+            if !allowed.contains(pageRef) { return true }
         }
         return false
     }
@@ -998,7 +1082,7 @@ final class RawPDFAssembler {
             let sourceDict = try resolvedDictionary(sourceCloned)
             if let targetOCValue = catalog["OCProperties"] {
                 let targetDict = try resolvedDictionary(targetOCValue)
-                let merged = Self.mergeOCProperties(target: targetDict, source: sourceDict)
+                let merged = try mergeOCProperties(target: targetDict, source: sourceDict)
                 let newID = reserve(.dictionary(merged))
                 catalog["OCProperties"] = .reference(newID)
             } else {
@@ -1047,39 +1131,43 @@ final class RawPDFAssembler {
             let cloned = try cloneValue(sourceNames, from: source)
             let sourceDict = try resolvedDictionary(cloned)
             var targetNames = try catalog["Names"].flatMap { try resolvedDictionary($0) } ?? [:]
-            var destRenames: [String: String] = [:]
+            var destRenames: [Data: Data] = [:]
             for treeKey in ["Dests", "Destinations"] {
                 if let sourceTree = sourceDict[treeKey] {
                     let sourceEntries = try Self.nameTreeEntries(sourceTree, in: self)
-                    var targetEntries: [(key: String, value: RawPDFValue)] = []
-                    if let targetTree = targetNames[treeKey] {
-                        targetEntries = try Self.nameTreeEntries(targetTree, in: self)
-                    }
-                    var occupied = Set(targetEntries.map(\.key))
-                    var renamed: [(key: String, value: RawPDFValue)] = []
+                    let targetEntries = try targetNames[treeKey].map { try Self.nameTreeEntries($0, in: self) } ?? []
+                    var occupiedBytes = Set(targetEntries.map(\.key))
+                    var occupiedTexts = Set(targetEntries.map(\.text))
+                    var renamed: [(key: Data, text: String, value: RawPDFValue)] = []
                     for entry in sourceEntries {
-                        var key = entry.key
-                        if occupied.contains(key) || destRenames[key] != nil && destRenames[key] != key {
-                            if let existing = destRenames[key], occupied.contains(existing) == false, existing != key {
-                                key = existing
+                        var keyBytes = entry.key
+                        var keyText = entry.text
+                        let conflicts = occupiedBytes.contains(keyBytes) || (destRenames[keyBytes] != nil && destRenames[keyBytes] != keyBytes)
+                        if conflicts {
+                            if let existing = destRenames[keyBytes],
+                               !occupiedBytes.contains(existing), !occupiedTexts.contains(entry.text),
+                               Self.decodeTextString(existing) == entry.text {
+                                keyBytes = existing
                             } else {
                                 var suffix = 2
-                                var candidate = "\(entry.key)_\(suffix)"
-                                while occupied.contains(candidate) || destRenames.values.contains(candidate) {
+                                repeat {
+                                    keyText = "\(entry.text)_\(suffix)"
+                                    keyBytes = Self.encodeTextString(keyText, matching: entry.key)
                                     suffix += 1
-                                    candidate = "\(entry.key)_\(suffix)"
-                                }
-                                key = candidate
+                                } while occupiedBytes.contains(keyBytes) || occupiedTexts.contains(keyText)
+                                    || destRenames.values.contains(keyBytes)
                             }
-                            destRenames[entry.key] = key
+                            destRenames[entry.key] = keyBytes
                         }
-                        occupied.insert(key)
-                        renamed.append((key, entry.value))
+                        occupiedBytes.insert(keyBytes)
+                        occupiedTexts.insert(keyText)
+                        renamed.append((keyBytes, keyText, entry.value))
                     }
                     // 不冲突时保留来源条目；冲突项采用稳定后缀并重写来源内命名目标引用。
                     let merged = targetEntries + renamed.filter { entry in !targetEntries.contains { $0.key == entry.key } }
-                    let ordered = merged.sorted { $0.key < $1.key }
-                    let newID = reserve(.dictionary(["Names": .array(ordered.flatMap { [.string(Data($0.key.utf8)), $0.value] })]))
+                    let ordered = merged.sorted { Array($0.key).lexicographicallyPrecedes(Array($1.key)) }
+                    let pairs: [RawPDFValue] = ordered.flatMap { [RawPDFValue.string($0.key), $0.value] }
+                    let newID = reserve(.dictionary(["Names": .array(pairs)]))
                     targetNames[treeKey] = .reference(newID)
                 }
             }
@@ -1093,8 +1181,9 @@ final class RawPDFAssembler {
             let cloned = try cloneValue(sourceDests, from: source)
             let sourceDict = try resolvedDictionary(cloned)
             var targetDests = try catalog["Dests"].flatMap { try resolvedDictionary($0) } ?? [:]
-            var renames: [String: String] = [:]
+            var renames: [Data: Data] = [:]
             for name in sourceDict.keys.sorted() {
+                let originalBytes = Self.nameKeyBytes(name)
                 var key = name
                 if targetDests[key] != nil {
                     var suffix = 2
@@ -1103,7 +1192,7 @@ final class RawPDFAssembler {
                         suffix += 1
                         key = "\(name)_\(suffix)"
                     }
-                    renames[name] = key
+                    renames[originalBytes] = Self.nameKeyBytes(key)
                 }
                 targetDests[key] = sourceDict[name]
             }
@@ -1143,6 +1232,8 @@ final class RawPDFAssembler {
         guard depth < maxFieldTreeDepth else { throw RawPDFError.malformed("字段树嵌套深度超过上限") }
         guard let objectID = field.referenceValue,
               var dict = try? assembler.resolvedDictionary(field) else { return }
+        let originalT: Data?
+        if case .string(let bytes)? = dict["T"] { originalT = bytes } else { originalT = nil }
         let own = dict["T"].flatMap { assembler.textValue($0) } ?? ""
         if own.isEmpty {
             for kid in dict["Kids"]?.arrayValue ?? [] {
@@ -1168,7 +1259,7 @@ final class RawPDFAssembler {
                 names = try candidateNames(candidate)
                 suffix += 1
             } while names.contains(where: { usedNames.contains(normalizedFieldName($0)) })
-            dict["T"] = .string(Data(candidate.utf8))
+            dict["T"] = .string(originalT.map { Self.encodeTextString(candidate, matching: $0) } ?? Data(candidate.utf8))
             assembler.objects[objectID] = .dictionary(dict)
         }
         for name in names { usedNames.insert(normalizedFieldName(name)) }
@@ -1176,7 +1267,7 @@ final class RawPDFAssembler {
     }
 
     /// 仅重写来源文档克隆对象里的命名目的地引用：注释 `/Dest (name)`、GoTo action `/D (name)`。
-    private func rewriteOwnedDestinations(in source: RawPDFSource, renames: [String: String]) {
+    private func rewriteOwnedDestinations(in source: RawPDFSource, renames: [Data: Data]) {
         guard let ids = ownedObjectIDs[ObjectIdentifier(source)] else { return }
         for id in ids {
             guard let value = objects[id] else { continue }
@@ -1184,7 +1275,7 @@ final class RawPDFAssembler {
         }
     }
 
-    private func rewriteNamedDestinationReferences(_ value: RawPDFValue, renames: [String: String]) -> RawPDFValue {
+    private func rewriteNamedDestinationReferences(_ value: RawPDFValue, renames: [Data: Data]) -> RawPDFValue {
         switch value {
         case .array(let items):
             return .array(items.map { rewriteNamedDestinationReferences($0, renames: renames) })
@@ -1193,8 +1284,8 @@ final class RawPDFAssembler {
             var result = dict
             for (key, item) in dict {
                 let isDestinationValue = key == "Dest" || (isGoTo && key == "D")
-                if isDestinationValue, let name = textValue(item), let renamed = renames[name] {
-                    result[key] = .string(Data(renamed.utf8))
+                if isDestinationValue, case .string(let bytes) = item, let renamed = renames[bytes] {
+                    result[key] = .string(renamed)
                 } else {
                     result[key] = rewriteNamedDestinationReferences(item, renames: renames)
                 }
@@ -1207,19 +1298,19 @@ final class RawPDFAssembler {
         }
     }
 
-    /// 扁平收集 PDF 名称树（/Names 数组与 /Kids 子树）的键值对。
+    /// 扁平收集 PDF 名称树（/Names 数组与 /Kids 子树）的键值对；保留键的原始字节与文本解码结果。
     /// 树无法解析为字典或嵌套超限时上抛，绝不静默返回空结果覆盖已有条目。
     static let maxNameTreeDepth = 128
 
-    static func nameTreeEntries(_ tree: RawPDFValue, in assembler: RawPDFAssembler, depth: Int = 0) throws -> [(key: String, value: RawPDFValue)] {
+    static func nameTreeEntries(_ tree: RawPDFValue, in assembler: RawPDFAssembler, depth: Int = 0) throws -> [(key: Data, text: String, value: RawPDFValue)] {
         guard depth < maxNameTreeDepth else { throw RawPDFError.malformed("名称树嵌套深度超过上限") }
         let dict = try assembler.resolvedDictionary(tree)
-        var result: [(key: String, value: RawPDFValue)] = []
+        var result: [(key: Data, text: String, value: RawPDFValue)] = []
         if let pairs = dict["Names"]?.arrayValue {
             var index = pairs.startIndex
             while index + 1 < pairs.endIndex {
-                if let key = assembler.textValue(pairs[index]), !key.isEmpty {
-                    result.append((key, pairs[index + 1]))
+                if case .string(let bytes) = pairs[index], let keyText = assembler.textValue(pairs[index]), !keyText.isEmpty {
+                    result.append((bytes, keyText, pairs[index + 1]))
                 }
                 index += 2
             }
@@ -1230,26 +1321,105 @@ final class RawPDFAssembler {
         return result
     }
 
+    private static let pdfDocScalars: [Unicode.Scalar] = {
+        var table = (0...255).map { Unicode.Scalar(UInt8($0)) }
+        table.replaceSubrange(0x18...0x1F, with: "˘ˇˆ˙˝˛˚˜".unicodeScalars)
+        table.replaceSubrange(0x80...0x9E, with: "•†‡…—–ƒ⁄‹›−‰„“”‘’‚™ﬁﬂŁŒŠŸŽıłœšž".unicodeScalars)
+        table[0xA0] = "€"
+        return table
+    }()
+
+    static func decodeTextString(_ data: Data) -> String {
+        let bytes = [UInt8](data)
+        if bytes.count >= 2, bytes[0] == 0xFE, bytes[1] == 0xFF {
+            var units: [UInt16] = []
+            var index = 2
+            while index + 1 < bytes.count {
+                units.append(UInt16(bytes[index]) << 8 | UInt16(bytes[index + 1]))
+                index += 2
+            }
+            return String(decoding: units, as: UTF16.self)
+        }
+        if let utf8 = String(data: data, encoding: .utf8) { return utf8 }
+        return String(String.UnicodeScalarView(bytes.map { pdfDocScalars[Int($0)] }))
+    }
+
+    /// 按原字符串编码写出重命名后的文本，保留 UTF-16BE BOM 或单字节 PDFDocEncoding 键字节。
+    static func encodeTextString(_ text: String, matching original: Data) -> Data {
+        let bytes = [UInt8](original)
+        if bytes.count >= 2, bytes[0] == 0xFE, bytes[1] == 0xFF {
+            var output: [UInt8] = [0xFE, 0xFF]
+            for unit in text.utf16 {
+                output.append(UInt8(unit >> 8))
+                output.append(UInt8(unit & 0xFF))
+            }
+            return Data(output)
+        }
+        if String(data: original, encoding: .utf8) != nil { return Data(text.utf8) }
+        var output: [UInt8] = []
+        for scalar in text.unicodeScalars {
+            guard let byte = pdfDocScalars.firstIndex(of: scalar) else {
+                return encodeTextString(text, matching: Data([0xFE, 0xFF]))
+            }
+            output.append(UInt8(byte))
+        }
+        return Data(output)
+    }
+
+    /// 字典键是字节键：解析时每字节映射为一个 ≤0xFF 标量，序列化时按字节 1:1 写回。
+    static func nameKeyBytes(_ name: String) -> Data {
+        Data(name.unicodeScalars.compactMap { $0.value <= 0xFF ? UInt8($0.value) : nil })
+    }
+
     func textValue(_ value: RawPDFValue) -> String? {
         guard case .string(let data) = value else { return nil }
-        return String(data: data, encoding: .utf8)
+        return Self.decodeTextString(data)
     }
 
     private func resolvedDictionary(_ value: RawPDFValue) throws -> [String: RawPDFValue] {
-        if case .reference(let id) = value {
-            guard let dict = objects[id]?.dictionaryValue else { throw RawPDFError.malformed("克隆后引用 \(id) 缺失") }
-            return dict
+        var seen = Set<Int>()
+        var current = value
+        while case .reference(let id) = current {
+            guard seen.insert(id).inserted, let next = objects[id] else {
+                throw RawPDFError.malformed("克隆后引用 \(id) 缺失或循环")
+            }
+            current = next
         }
-        guard let dict = value.dictionaryValue else { throw RawPDFError.malformed("期望字典") }
+        guard let dict = current.dictionaryValue else { throw RawPDFError.malformed("期望字典") }
         return dict
     }
 
-    private static func mergeOCProperties(target: [String: RawPDFValue], source: [String: RawPDFValue]) -> [String: RawPDFValue] {
+    private func mergeOCProperties(target: [String: RawPDFValue], source: [String: RawPDFValue]) throws -> [String: RawPDFValue] {
+        func resolvedArray(_ value: RawPDFValue?) throws -> [RawPDFValue] {
+            guard let value else { return [] }
+            var seen = Set<Int>()
+            var current = value
+            while case .reference(let id) = current {
+                guard seen.insert(id).inserted, let next = objects[id] else {
+                    throw RawPDFError.malformed("OCProperties 数组引用 \(id) 缺失或循环")
+                }
+                current = next
+            }
+            return current.arrayValue ?? []
+        }
+        func resolvedDict(_ value: RawPDFValue?) throws -> [String: RawPDFValue] {
+            guard let value else { return [:] }
+            var seen = Set<Int>()
+            var current = value
+            while case .reference(let id) = current {
+                guard seen.insert(id).inserted, let next = objects[id] else {
+                    throw RawPDFError.malformed("OCProperties /D 引用 \(id) 缺失或循环")
+                }
+                current = next
+            }
+            guard let dict = current.dictionaryValue else { throw RawPDFError.malformed("OCProperties /D 非字典") }
+            return dict
+        }
         func dedupeAppend(_ lhs: [RawPDFValue], _ rhs: [RawPDFValue]) -> [RawPDFValue] {
             var result = lhs
-            var seen = Set(lhs.compactMap { refKey($0) })
+            var seen = Set(lhs.compactMap { Self.refKey($0) })
             for item in rhs {
-                let key = refKey(item)
+                let key = Self.refKey(item)
                 if let key, seen.contains(key) { continue }
                 if let key { seen.insert(key) }
                 result.append(item)
@@ -1257,14 +1427,14 @@ final class RawPDFAssembler {
             return result
         }
         var merged = target
-        merged["OCGs"] = .array(dedupeAppend(target["OCGs"]?.arrayValue ?? [], source["OCGs"]?.arrayValue ?? []))
-        var targetD = target["D"]?.dictionaryValue ?? [:]
-        let sourceD = source["D"]?.dictionaryValue ?? [:]
+        merged["OCGs"] = .array(dedupeAppend(try resolvedArray(target["OCGs"]), try resolvedArray(source["OCGs"])))
+        var targetD = try resolvedDict(target["D"])
+        let sourceD = try resolvedDict(source["D"])
         for key in ["Order", "ON", "OFF", "Locked"] {
-            targetD[key] = .array(dedupeAppend(targetD[key]?.arrayValue ?? [], sourceD[key]?.arrayValue ?? []))
+            targetD[key] = .array(dedupeAppend(try resolvedArray(targetD[key]), try resolvedArray(sourceD[key])))
         }
         if targetD["AS"] != nil || sourceD["AS"] != nil {
-            targetD["AS"] = .array(dedupeAppend(targetD["AS"]?.arrayValue ?? [], sourceD["AS"]?.arrayValue ?? []))
+            targetD["AS"] = .array(dedupeAppend(try resolvedArray(targetD["AS"]), try resolvedArray(sourceD["AS"])))
         }
         if targetD["BaseState"] == nil, let base = sourceD["BaseState"] { targetD["BaseState"] = base }
         if targetD["ListMode"] == nil, let mode = sourceD["ListMode"] { targetD["ListMode"] = mode }
@@ -1290,30 +1460,59 @@ final class RawPDFAssembler {
         case .null, .boolean, .number, .name, .string:
             return value
         case .reference(let number):
-            let newID = try cloneReference(number, from: source, depth: depth + 1)
+            guard let newID = try cloneReference(number, from: source, depth: depth + 1) else { return .null }
             return .reference(newID)
         case .array(let items):
             return .array(try items.map { try cloneValue($0, from: source, depth: depth + 1) })
         case .dictionary(let dict):
             var result: [String: RawPDFValue] = [:]
-            for (k, v) in dict { result[k] = try cloneValue(v, from: source, depth: depth + 1) }
+            let filtersDestinations = selectedPages[ObjectIdentifier(source)] != nil
+            let isPageTreeNode = dict["Type"]?.nameValue == "Pages"
+            for (k, v) in dict {
+                if filtersDestinations && !(isPageTreeNode && k == "Kids") {
+                    if destinationTargetsOmittedPage(v, in: source) || actionTargetsOmittedPage(v, in: source) { continue }
+                    if k == "Names", let pairs = try resolvedInSource(v, in: source)?.arrayValue {
+                        var kept: [RawPDFValue] = []
+                        var index = 0
+                        while index + 1 < pairs.count {
+                            if !destinationTargetsOmittedPage(pairs[index + 1], in: source) {
+                                kept.append(pairs[index])
+                                kept.append(pairs[index + 1])
+                            }
+                            index += 2
+                        }
+                        result[k] = try cloneValue(.array(kept), from: source, depth: depth + 1)
+                        continue
+                    }
+                }
+                result[k] = try cloneValue(v, from: source, depth: depth + 1)
+            }
             return .dictionary(result)
         case .stream(let dict, let raw):
             var clonedDict: [String: RawPDFValue] = [:]
-            for (k, v) in dict where k != "Length" { clonedDict[k] = try cloneValue(v, from: source, depth: depth + 1) }
+            for (k, v) in dict where k != "Length" {
+                if selectedPages[ObjectIdentifier(source)] != nil && destinationTargetsOmittedPage(v, in: source) { continue }
+                clonedDict[k] = try cloneValue(v, from: source, depth: depth + 1)
+            }
             clonedDict["Length"] = .number(String(raw.count))
             return .stream(dictionary: clonedDict, data: raw)
         }
     }
 
-    private func cloneReference(_ number: Int, from source: RawPDFSource, depth: Int = 0) throws -> Int {
+    private func cloneReference(_ number: Int, from source: RawPDFSource, depth: Int = 0) throws -> Int? {
         register(source)
         let k = key(source, number)
         if let existing = mapping[k] { return existing }
+        let original = try source.object(number)
+        // 未保留页面对象及其内容流不得进入输出对象图。
+        if let allowed = selectedPages[ObjectIdentifier(source)],
+           isPageObject(number, in: source),
+           !allowed.contains(number) {
+            return nil
+        }
         let newID = reserve()
         mapping[k] = newID
         ownedObjectIDs[ObjectIdentifier(source), default: []].insert(newID)
-        let original = try source.object(number)
         let cloned = try cloneValue(original, from: source, depth: depth + 1)
         objects[newID] = cloned
         return newID

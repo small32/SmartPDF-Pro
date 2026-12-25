@@ -17,14 +17,15 @@ final class PrintingService: ObservableObject {
     @Published private(set) var isConversionCancellable = false
 
     private var activeOperation: NSPrintOperation?
-    private var previewWindow: NSWindow?
+    private(set) var previewWindow: NSWindow?
+    private(set) var previewView: PDFView?
     private var previewController: NSWindowController?
     private var conversionTask: Task<Void, Never>?
     private var conversionState = PrintConversionState()
     /// 每次转换递增；旧任务的回调/清理据此作废，避免与新一轮转换互相踩状态。
     private var conversionGeneration = 0
-    private let tempStore = PrintTemporaryStore()
-    private var previewTempURL: URL?
+    let tempStore = PrintTemporaryStore()
+    private(set) var previewTempURL: URL?
     private var previewCloseObserver: NSObjectProtocol?
 
     // MARK: - 打印
@@ -92,9 +93,10 @@ final class PrintingService: ObservableObject {
     func closePreview() {
         previewWindow?.close()
         previewWindow = nil
+        previewView = nil
         previewController = nil
         previewTempURL = nil
-        tempStore.cleanup()
+        if !isBusy { tempStore.cleanup() }
     }
 
     /// 取消正在进行的转换；打印面板已弹出后不再有效。
@@ -112,7 +114,7 @@ final class PrintingService: ObservableObject {
         return tab.webPageURL.map { [$0] } ?? []
     }
 
-    private func beginWebConversion(tab: DocumentTab, urls: [URL], showPrintPanel: Bool) {
+    func beginWebConversion(tab: DocumentTab, urls: [URL], showPrintPanel: Bool) {
         closePreview()
         conversionTask?.cancel()
         conversionGeneration += 1
@@ -129,30 +131,35 @@ final class PrintingService: ObservableObject {
     private func convertAndDeliver(tab: DocumentTab, urls: [URL], showPrintPanel: Bool, generation: Int) async {
         func isStale() -> Bool { generation != conversionGeneration }
         do {
+            let pdfURL = try tempStore.fileURL("print.pdf")
+            let writer = try PrintPDFWriter(url: pdfURL)
+            defer { writer.abort() }
             let renderer = WebPrintRenderer(isCancelled: { [weak self] in
                 guard let self else { return true }
                 return generation != self.conversionGeneration || self.conversionState.phase == .cancelled
             })
-            let bitmaps = try await renderer.render(urls: urls, resourceRoot: tab.tempDirectory) { completed, total in
+            try await renderer.render(urls: urls, resourceRoot: tab.tempDirectory) { completed, total in
                 guard !isStale() else { return }
                 self.conversionState.beginConverting(totalPages: total)
                 self.conversionState.setCompleted(completed)
                 self.publishConversionState()
+            } onPage: { page in
+                try writer.append(page)
             }
+            guard !isStale() else { return }
+            guard conversionState.phase != .cancelled else {
+                writer.abort()
+                cleanupAfterConversion()
+                return
+            }
+            try writer.finish()
             guard !isStale() else { return }
             guard conversionState.phase != .cancelled else {
                 cleanupAfterConversion()
                 return
             }
-            guard let document = PrintPDFWriter.document(bitmaps: bitmaps) else {
-                throw CocoaError(.fileWriteUnknown)
-            }
-            let pdfURL = try tempStore.fileURL("print.pdf")
-            try PrintPDFWriter.write(document, to: pdfURL)
-            guard !isStale() else { return }
-            guard conversionState.phase != .cancelled else {
-                cleanupAfterConversion()
-                return
+            guard let document = PDFDocument(url: pdfURL), document.pageCount > 0 else {
+                throw CocoaError(.fileReadCorruptFile)
             }
             if showPrintPanel {
                 conversionState.finish()
@@ -161,7 +168,6 @@ final class PrintingService: ObservableObject {
                     self?.tempStore.cleanup()
                 }
             } else {
-                previewTempURL = pdfURL
                 conversionState.finish()
                 publishConversionState()
                 showPreview(document: document, title: tab.title, tempURL: pdfURL)
@@ -230,8 +236,12 @@ final class PrintingService: ObservableObject {
         cleanup?()
     }
 
-    private func showPreview(document: PDFDocument, title: String, tempURL: URL?) {
-        if let previewWindow, previewWindow.isVisible {
+    func showPreview(document: PDFDocument, title: String, tempURL: URL?) {
+        let windowTitle = "打印预览 — \(title)"
+        if let previewWindow, previewWindow.isVisible, let previewView {
+            replacePreviewTempURL(tempURL)
+            previewView.document = document
+            previewWindow.title = windowTitle
             previewWindow.makeKeyAndOrderFront(nil)
             return
         }
@@ -244,22 +254,40 @@ final class PrintingService: ObservableObject {
             backing: .buffered,
             defer: false
         )
-        window.title = "打印预览 — \(title)"
+        window.title = windowTitle
         window.contentView = view
         window.center()
         let controller = NSWindowController(window: window)
         controller.showWindow(nil)
         previewWindow = window
+        previewView = view
         previewController = controller
-        previewTempURL = tempURL
+        replacePreviewTempURL(tempURL)
         if let previous = previewCloseObserver {
             NotificationCenter.default.removeObserver(previous)
         }
         // 用户点击窗口红色关闭按钮时也要立即清理非 PDF 预览的临时 PDF。
         previewCloseObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.willCloseNotification, object: window, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.previewWindowDidClose() }
+        ) { [weak self] notification in
+            guard let closedWindow = notification.object as? NSWindow else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.previewWindow === closedWindow else { return }
+                self.previewWindowDidClose()
+            }
+        }
+    }
+
+    private func replacePreviewTempURL(_ newURL: URL?) {
+        defer { previewTempURL = newURL }
+        guard let oldURL = previewTempURL, oldURL != newURL else { return }
+        guard let storeDirectory = tempStore.directory else { return }
+        let prefix = storeDirectory.path.hasSuffix("/") ? storeDirectory.path : storeDirectory.path + "/"
+        guard oldURL.path.hasPrefix(prefix) else { return }
+        if let newURL, newURL.path.hasPrefix(prefix) {
+            try? FileManager.default.removeItem(at: oldURL)
+        } else {
+            tempStore.cleanup()
         }
     }
 
@@ -269,8 +297,9 @@ final class PrintingService: ObservableObject {
             previewCloseObserver = nil
         }
         previewWindow = nil
+        previewView = nil
         previewController = nil
         previewTempURL = nil
-        tempStore.cleanup()
+        if !isBusy { tempStore.cleanup() }
     }
 }

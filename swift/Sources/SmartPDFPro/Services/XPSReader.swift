@@ -1280,6 +1280,7 @@ private enum XPSMiniLanguage {
     }
 
     static let maxTokens = 200_000
+    private static let validCommands: Set<String> = ["F", "M", "m", "L", "l", "H", "h", "V", "v", "C", "c", "S", "s", "Q", "q", "A", "a", "Z", "z"]
 
     static func parse(_ text: String) -> Result {
         let path = CGMutablePath()
@@ -1322,137 +1323,120 @@ private enum XPSMiniLanguage {
                 command = String(token.first ?? " ")
                 cursor += 1
             }
-            if !["F", "M", "m", "L", "l", "H", "h", "V", "v", "C", "c", "S", "s", "Q", "q", "A", "a", "Z", "z"].contains(command) {
-                hasError = true
-                lastCommand = command
-                continue
+            guard Self.validCommands.contains(command) else {
+                // 非法命令或没有起始命令的数字：立刻终止本条路径，避免原位死循环。
+                return Result(path: path, fillRule: fillRule, hasError: true)
             }
             smoothValid = (command == "C" || command == "c" || command == "S" || command == "s") ? smoothValid : false
             if !smoothValid { smooth = .zero }
 
             func numbers(_ count: Int) -> [CGFloat]? {
-                guard cursor + count <= tokens.count else {
-                    hasError = true
-                    return nil
-                }
+                guard cursor + count <= tokens.count else { return nil }
                 var values: [CGFloat] = []
                 for offset in 0..<count {
-                    guard let value = Double(tokens[cursor + offset]), value.isFinite else {
-                        hasError = true
-                        return nil
-                    }
+                    guard let value = Double(tokens[cursor + offset]), value.isFinite else { return nil }
                     values.append(CGFloat(value))
                 }
                 cursor += count
                 return values
             }
 
+            func failed() -> Result {
+                Result(path: path, fillRule: fillRule, hasError: true)
+            }
+
             switch command {
             case "F":
-                if let values = numbers(1) { fillRule = values[0] == 0 ? .evenOdd : .winding }
+                guard let values = numbers(1) else { return failed() }
+                fillRule = values[0] == 0 ? .evenOdd : .winding
             case "M":
-                if let values = numbers(2) {
-                    current = CGPoint(x: values[0], y: values[1])
-                    path.move(to: current)
-                }
+                guard let values = numbers(2) else { return failed() }
+                current = CGPoint(x: values[0], y: values[1])
+                path.move(to: current)
             case "m":
-                if let values = numbers(2) {
-                    current = CGPoint(x: current.x + values[0], y: current.y + values[1])
-                    path.move(to: current)
-                }
+                guard let values = numbers(2) else { return failed() }
+                current = CGPoint(x: current.x + values[0], y: current.y + values[1])
+                path.move(to: current)
             case "L":
-                if let values = numbers(2) {
-                    current = CGPoint(x: values[0], y: values[1])
-                    path.addLine(to: current)
-                }
+                guard let values = numbers(2) else { return failed() }
+                current = CGPoint(x: values[0], y: values[1])
+                path.addLine(to: current)
             case "l":
-                if let values = numbers(2) {
-                    current = CGPoint(x: current.x + values[0], y: current.y + values[1])
-                    path.addLine(to: current)
-                }
+                guard let values = numbers(2) else { return failed() }
+                current = CGPoint(x: current.x + values[0], y: current.y + values[1])
+                path.addLine(to: current)
             case "H":
-                if let values = numbers(1) {
-                    current.x = values[0]
-                    path.addLine(to: current)
-                }
+                guard let values = numbers(1) else { return failed() }
+                current.x = values[0]
+                path.addLine(to: current)
             case "h":
-                if let values = numbers(1) {
-                    current.x += values[0]
-                    path.addLine(to: current)
-                }
+                guard let values = numbers(1) else { return failed() }
+                current.x += values[0]
+                path.addLine(to: current)
             case "V":
-                if let values = numbers(1) {
-                    current.y = values[0]
-                    path.addLine(to: current)
-                }
+                guard let values = numbers(1) else { return failed() }
+                current.y = values[0]
+                path.addLine(to: current)
             case "v":
-                if let values = numbers(1) {
-                    current.y += values[0]
-                    path.addLine(to: current)
-                }
+                guard let values = numbers(1) else { return failed() }
+                current.y += values[0]
+                path.addLine(to: current)
             case "C":
-                if let values = numbers(6) {
-                    path.addCurve(to: CGPoint(x: values[4], y: values[5]),
-                                  control1: CGPoint(x: values[0], y: values[1]),
-                                  control2: CGPoint(x: values[2], y: values[3]))
-                    smooth = CGPoint(x: values[4] - values[2], y: values[5] - values[3])
-                    smoothValid = true
-                    current = CGPoint(x: values[4], y: values[5])
-                }
+                guard let values = numbers(6) else { return failed() }
+                path.addCurve(to: CGPoint(x: values[4], y: values[5]),
+                              control1: CGPoint(x: values[0], y: values[1]),
+                              control2: CGPoint(x: values[2], y: values[3]))
+                smooth = CGPoint(x: values[4] - values[2], y: values[5] - values[3])
+                smoothValid = true
+                current = CGPoint(x: values[4], y: values[5])
             case "c":
-                if let values = numbers(6) {
-                    let end = CGPoint(x: current.x + values[4], y: current.y + values[5])
-                    path.addCurve(to: end,
-                                  control1: CGPoint(x: current.x + values[0], y: current.y + values[1]),
-                                  control2: CGPoint(x: current.x + values[2], y: current.y + values[3]))
-                    smooth = CGPoint(x: end.x - (current.x + values[2]), y: end.y - (current.y + values[3]))
-                    smoothValid = true
-                    current = end
-                }
+                guard let values = numbers(6) else { return failed() }
+                let end = CGPoint(x: current.x + values[4], y: current.y + values[5])
+                path.addCurve(to: end,
+                              control1: CGPoint(x: current.x + values[0], y: current.y + values[1]),
+                              control2: CGPoint(x: current.x + values[2], y: current.y + values[3]))
+                smooth = CGPoint(x: end.x - (current.x + values[2]), y: end.y - (current.y + values[3]))
+                smoothValid = true
+                current = end
             case "S":
-                if let values = numbers(4) {
-                    let control1 = CGPoint(x: current.x + smooth.x, y: current.y + smooth.y)
-                    path.addCurve(to: CGPoint(x: values[2], y: values[3]),
-                                  control1: control1, control2: CGPoint(x: values[0], y: values[1]))
-                    smooth = CGPoint(x: values[2] - values[0], y: values[3] - values[1])
-                    smoothValid = true
-                    current = CGPoint(x: values[2], y: values[3])
-                }
+                guard let values = numbers(4) else { return failed() }
+                let control1 = CGPoint(x: current.x + smooth.x, y: current.y + smooth.y)
+                path.addCurve(to: CGPoint(x: values[2], y: values[3]),
+                              control1: control1, control2: CGPoint(x: values[0], y: values[1]))
+                smooth = CGPoint(x: values[2] - values[0], y: values[3] - values[1])
+                smoothValid = true
+                current = CGPoint(x: values[2], y: values[3])
             case "s":
-                if let values = numbers(4) {
-                    let end = CGPoint(x: current.x + values[2], y: current.y + values[3])
-                    let control2 = CGPoint(x: current.x + values[0], y: current.y + values[1])
-                    let control1 = CGPoint(x: current.x + smooth.x, y: current.y + smooth.y)
-                    path.addCurve(to: end, control1: control1, control2: control2)
-                    smooth = CGPoint(x: end.x - control2.x, y: end.y - control2.y)
-                    smoothValid = true
-                    current = end
-                }
+                guard let values = numbers(4) else { return failed() }
+                let end = CGPoint(x: current.x + values[2], y: current.y + values[3])
+                let control2 = CGPoint(x: current.x + values[0], y: current.y + values[1])
+                let control1 = CGPoint(x: current.x + smooth.x, y: current.y + smooth.y)
+                path.addCurve(to: end, control1: control1, control2: control2)
+                smooth = CGPoint(x: end.x - control2.x, y: end.y - control2.y)
+                smoothValid = true
+                current = end
             case "Q":
-                if let values = numbers(4) {
-                    path.addQuadCurve(to: CGPoint(x: values[2], y: values[3]), control: CGPoint(x: values[0], y: values[1]))
-                    current = CGPoint(x: values[2], y: values[3])
-                }
+                guard let values = numbers(4) else { return failed() }
+                path.addQuadCurve(to: CGPoint(x: values[2], y: values[3]), control: CGPoint(x: values[0], y: values[1]))
+                current = CGPoint(x: values[2], y: values[3])
             case "q":
-                if let values = numbers(4) {
-                    let control = CGPoint(x: current.x + values[0], y: current.y + values[1])
-                    current = CGPoint(x: current.x + values[2], y: current.y + values[3])
-                    path.addQuadCurve(to: current, control: control)
-                }
+                guard let values = numbers(4) else { return failed() }
+                let control = CGPoint(x: current.x + values[0], y: current.y + values[1])
+                current = CGPoint(x: current.x + values[2], y: current.y + values[3])
+                path.addQuadCurve(to: current, control: control)
             case "A", "a":
-                if let values = numbers(7) {
-                    let end = command == "A"
-                        ? CGPoint(x: values[5], y: values[6])
-                        : CGPoint(x: current.x + values[5], y: current.y + values[6])
-                    XPSArc.add(to: path, from: current, to: end,
-                               rx: values[0], ry: values[1], rotation: values[2],
-                               largeArc: values[3] != 0, clockwise: values[4] != 0)
-                    current = end
-                }
+                guard let values = numbers(7) else { return failed() }
+                let end = command == "A"
+                    ? CGPoint(x: values[5], y: values[6])
+                    : CGPoint(x: current.x + values[5], y: current.y + values[6])
+                XPSArc.add(to: path, from: current, to: end,
+                           rx: values[0], ry: values[1], rotation: values[2],
+                           largeArc: values[3] != 0, clockwise: values[4] != 0)
+                current = end
             case "Z", "z":
                 path.closeSubpath()
             default:
-                break
+                return failed()
             }
             lastCommand = command
         }

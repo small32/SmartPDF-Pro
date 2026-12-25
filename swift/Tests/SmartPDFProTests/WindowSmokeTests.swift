@@ -98,7 +98,7 @@ struct WindowSmokeTests {
         try await waitFor { web.window == nil && descendant(BackgroundPDFReaderNSView.self, in: host)?.window === window }
     }
 
-    @Test func sidebarHasBookmarksAndThumbnailTabsWithThirdOfWindowLimit() async throws {
+    @Test func sidebarHasBookmarksAndThumbnailTabsWith450PointLimit() async throws {
         _ = NSApplication.shared
         let data = try Self.makeThumbnailTestPDF(pageCount: 5)
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("sidebar-\(UUID().uuidString)")
@@ -122,10 +122,7 @@ struct WindowSmokeTests {
         #expect(tab.isSidebarPresented && !tab.isBookmarkPanelPresented)
         try await waitFor { descendant(ThumbnailScrollView.self, in: host) != nil }
         #expect(!tab.isBookmarkPanelPresented, "打开 PDF 默认应显示缩略图标签，不能同时堆叠书签面板")
-        #expect(SidebarPanelView.widthLimit(windowWidth: 1200) == 400)
-        #expect(SidebarPanelView.widthLimit(windowWidth: 600) == 200)
-        #expect(SidebarPanelView.widthLimit(windowWidth: 3000) == 1000)
-        #expect(SidebarPanelView.widthLimit(windowWidth: 240) == 80)
+        #expect(SidebarPanelView.maximumWidth == 450)
         let initial = try #require(descendant(ThumbnailScrollView.self, in: host))
         initial.layoutSubtreeIfNeeded()
         func splitViews(_ v: NSView) -> [NSSplitView] {
@@ -134,20 +131,21 @@ struct WindowSmokeTests {
         let split = try #require(splitViews(host).first { $0.arrangedSubviews.count == 2 })
         split.setPosition(390, ofDividerAt: 0)
         host.layoutSubtreeIfNeeded()
-        #expect(split.arrangedSubviews[0].frame.width <= 401)
+        #expect(split.arrangedSubviews[0].frame.width <= 450)
         split.setPosition(650, ofDividerAt: 0)
         host.layoutSubtreeIfNeeded()
         let draggedSidebarWidth = split.arrangedSubviews[0].frame.width
-        #expect(draggedSidebarWidth <= 401, "拖动侧栏不得突破 1/3：\(split.arrangedSubviews.map(\.frame))")
+        #expect(draggedSidebarWidth <= 450, "拖动侧栏不得超过 450 点：\(split.arrangedSubviews.map(\.frame))")
         let draggedList = try #require(initial.documentView as? ThumbnailListView)
         let draggedImageWidth = try #require(draggedList.visibleTiles().first).displayedImageSize.width
         let sidebarImageLimit = max(1, draggedList.frame.width - 2 * ThumbnailListView.horizontalMargin)
         #expect(draggedImageWidth <= sidebarImageLimit && draggedImageWidth >= sidebarImageLimit - 2,
-                "缩略图图片应占满窗口 1/3 栏内边距后宽度：\(draggedImageWidth)，侧栏=\(draggedSidebarWidth)，内容=\(draggedList.frame.width)")
-        tab.sidebarWidth = draggedSidebarWidth
+                "缩略图图片应填满侧栏扣除边距后的宽度：\(draggedImageWidth)，侧栏=\(draggedSidebarWidth)，内容=\(draggedList.frame.width)")
+        #expect(abs(tab.sidebarWidth - draggedSidebarWidth) <= 0.5,
+                "实际拖动侧栏后状态必须回写真实宽度：\(tab.sidebarWidth) vs \(draggedSidebarWidth)")
         split.setPosition(390, ofDividerAt: 0)
-        #expect(initial.frame.width <= 401, "1200 宽窗口侧栏不得大于约 1/3：\(initial.frame)")
-        tab.sidebarWidth = 400
+        #expect(initial.frame.width <= 450, "宽窗口侧栏不得超过 450 点：\(initial.frame)")
+        tab.sidebarWidth = 600
         tab.selectSidebarTab(.bookmarks)
         try await waitFor { descendant(ThumbnailScrollView.self, in: host) == nil }
         #expect(tab.isSidebarPresented && tab.isBookmarkPanelPresented && tab.sidebarTab == .bookmarks)
@@ -157,23 +155,23 @@ struct WindowSmokeTests {
         let restore = try #require(descendant(ThumbnailScrollView.self, in: host))
         restore.layoutSubtreeIfNeeded()
         var width = restore.frame.width
-        #expect(width <= 401, "即便状态请求 400pt，窗口 1/3 上限仍生效：\(width)")
+        #expect(width <= 450, "即便状态请求 600pt，450 点上限仍生效：\(width)")
         window.setContentSize(NSSize(width: 720, height: 760))
         host.layoutSubtreeIfNeeded()
         restore.layoutSubtreeIfNeeded()
         width = restore.frame.width
-        #expect(width <= 241, "窗口变窄后侧栏应立即收缩到 1/3：\(width)")
+        #expect(width <= 450, "窗口变窄后侧栏不得超过 450 点：\(width)")
         let narrowSplit = try #require(splitViews(host).first { $0.arrangedSubviews.count == 2 })
-        narrowSplit.setPosition(350, ofDividerAt: 0)
+        narrowSplit.setPosition(500, ofDividerAt: 0)
         host.layoutSubtreeIfNeeded()
-        #expect(narrowSplit.arrangedSubviews[0].frame.width <= 241,
-                "窄窗口拖动侧栏不得突破 1/3：\(narrowSplit.arrangedSubviews.map(\.frame))")
+        #expect(narrowSplit.arrangedSubviews[0].frame.width == 450,
+                "窄窗口侧栏最大宽度也应为 450 点：\(narrowSplit.arrangedSubviews.map(\.frame))")
         let narrowList = try #require(restore.documentView as? ThumbnailListView)
         let narrowImageWidth = try #require(narrowList.visibleTiles().first).displayedImageSize.width
         let narrowSidebar = narrowSplit.arrangedSubviews[0].frame.width
         let narrowContentCap = max(1, narrowList.frame.width - 2 * ThumbnailListView.horizontalMargin)
         #expect(narrowImageWidth <= narrowContentCap && narrowImageWidth >= min(120, max(1, narrowContentCap - 2)),
-                "窄窗口缩略图图片应随侧栏 1/3 上限缩小：\(narrowImageWidth)，栏=\(narrowSidebar)，内容=\(narrowList.frame.width)")
+                "窄窗口缩略图应适配栏内宽度：\(narrowImageWidth)，栏=\(narrowSidebar)，内容=\(narrowList.frame.width)")
         tab.toggleBookmarkSidebar()
         try await waitFor { tab.isSidebarPresented && tab.sidebarTab == .bookmarks }
         tab.toggleBookmarkSidebar()
@@ -316,5 +314,162 @@ struct WindowSmokeTests {
         }
         #expect(back.width < second.width * 0.7 && back.width > 70 && backTile.hasDisplayedImage,
                 "栏宽带回收缩后缩略图应缩回并显示：\(back) hasImage=\(backTile.hasDisplayedImage) size=\(backTile.displayedImageSize)")
+    }
+
+    @Test func sidebarDragWidthWritesBackAndRestoresAfterReexpand() async throws {
+        _ = NSApplication.shared
+        let data = try Self.makeThumbnailTestPDF(pageCount: 3)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("sidebar-restore-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("sidebar-restore.pdf")
+        try data.write(to: url)
+        let tab = DocumentService.shared.makeTab(for: url)
+        let store = DocumentStore()
+        store.tabs = [tab]
+        store.activeTabID = tab.id
+        let host = NSHostingView(rootView: ContentView().environmentObject(store))
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 1200, height: 760),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.order(.below, relativeTo: 0)
+        defer { window.close() }
+        try await waitFor { window.isVisible && descendant(ThumbnailScrollView.self, in: host) != nil }
+        func splitViews(_ v: NSView) -> [NSSplitView] {
+            (v as? NSSplitView).map { [$0] } ?? v.subviews.flatMap(splitViews)
+        }
+        let split = try #require(splitViews(host).first { $0.arrangedSubviews.count == 2 })
+        split.setPosition(420, ofDividerAt: 0)
+        host.layoutSubtreeIfNeeded()
+        let draggedWidth = split.arrangedSubviews[0].frame.width
+        #expect(draggedWidth == 420)
+        try await waitFor { abs(tab.sidebarWidth - draggedWidth) <= 0.5 }
+        split.setPosition(650, ofDividerAt: 0)
+        host.layoutSubtreeIfNeeded()
+        let cappedWidth = split.arrangedSubviews[0].frame.width
+        #expect(cappedWidth == SidebarPanelView.maximumWidth)
+        try await waitFor { abs(tab.sidebarWidth - cappedWidth) <= 0.5 }
+        tab.isSidebarPresented = false
+        try await waitFor { descendant(ThumbnailScrollView.self, in: host) == nil }
+        tab.isSidebarPresented = true
+        try await waitFor { descendant(ThumbnailScrollView.self, in: host) != nil }
+        host.layoutSubtreeIfNeeded()
+        let restoredSplit = try #require(splitViews(host).first { $0.arrangedSubviews.count == 2 })
+        #expect(abs(restoredSplit.arrangedSubviews[0].frame.width - cappedWidth) <= 1,
+                "收起再展开侧栏应从回写的拖动宽度恢复：\(restoredSplit.arrangedSubviews.map(\.frame))")
+    }
+
+    @Test func sidebarWidthRestoresPerTabWhenSwitchingDocuments() async throws {
+        _ = NSApplication.shared
+        let data = try Self.makeThumbnailTestPDF(pageCount: 3)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("sidebar-tabs-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let urlA = directory.appendingPathComponent("a.pdf")
+        let urlB = directory.appendingPathComponent("b.pdf")
+        try data.write(to: urlA)
+        try data.write(to: urlB)
+        let tabA = DocumentService.shared.makeTab(for: urlA)
+        let tabB = DocumentService.shared.makeTab(for: urlB)
+        let store = DocumentStore()
+        store.tabs = [tabA, tabB]
+        store.activeTabID = tabA.id
+        let host = NSHostingView(rootView: ContentView().environmentObject(store))
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 1200, height: 760),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.order(.below, relativeTo: 0)
+        defer { window.close() }
+        func splitViews(_ v: NSView) -> [NSSplitView] {
+            (v as? NSSplitView).map { [$0] } ?? v.subviews.flatMap(splitViews)
+        }
+        try await waitFor { window.isVisible && descendant(ThumbnailScrollView.self, in: host) != nil }
+        let split = try #require(splitViews(host).first { $0.arrangedSubviews.count == 2 })
+        split.setPosition(420, ofDividerAt: 0)
+        host.layoutSubtreeIfNeeded()
+        #expect(split.arrangedSubviews[0].frame.width == 420)
+        try await waitFor { abs(tabA.sidebarWidth - 420) <= 0.5 }
+
+        store.activeTabID = tabB.id
+        try await Task.sleep(for: .milliseconds(120))
+        host.layoutSubtreeIfNeeded()
+        split.setPosition(280, ofDividerAt: 0)
+        host.layoutSubtreeIfNeeded()
+        #expect(split.arrangedSubviews[0].frame.width == 280)
+        try await waitFor { abs(tabB.sidebarWidth - 280) <= 0.5 }
+        #expect(abs(tabA.sidebarWidth - 420) <= 0.5, "切换标签拖动不得覆盖另一标签的宽度")
+
+        store.activeTabID = tabA.id
+        host.layoutSubtreeIfNeeded()
+        try await waitFor { abs(split.arrangedSubviews[0].frame.width - 420) <= 1 }
+        #expect(abs(split.arrangedSubviews[0].frame.width - 420) <= 1,
+                "切回第一个标签应恢复其拖动宽度：\(split.arrangedSubviews.map(\.frame))")
+        tabA.isSidebarPresented = false
+        try await waitFor { descendant(ThumbnailScrollView.self, in: host) == nil }
+        tabA.isSidebarPresented = true
+        try await waitFor { descendant(ThumbnailScrollView.self, in: host) != nil }
+        host.layoutSubtreeIfNeeded()
+        #expect(abs(split.arrangedSubviews[0].frame.width - 420) <= 1,
+                "收起再展开仍应恢复当前标签宽度：\(split.arrangedSubviews.map(\.frame))")
+    }
+
+    @Test func nonPDFDocumentBodyFollowsWindowWidthWithoutSidebar() async throws {
+        _ = NSApplication.shared
+        let tab = DocumentTab(url: URL(fileURLWithPath: "/tmp/no-sidebar.txt"), kind: .unsupported, errorMessage: "测试")
+        let store = DocumentStore()
+        store.tabs = [tab]
+        store.activeTabID = tab.id
+        let host = NSHostingView(rootView: ContentView().environmentObject(store))
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 900, height: 700),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.order(.below, relativeTo: 0)
+        defer { window.close() }
+        func splitViews(_ v: NSView) -> [NSSplitView] {
+            (v as? NSSplitView).map { [$0] } ?? v.subviews.flatMap(splitViews)
+        }
+        try await waitFor {
+            window.isVisible && (splitViews(host).first?.arrangedSubviews.count == 1) == true
+                && (splitViews(host).first?.bounds.width ?? 0) > 0
+        }
+        let split = try #require(splitViews(host).first)
+        let wide = split.arrangedSubviews[0].frame.width
+        #expect(wide >= 880)
+        window.setContentSize(NSSize(width: 620, height: 700))
+        host.layoutSubtreeIfNeeded()
+        #expect(abs(split.arrangedSubviews[0].frame.width - (window.contentView?.bounds.width ?? 0)) <= 1,
+                "无侧栏时正文应随窗口变窄：\(split.arrangedSubviews.map(\.frame))")
+        #expect(split.arrangedSubviews[0].frame.width < wide - 250)
+    }
+
+    @Test @MainActor func sidebarSplitPreservesEnvironmentObject() async throws {
+        struct StoreProbe: View {
+            @EnvironmentObject var store: DocumentStore
+            let onResolve: (Int) -> Void
+            var body: some View {
+                Text("tabs=\(store.tabs.count)")
+                    .background(Color.clear.onAppear { onResolve(store.tabs.count) })
+            }
+        }
+        var resolved: Int?
+        let tab = DocumentTab(url: URL(fileURLWithPath: "/tmp/env.txt"), kind: .unsupported, errorMessage: "测试")
+        let store = DocumentStore()
+        store.tabs = [tab]
+        store.activeTabID = tab.id
+        let split = SidebarSplitView(tab: tab, hasSidebar: false,
+                                     sidebar: AnyView(EmptyView()),
+                                     detail: AnyView(StoreProbe { resolved = $0 }))
+        let host = NSHostingView(rootView: split.environmentObject(store))
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 500, height: 300),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.order(.below, relativeTo: 0)
+        defer { window.close() }
+        try await waitFor { resolved == 1 }
+        #expect(resolved == 1, "新 NSHostingView 内 @EnvironmentObject 必须可解析")
     }
 }

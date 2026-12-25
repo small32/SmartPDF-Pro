@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CoreGraphics
 import Foundation
 import PDFKit
@@ -332,6 +333,240 @@ struct BackgroundRenderTests {
         let cached = RenderCache.shared.image(layer: .document, key: key)
         #expect(cached != nil)
         #expect(RenderCache.shared.stats(layer: .document).usedPixels >= 400 * 200)
+    }
+
+    @MainActor @Test func failedRenderReleasesPendingIDAndRetriesAfterBackoff() throws {
+        let data = try makeTestPDF(pageCount: 2)
+        let documentID = UUID()
+        let store = BackgroundPageStore(layer: .thumbnail)
+        store.publishOnMain = false
+        store.retryBackoffBase = 0.03
+        store.retryBackoffCap = 0.12
+        let lock = NSLock()
+        var attempts = 0
+
+        Self.sharedRenderOverrideLock.lock()
+        defer {
+            BackgroundRenderingCoordinator.shared.renderOverride = nil
+            Self.sharedRenderOverrideLock.unlock()
+            RenderCache.shared.removeAll(documentID: documentID)
+        }
+        BackgroundRenderingCoordinator.shared.renderOverride = { targetDocument, job in
+            guard targetDocument == documentID, job.pageIndex == 0 else {
+                return try? BackgroundPageRenderer.renderPage(
+                    data: job.data, pageIndex: job.pageIndex, targetPixelSize: job.targetPixelSize
+                )
+            }
+            lock.lock()
+            attempts += 1
+            let current = attempts
+            lock.unlock()
+            guard current == 1 else {
+                return RenderedImage(image: NSImage(size: NSSize(width: 8, height: 8)), pixelWidth: 8, pixelHeight: 8)
+            }
+            return nil
+        }
+
+        let bounds = CGSize(width: 200, height: 100)
+        let size = CGSize(width: 110, height: 150)
+        func requestPage(_ index: Int) {
+            store.request(documentID: documentID, data: data, pageIndex: index, pageBounds: bounds, rotation: 0, size: size)
+            BackgroundRenderingCoordinator.shared.flush()
+        }
+        let key = BackgroundPageStore.cacheKey(
+            layer: .thumbnail, documentID: documentID, pageIndex: 0,
+            pageBounds: bounds, rotation: 0, size: size
+        )
+        let otherKey = BackgroundPageStore.cacheKey(
+            layer: .thumbnail, documentID: documentID, pageIndex: 1,
+            pageBounds: bounds, rotation: 0, size: size
+        )
+
+        requestPage(0)
+        #expect(attempts == 1)
+        #expect(RenderCache.shared.image(layer: .thumbnail, key: key) == nil)
+
+        // 退避窗口内同键重复请求不得触发重试风暴。
+        for _ in 0..<8 { requestPage(0) }
+        #expect(attempts == 1)
+        // 同文档其他键的渲染不受影响。
+        requestPage(1)
+        #expect(RenderCache.shared.image(layer: .thumbnail, key: otherKey) != nil)
+
+        Thread.sleep(forTimeInterval: 0.06)
+        requestPage(0)
+        #expect(attempts == 2)
+        #expect(RenderCache.shared.image(layer: .thumbnail, key: key) != nil)
+    }
+
+    @MainActor @Test func consecutiveFailuresBackOffExponentiallyUpToCap() throws {
+        let data = try makeTestPDF(pageCount: 1)
+        let documentID = UUID()
+        let store = BackgroundPageStore(layer: .document)
+        store.publishOnMain = false
+        store.retryBackoffBase = 0.03
+        store.retryBackoffCap = 0.12
+        let lock = NSLock()
+        var attempts = 0
+
+        Self.sharedRenderOverrideLock.lock()
+        defer {
+            BackgroundRenderingCoordinator.shared.renderOverride = nil
+            Self.sharedRenderOverrideLock.unlock()
+            RenderCache.shared.removeAll(documentID: documentID)
+        }
+        BackgroundRenderingCoordinator.shared.renderOverride = { targetDocument, job in
+            guard targetDocument == documentID else {
+                return try? BackgroundPageRenderer.renderPage(
+                    data: job.data, pageIndex: job.pageIndex, targetPixelSize: job.targetPixelSize
+                )
+            }
+            lock.lock()
+            attempts += 1
+            lock.unlock()
+            return nil
+        }
+
+        let bounds = CGSize(width: 200, height: 100)
+        let size = CGSize(width: 760, height: 1080)
+        func hit() {
+            store.request(documentID: documentID, data: data, pageIndex: 0, pageBounds: bounds, rotation: 0, size: size)
+            BackgroundRenderingCoordinator.shared.flush()
+        }
+
+        hit()
+        #expect(attempts == 1)
+        for _ in 0..<6 { hit() }
+        #expect(attempts == 1)
+
+        Thread.sleep(forTimeInterval: 0.06)
+        hit()
+        #expect(attempts == 2)
+        for _ in 0..<6 { hit() }
+        #expect(attempts == 2)
+
+        Thread.sleep(forTimeInterval: 0.09)
+        hit()
+        #expect(attempts == 3)
+        for _ in 0..<6 { hit() }
+        #expect(attempts == 3)
+
+        // 退避达到上限后仍可继续重试。
+        Thread.sleep(forTimeInterval: 0.15)
+        hit()
+        #expect(attempts == 4)
+    }
+
+    @MainActor private func waitUntil(_ condition: () -> Bool, timeout: TimeInterval = 5) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            if Date() >= deadline { return false }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return true
+    }
+
+    @MainActor @Test func failureAutoWakeupsAreCappedAndInteractionStillRetries() async throws {
+        let data = try makeTestPDF(pageCount: 1)
+        let documentID = UUID()
+        let store = BackgroundPageStore(layer: .thumbnail)
+        store.publishOnMain = true
+        store.retryBackoffBase = 0.02
+        store.retryBackoffCap = 0.02
+        store.maxAutoWakeups = 2
+        var notifications = 0
+        let cancellable = store.objectWillChange.sink { notifications += 1 }
+        defer {
+            cancellable.cancel()
+            BackgroundRenderingCoordinator.shared.renderOverride = nil
+            RenderCache.shared.removeAll(documentID: documentID)
+        }
+        var attempts = 0
+        let lock = NSLock()
+        BackgroundRenderingCoordinator.shared.renderOverride = { targetDocument, job in
+            guard targetDocument == documentID else {
+                return try? BackgroundPageRenderer.renderPage(
+                    data: job.data, pageIndex: job.pageIndex, targetPixelSize: job.targetPixelSize
+                )
+            }
+            lock.lock()
+            attempts += 1
+            lock.unlock()
+            return nil
+        }
+
+        let bounds = CGSize(width: 200, height: 100)
+        let size = CGSize(width: 110, height: 150)
+        func failOnce() {
+            store.request(documentID: documentID, data: data, pageIndex: 0, pageBounds: bounds, rotation: 0, size: size)
+            BackgroundRenderingCoordinator.shared.flush()
+        }
+        func currentAttempts() -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return attempts
+        }
+        func failOnceAfterBackoff(reaching expectedAttempts: Int) async {
+            for _ in 0..<100 {
+                failOnce()
+                if currentAttempts() >= expectedAttempts { return }
+                if await waitUntil({ currentAttempts() >= expectedAttempts }, timeout: 0.05) { return }
+            }
+            Issue.record("退避后未能在期限内重试")
+        }
+
+        failOnce()
+        #expect(await waitUntil({ notifications == 1 }))
+        #expect(notifications == 1)
+        #expect(currentAttempts() == 1)
+
+        await failOnceAfterBackoff(reaching: 2)
+        #expect(await waitUntil({ notifications == 2 }))
+        #expect(notifications == 2)
+        #expect(currentAttempts() == 2)
+
+        // 永久失败时不再无限自动唤醒，但后续正常交互仍可发起重试。
+        await failOnceAfterBackoff(reaching: 3)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        #expect(notifications == 2)
+        #expect(currentAttempts() == 3)
+        await failOnceAfterBackoff(reaching: 4)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        #expect(notifications == 2)
+        #expect(currentAttempts() == 4)
+    }
+
+    @MainActor @Test func invalidatedFailureWakeupDoesNotNotify() async throws {
+        let data = try makeTestPDF(pageCount: 1)
+        let documentID = UUID()
+        let store = BackgroundPageStore(layer: .thumbnail)
+        store.publishOnMain = true
+        store.retryBackoffBase = 0.08
+        store.retryBackoffCap = 0.08
+        var notifications = 0
+        let cancellable = store.objectWillChange.sink { notifications += 1 }
+        defer {
+            cancellable.cancel()
+            BackgroundRenderingCoordinator.shared.renderOverride = nil
+            RenderCache.shared.removeAll(documentID: documentID)
+        }
+        BackgroundRenderingCoordinator.shared.renderOverride = { targetDocument, job in
+            guard targetDocument == documentID else {
+                return try? BackgroundPageRenderer.renderPage(
+                    data: job.data, pageIndex: job.pageIndex, targetPixelSize: job.targetPixelSize
+                )
+            }
+            return nil
+        }
+
+        store.request(documentID: documentID, data: data, pageIndex: 0,
+                      pageBounds: CGSize(width: 200, height: 100), rotation: 0,
+                      size: CGSize(width: 110, height: 150))
+        BackgroundRenderingCoordinator.shared.flush()
+        store.invalidate(documentID: documentID)
+        let baseline = notifications
+        try await Task.sleep(nanoseconds: 300_000_000)
+        #expect(notifications == baseline)
     }
 
     @Test func fiveHundredPageThumbnailsDoNotBlockMainThread() throws {

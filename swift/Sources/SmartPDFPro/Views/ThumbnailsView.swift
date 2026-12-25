@@ -62,7 +62,8 @@ struct ThumbnailsView: NSViewRepresentable {
                 DispatchQueue.main.async { self?.reloadLayout(immediately: false) }
             }
             thumbObserver = thumbnails.objectWillChange.sink { [weak self] in
-                DispatchQueue.main.async { self?.reloadVisibleTiles() }
+                // 存储在主线程通知，立即取图以免下一批渲染结果先淘汰可见页。
+                self?.reloadVisibleTiles()
             }
         }
 

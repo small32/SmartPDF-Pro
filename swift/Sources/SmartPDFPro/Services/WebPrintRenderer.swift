@@ -74,25 +74,27 @@ final class WebPrintRenderer: NSObject {
         super.init()
     }
 
-    /// 依次渲染每个 URL，返回按页切好的位图页；完成后回调 (已完成数, 总数)。
+    /// 依次渲染每个 URL，逐页交给 onPage 写出后立即释放位图；完成后回调 (已完成章节数, 总章节数)。
     func render(
         urls: [URL],
         resourceRoot: URL?,
-        onProgress: ((Int, Int) -> Void)? = nil
-    ) async throws -> [PrintBitmapPage] {
+        onProgress: ((Int, Int) -> Void)? = nil,
+        onPage: (PrintBitmapPage) throws -> Void
+    ) async throws {
         let fileURLs = urls.filter { $0.isFileURL }
         guard !fileURLs.isEmpty else { throw WebPrintRendererError.noPages }
-        var pages: [PrintBitmapPage] = []
+        var produced = 0
         for (index, url) in fileURLs.enumerated() {
             if isCancelled() { throw WebPrintRendererError.cancelled }
-            let rendered = try await render(url: url, resourceRoot: resourceRoot)
-            pages.append(contentsOf: rendered)
+            try await render(url: url, resourceRoot: resourceRoot) { page in
+                try onPage(page)
+                produced += 1
+            }
             onProgress?(index + 1, fileURLs.count)
             // 让出主线程，避免长转换冻结 UI。
             await Task.yield()
         }
-        guard !pages.isEmpty else { throw WebPrintRendererError.noPages }
-        return pages
+        guard produced > 0 else { throw WebPrintRendererError.noPages }
     }
 
     /// 排版预检：只加载并测量各章节的内容高度与逐页输出分辨率，不生成整章位图。
@@ -190,7 +192,11 @@ final class WebPrintRenderer: NSObject {
 
     // MARK: - 单页渲染
 
-    private func render(url: URL, resourceRoot: URL?) async throws -> [PrintBitmapPage] {
+    private func render(
+        url: URL,
+        resourceRoot: URL?,
+        onPage: (PrintBitmapPage) throws -> Void
+    ) async throws {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.defaultWebpagePreferences.allowsContentJavaScript = false
@@ -240,8 +246,6 @@ final class WebPrintRenderer: NSObject {
         webView.frame = CGRect(x: 0, y: 0, width: options.pageWidthPt, height: contentHeight)
         await Task.yield()
 
-        var pages: [PrintBitmapPage] = []
-        pages.reserveCapacity(sliceHeights.count)
         var offsetY: CGFloat = 0
         for sliceHeight in sliceHeights {
             if isCancelled() { throw WebPrintRendererError.cancelled }
@@ -256,7 +260,7 @@ final class WebPrintRenderer: NSObject {
             snapshotConfig.rect = CGRect(x: 0, y: offsetY, width: options.pageWidthPt, height: sliceHeight)
             // snapshotWidth 控制返回位图的宽度（pt）；按本页目标像素宽度请求足够清晰的源图。
             snapshotConfig.snapshotWidth = NSNumber(value: Double(options.pageWidthPt * scale))
-            let image: NSImage = try await watch(timeout: options.snapshotTimeout) { completion in
+            var snapshotImage: NSImage? = try await watch(timeout: options.snapshotTimeout) { completion in
                 webView.takeSnapshot(with: snapshotConfig) { snapshot, error in
                     if let snapshot {
                         completion(.success(snapshot))
@@ -268,15 +272,19 @@ final class WebPrintRenderer: NSObject {
             // 打印页尺寸由布局参数决定，而不是快照返回的带小数/密度的 image.size：
             // 每页 MediaBox 宽度精确等于纸张宽度，高度等于该页图块高度。
             let sizePt = CGSize(width: options.pageWidthPt, height: sliceHeight)
-            guard let bitmap = pixelImage(from: image, scale: scale, fallbackSizePt: sizePt) else {
-                throw WebPrintRendererError.snapshotFailed("位图转换失败")
+            try autoreleasepool {
+                guard let image = snapshotImage,
+                      let bitmap = pixelImage(from: image, scale: scale, fallbackSizePt: sizePt) else {
+                    throw WebPrintRendererError.snapshotFailed("位图转换失败")
+                }
+                let page = PrintBitmapPage(image: bitmap.image, boundsPt: CGRect(origin: .zero, size: sizePt))
+                try onPage(page)
             }
-            pages.append(PrintBitmapPage(image: bitmap.image, boundsPt: CGRect(origin: .zero, size: sizePt)))
+            snapshotImage = nil
             offsetY += sliceHeight
             // 每页之间让出主线程，长章节转换时界面与取消按钮保持响应。
             await Task.yield()
         }
-        return pages
     }
 
     // MARK: - 位图与切片

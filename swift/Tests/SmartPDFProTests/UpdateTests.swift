@@ -263,7 +263,7 @@ struct UpdateVerificationTests {
         #expect(keygen.terminationStatus == 0)
 
         let signersURL = dir.appendingPathComponent("update-signers")
-        // allowed signers 格式：principal + 空白 + OpenSSH 公钥（与 packaging/update-signers 一致）。
+        // allowed signers 格式：principal + 空白 + OpenSSH 公钥（与 Resources/update-signers 一致）。
         var signersData = Data("smartpdf ".utf8)
         signersData.append(try Data(contentsOf: URL(fileURLWithPath: key.path + ".pub")))
         try signersData.write(to: signersURL)
@@ -305,6 +305,110 @@ struct UpdateServiceStateTests {
         #expect(service.installable == nil)
         #expect(service.stagedPackage == nil)
         #expect(service.installLocationProblem == nil)
+    }
+}
+
+// MARK: - 检查与安装互斥
+
+@Suite("检查与安装互斥")
+@MainActor
+struct UpdateCheckInstallExclusionTests {
+    private actor CheckGate {
+        private var continuation: CheckedContinuation<Void, Never>?
+        private var opened = false
+
+        func wait() async {
+            if opened { return }
+            await withCheckedContinuation { continuation = $0 }
+        }
+
+        func open() {
+            opened = true
+            continuation?.resume()
+            continuation = nil
+        }
+    }
+
+    private func makeService() -> UpdateService {
+        let service = UpdateService()
+        service.preferences = Preferences(defaults: UserDefaults(suiteName: "UpdateExclusionTests.\(UUID().uuidString)")!)
+        return service
+    }
+
+    private func makeUpdate(digest: String = String(repeating: "a", count: 64)) -> InstallableUpdate {
+        let archive = UpdateAsset(
+            name: "SmartPDF-Pro-Swift-macOS-arm64.zip",
+            browserDownloadURL: URL(string: "https://github.com/small32/SmartPDF-Pro/releases/download/swift-v0.6.1/archive.zip")!,
+            size: 1024, digest: "sha256:\(digest)"
+        )
+        let signature = UpdateAsset(
+            name: "SmartPDF-Pro-Swift-macOS-arm64.zip.sig",
+            browserDownloadURL: URL(string: "https://github.com/small32/SmartPDF-Pro/releases/download/swift-v0.6.1/archive.zip.sig")!,
+            size: 200, digest: nil
+        )
+        return InstallableUpdate(archive: archive, signature: signature, sha256: digest)
+    }
+
+    private func makeRelease(tag: String, digest: String) throws -> UpdateRelease {
+        let json = """
+        {
+          "tag_name": "\(tag)", "name": null, "body": null,
+          "html_url": "https://github.com/small32/SmartPDF-Pro/releases/tag/\(tag)",
+          "draft": false, "prerelease": false,
+          "assets": [
+            { "name": "SmartPDF-Pro-Swift-macOS-arm64.zip",
+              "browser_download_url": "https://github.com/small32/SmartPDF-Pro/releases/download/\(tag)/archive.zip",
+              "size": 1024, "digest": "sha256:\(digest)" },
+            { "name": "SmartPDF-Pro-Swift-macOS-arm64.zip.sig",
+              "browser_download_url": "https://github.com/small32/SmartPDF-Pro/releases/download/\(tag)/archive.zip.sig",
+              "size": 200, "digest": null }
+          ]
+        }
+        """
+        return try JSONDecoder().decode(UpdateRelease.self, from: Data(json.utf8))
+    }
+
+    @Test func installCannotStartWhileCheckMayInvalidateStagedPackage() async throws {
+        let service = makeService()
+        service.signatureFetcher = { _, _ in Data("signature".utf8) }
+        service.archiveFetcher = { _, _ in
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("update-exclusion-\(UUID().uuidString).zip")
+            try Data("archive".utf8).write(to: url)
+            return url
+        }
+        service.archiveVerifier = { _, _, _ in }
+        service.downloadAndVerify(makeUpdate())
+        let idleDeadline = Date().addingTimeInterval(5)
+        while service.isDownloading && Date() < idleDeadline {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        let staged = try #require(service.stagedPackage)
+        let stagedURL = staged.archiveURL
+        #expect(FileManager.default.fileExists(atPath: stagedURL.path))
+
+        let gate = CheckGate()
+        service.releaseFetcher = {
+            await gate.wait()
+            return [try self.makeRelease(tag: "swift-v0.9.0", digest: String(repeating: "b", count: 64))]
+        }
+        let checkTask = Task { await service.check() }
+        let checkDeadline = Date().addingTimeInterval(5)
+        while !service.isChecking && Date() < checkDeadline {
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        #expect(service.isChecking)
+        #expect(service.isUpdateBusy, "检查中必须使安装入口与按钮共同进入忙碌状态")
+
+        service.startInstall()
+        #expect(!service.isInstalling, "检查未结束时不得启动安装并读取可能被作废的暂存包")
+        #expect(FileManager.default.fileExists(atPath: stagedURL.path))
+
+        await gate.open()
+        await checkTask.value
+        #expect(!service.isUpdateBusy)
+        #expect(!service.isInstalling)
+        #expect(service.stagedPackage == nil, "新发布使旧暂存包失效后应丢弃")
+        #expect(!FileManager.default.fileExists(atPath: stagedURL.path))
     }
 }
 

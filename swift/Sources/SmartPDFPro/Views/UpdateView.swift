@@ -68,10 +68,10 @@ struct UpdateView: View {
                 if service.isDownloading {
                     Button("取消下载") { service.cancelDownload() }
                 }
-                if service.isUpdateAvailable, !service.isDownloading, let installable = service.installable {
+                if service.isUpdateAvailable, !service.isUpdateBusy, let installable = service.installable {
                     if service.stagedPackage != nil {
                         Button("安装并重新启动") { service.startInstall() }
-                            .disabled(installBlockReason != nil || !preferences.allowsOnlineInstall)
+                            .disabled(service.isUpdateBusy || installBlockReason != nil || !preferences.allowsOnlineInstall)
                             .keyboardShortcut(.defaultAction)
                     } else if preferences.allowsOnlineInstall {
                         Button("下载更新（\(String(format: "%.1f", Double(installable.archive.size) / 1_000_000)) MB）") {
@@ -93,7 +93,7 @@ struct UpdateView: View {
                     }
                 }
                 Button("重新检查") { Task { await service.check() } }
-                    .disabled(service.isDownloading || service.isInstalling)
+                    .disabled(service.isUpdateBusy)
                 Button("关闭") { store.isUpdatePanelPresented = false }
                     .disabled(service.isInstalling)
             }
@@ -106,6 +106,7 @@ struct UpdateView: View {
 
     /// 安装前置检查：未保存文档、打印任务、安装位置（与 Rust 版 app.rs 的 blocked 一致）。
     private var installBlockReason: String? {
+        if service.isChecking { return "正在检查更新，请等待检查完成后再安装。" }
         if service.isInstalling { return "正在安装，请等待新版启动确认…" }
         if store.tabs.contains(where: \.isDirty) {
             return "有未保存的 PDF 修改，请先保存或关闭相应标签。"

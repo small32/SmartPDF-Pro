@@ -1,3 +1,4 @@
+import Combine
 import Darwin
 import Foundation
 import Testing
@@ -158,17 +159,19 @@ struct UpdateTransportTests {
         let archive = asset(URL(string: "http://127.0.0.1:\(server.port)/archive")!, size: total)
         service.downloadAndVerify(installable(archive))
         #expect(service.isDownloading)
+        // 订阅已发布值而非定时轮询：避免主线程拥塞时漏采中间进度，且不降低阈值。
         var observed: [Double] = []
+        let subscription = service.$downloadProgress.sink { value in
+            if let value { observed.append(value) }
+        }
+        defer { subscription.cancel() }
         let deadline = Date().addingTimeInterval(10)
         while service.isDownloading && Date() < deadline {
-            if let progress = service.downloadProgress { observed.append(progress) }
             try await Task.sleep(nanoseconds: 5_000_000)
         }
         #expect(!service.isDownloading)
         #expect(service.errorMessage == nil)
         #expect(observed.contains { $0 > 0 && $0 < 1 }, "真实传输中必须观察到中间进度，实际=\(observed)")
-        // URLSession 可能把末尾若干块合并到完成回调，并行负载下采样也可能较粗，
-        // 但进度条必须在传输过程中持续前进到显著比例，而不是停在初始 0%。
         #expect((observed.max() ?? 0) >= 0.5, "传输完成前进度应持续增长，实际=\(observed)")
         #expect(service.downloadProgress == nil)
         let staged = try #require(service.stagedPackage)
@@ -177,6 +180,49 @@ struct UpdateTransportTests {
         let stagedURL = staged.archiveURL
         service.setAvailability(false)
         #expect(!FileManager.default.fileExists(atPath: stagedURL.path))
+    }
+
+    @Test func archiveDownloadDelegateReportsLiveProgressBytes() async throws {
+        let total = 96 * 1024
+        let payload = Data((0..<total).map { UInt8(($0 * 31 + 7) & 0xFF) })
+        let server = try LocalHTTPTestServer { path, client in
+            guard path == "/archive" else {
+                _ = Self.sendAll(client, Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+                return
+            }
+            let header = "HTTP/1.1 200 OK\r\nContent-Length: \(total)\r\nConnection: close\r\n\r\n"
+            guard Self.sendAll(client, Data(header.utf8)) else { return }
+            let chunkSize = 8 * 1024
+            var offset = 0
+            while offset < total {
+                let end = min(offset + chunkSize, total)
+                guard Self.sendAll(client, payload.subdata(in: offset..<end)) else { return }
+                offset = end
+                usleep(220_000)
+            }
+        }
+        defer { server.stop() }
+        let delegate = ArchiveDownloadDelegate()
+        delegate.limit = Int64(total)
+        let lock = NSLock()
+        var written: [Int64] = []
+        var expectedValues: [Int64?] = []
+        delegate.onProgress = { bytes, expected in
+            lock.withLock {
+                written.append(bytes)
+                expectedValues.append(expected)
+            }
+        }
+        let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        let location = try await delegate.download(URL(string: "http://127.0.0.1:\(server.port)/archive")!, session: session)
+        defer { try? FileManager.default.removeItem(at: location) }
+        let (samples, expecteds) = lock.withLock { (written, expectedValues) }
+        #expect(try Data(contentsOf: location) == payload)
+        #expect(samples.count >= 2, "真实 URLSession 下载应产生多次 didWriteData，实际=\(samples)")
+        #expect(samples == samples.sorted(), "进度字节应单调增长，实际=\(samples)")
+        #expect(expecteds.allSatisfy { $0 == Int64(total) }, "Content-Length 应送达进度回调，实际=\(expecteds)")
+        #expect((samples.max() ?? 0) >= Int64(total) / 2, "传输层回调必须真实送达过半进度，实际=\(samples)")
     }
 
     @Test func productionPathAbortsWhenStreamExceedsLimit() async throws {
@@ -192,7 +238,7 @@ struct UpdateTransportTests {
             while offset < total {
                 let end = min(offset + chunkSize, total)
                 guard Self.sendAll(client, payload.subdata(in: offset..<end)) else { return }
-                sentLock.lock(); sentTotal += end - offset; sentLock.unlock()
+                sentLock.withLock { sentTotal += end - offset }
                 offset = end
                 usleep(8_000)
             }
@@ -211,7 +257,7 @@ struct UpdateTransportTests {
                 return
             }
         }
-        sentLock.lock(); let sent = sentTotal; sentLock.unlock()
+        let sent = sentLock.withLock { sentTotal }
         #expect(sent >= limit, "服务端至少发送到超过上限附近，实际=\(sent)")
         #expect(sent < total / 2, "URLSessionDownloadTask 应在传输中途取消，不必接收完整 2MB，实际发送=\(sent)")
     }
@@ -261,5 +307,157 @@ struct UpdateTransportTests {
         #expect(delegate.httpStatusCode == 200)
         #expect(try Data(contentsOf: location) == body)
         #expect(!progress.isEmpty, "真实下载字节回调应送达代理")
+    }
+
+    private func waitUntilIdle(_ service: UpdateService, timeout: TimeInterval = 10) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while service.isDownloading && Date() < deadline {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        #expect(!service.isDownloading)
+    }
+
+    @Test func signatureFetchAbortsOversizedStreamBeforeReadingWholeBody() async throws {
+        let total = 2 * 1024 * 1024
+        let payload = Data(repeating: 0x7A, count: total)
+        let sentLock = NSLock()
+        var sentTotal = 0
+        let server = try LocalHTTPTestServer { _, client in
+            let header = "HTTP/1.1 200 OK\r\nContent-Length: \(total)\r\nConnection: close\r\n\r\n"
+            guard Self.sendAll(client, Data(header.utf8)) else { return }
+            let chunkSize = 32 * 1024
+            var offset = 0
+            while offset < total {
+                let end = min(offset + chunkSize, total)
+                guard Self.sendAll(client, payload.subdata(in: offset..<end)) else { return }
+                sentLock.withLock { sentTotal += end - offset }
+                offset = end
+                usleep(8_000)
+            }
+        }
+        defer { server.stop() }
+        let service = makeService()
+        service.archiveStartValidator = { _ in true }
+        var archiveRequested = false
+        service.archiveFetcher = { _, _ in
+            archiveRequested = true
+            throw CancellationError()
+        }
+        let archive = asset(URL(string: "http://127.0.0.1:\(server.port)/archive")!, size: total)
+        let base = installable(archive, signatureSize: 16_384)
+        let update = InstallableUpdate(
+            archive: base.archive,
+            signature: UpdateAsset(
+                name: base.signature.name,
+                browserDownloadURL: URL(string: "http://127.0.0.1:\(server.port)/sig")!,
+                size: 16_384, digest: nil
+            ),
+            sha256: base.sha256
+        )
+        service.downloadAndVerify(update)
+        try await waitUntilIdle(service)
+        let sent = sentLock.withLock { sentTotal }
+        #expect(service.errorMessage?.contains("无效") == true,
+                "超限签名响应应作为 badResponse 报告，实际=\(service.errorMessage ?? "nil")")
+        #expect(service.stagedPackage == nil)
+        #expect(!archiveRequested)
+        #expect(sent >= 16_384, "服务端至少应发送到上限附近，实际=\(sent)")
+        #expect(sent < total / 2, "签名响应应在接收中途取消，实际发送=\(sent)")
+    }
+
+    @Test func signatureFetchAppliesRedirectPolicyOnEveryHop() async throws {
+        let body = Data("SIGNATURE".utf8)
+        let lock = NSLock()
+        var hitSecond = false
+        var hitFinal = false
+        let server = try LocalHTTPTestServer { path, client in
+            switch path {
+            case "/sig1":
+                _ = Self.sendAll(client, Data("HTTP/1.1 302 Found\r\nLocation: /sig2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+            case "/sig2":
+                lock.withLock { hitSecond = true }
+                _ = Self.sendAll(client, Data("HTTP/1.1 302 Found\r\nLocation: /sig3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+            case "/sig3":
+                lock.withLock { hitFinal = true }
+                let header = "HTTP/1.1 200 OK\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+                _ = Self.sendAll(client, Data(header.utf8))
+                _ = Self.sendAll(client, body)
+            default:
+                _ = Self.sendAll(client, Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+            }
+        }
+        defer { server.stop() }
+        let service = makeService()
+        service.archiveStartValidator = { _ in true }
+        service.redirectValidator = { $0?.path == "/sig2" }
+        var archiveRequested = false
+        service.archiveFetcher = { _, _ in
+            archiveRequested = true
+            throw CancellationError()
+        }
+        let archive = asset(URL(string: "http://127.0.0.1:\(server.port)/archive")!, size: body.count)
+        let base = installable(archive, signatureSize: body.count)
+        let update = InstallableUpdate(
+            archive: base.archive,
+            signature: UpdateAsset(
+                name: base.signature.name,
+                browserDownloadURL: URL(string: "http://127.0.0.1:\(server.port)/sig1")!,
+                size: Int64(body.count), digest: nil
+            ),
+            sha256: base.sha256
+        )
+        service.downloadAndVerify(update)
+        try await waitUntilIdle(service)
+        let (reachedSecond, reachedFinal) = lock.withLock { (hitSecond, hitFinal) }
+        #expect(reachedSecond, "第一跳应放行以证明逐跳策略实际生效")
+        #expect(!reachedFinal, "第二跳必须被逐跳策略拒绝")
+        #expect(service.errorMessage?.contains("无效") == true)
+        #expect(!archiveRequested)
+    }
+
+    @Test func signatureFetchDeliversBodyThroughAllowedRedirect() async throws {
+        let body = Data("SIGNED-BYTES".utf8)
+        let server = try LocalHTTPTestServer { path, client in
+            switch path {
+            case "/sig-redirect":
+                _ = Self.sendAll(client, Data("HTTP/1.1 302 Found\r\nLocation: /sig-final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+            case "/sig-final":
+                let header = "HTTP/1.1 200 OK\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+                _ = Self.sendAll(client, Data(header.utf8))
+                _ = Self.sendAll(client, body)
+            default:
+                _ = Self.sendAll(client, Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+            }
+        }
+        defer { server.stop() }
+        let service = makeService()
+        service.archiveStartValidator = { _ in true }
+        service.redirectValidator = { $0?.host == "127.0.0.1" }
+        var verifiedSignature: Data?
+        service.archiveFetcher = { _, _ in
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("update-sig-\(UUID().uuidString).zip")
+            try Data("archive".utf8).write(to: url)
+            return url
+        }
+        service.archiveVerifier = { _, signature, _ in verifiedSignature = signature }
+        let archive = asset(URL(string: "http://127.0.0.1:\(server.port)/archive")!, size: 7)
+        let base = installable(archive, signatureSize: body.count)
+        let update = InstallableUpdate(
+            archive: base.archive,
+            signature: UpdateAsset(
+                name: base.signature.name,
+                browserDownloadURL: URL(string: "http://127.0.0.1:\(server.port)/sig-redirect")!,
+                size: Int64(body.count), digest: nil
+            ),
+            sha256: base.sha256
+        )
+        service.downloadAndVerify(update)
+        try await waitUntilIdle(service)
+        #expect(service.errorMessage == nil)
+        #expect(verifiedSignature == body, "受控传输应把签名响应体原样交给验签层")
+        let staged = try #require(service.stagedPackage)
+        let stagedURL = staged.archiveURL
+        service.setAvailability(false)
+        #expect(!FileManager.default.fileExists(atPath: stagedURL.path))
     }
 }

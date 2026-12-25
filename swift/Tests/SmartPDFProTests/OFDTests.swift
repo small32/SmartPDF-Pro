@@ -79,10 +79,11 @@ private struct PageBitmap {
     let width: Int
     let height: Int
     let pixels: [UInt8]
+    var pxPerMM: Double = 72.0 / 25.4
 
     /// 以“距页面顶部的毫米”为坐标取样。
     func colorAt(xMM: Double, yMM: Double) -> (r: Int, g: Int, b: Int) {
-        let pxPerMM = 72.0 / 25.4
+        let pxPerMM = self.pxPerMM
         let x = min(max(Int(xMM * pxPerMM), 0), width - 1)
         let y = min(max(Int(yMM * pxPerMM), 0), height - 1)
         let base = y * width * 4 + x * 4
@@ -91,7 +92,7 @@ private struct PageBitmap {
 
     /// 区域内是否存在接近黑色的描边像素（三个通道都低；纯红填充不会误判）。
     func hasBlackPixel(xMM: Double, yMM: Double, wMM: Double, hMM: Double, threshold: Int = 100) -> Bool {
-        let pxPerMM = 72.0 / 25.4
+        let pxPerMM = self.pxPerMM
         let x0 = min(max(Int(xMM * pxPerMM), 0), width - 1)
         let y0 = min(max(Int(yMM * pxPerMM), 0), height - 1)
         let x1 = min(max(Int((xMM + wMM) * pxPerMM), 0), width)
@@ -108,7 +109,7 @@ private struct PageBitmap {
     }
 
     func hasBluePixel(xMM: Double, yMM: Double, wMM: Double, hMM: Double) -> Bool {
-        let pxPerMM = 72.0 / 25.4
+        let pxPerMM = self.pxPerMM
         let x0 = min(max(Int(xMM * pxPerMM), 0), width - 1)
         let y0 = min(max(Int(yMM * pxPerMM), 0), height - 1)
         let x1 = min(max(Int((xMM + wMM) * pxPerMM), 0), width)
@@ -124,7 +125,7 @@ private struct PageBitmap {
 
     /// 区域内是否存在暗于 threshold 的像素（用于文字/线条存在性）。
     func hasDarkPixel(xMM: Double, yMM: Double, wMM: Double, hMM: Double, threshold: Int = 200) -> Bool {
-        let pxPerMM = 72.0 / 25.4
+        let pxPerMM = self.pxPerMM
         let x0 = min(max(Int(xMM * pxPerMM), 0), width - 1)
         let y0 = min(max(Int(yMM * pxPerMM), 0), height - 1)
         let x1 = min(max(Int((xMM + wMM) * pxPerMM), 0), width)
@@ -141,11 +142,12 @@ private struct PageBitmap {
     }
 }
 
-private func renderBitmap(_ pdf: PDFDocument, page index: Int) throws -> PageBitmap {
+private func renderBitmap(_ pdf: PDFDocument, page index: Int,
+                          scale: CGFloat = 1, contentWidthMM: Double? = nil) throws -> PageBitmap {
     let page = try #require(pdf.page(at: index))
     let bounds = page.bounds(for: .mediaBox)
-    let width = Int(bounds.width.rounded())
-    let height = Int(bounds.height.rounded())
+    let width = Int((bounds.width * scale).rounded())
+    let height = Int((bounds.height * scale).rounded())
     // bytesPerRow 必须显式等于 width*4：默认 0 会被 CoreGraphics 对齐填充，
     // 而下面的 PageBitmap 采样按紧密行距读取，否则像素会整体错位。
     guard width > 0, height > 0,
@@ -156,6 +158,7 @@ private func renderBitmap(_ pdf: PDFDocument, page index: Int) throws -> PageBit
     }
     ctx.setFillColor(CGColor(gray: 1, alpha: 1))
     ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    if scale != 1 { ctx.scaleBy(x: scale, y: scale) }
     page.draw(with: .mediaBox, to: ctx)
     let image = try #require(ctx.makeImage())
     var pixels = [UInt8](repeating: 0, count: width * height * 4)
@@ -163,7 +166,8 @@ private func renderBitmap(_ pdf: PDFDocument, page index: Int) throws -> PageBit
         throw NSError(domain: "OFDTests", code: 2)
     }
     CFDataGetBytes(data, CFRange(location: 0, length: pixels.count), &pixels)
-    return PageBitmap(width: width, height: height, pixels: pixels)
+    let pxPerMM = contentWidthMM.map { Double(width) / $0 } ?? mmToPt * Double(scale)
+    return PageBitmap(width: width, height: height, pixels: pixels, pxPerMM: pxPerMM)
 }
 
 private let ofdHeader = """
@@ -204,15 +208,15 @@ private func pageXML(layerXML: String, prefix: String = "") -> String {
     """
 }
 
-/// 上蓝下红的 2×2 PNG，用于检验图像方向。
-private func twoTonePNGData() throws -> Data {
+/// 上蓝下红的 PNG，用于检验图像方向与像素预算。
+private func twoTonePNGData(width: Int = 2, height: Int = 2) throws -> Data {
     let cs = CGColorSpaceCreateDeviceRGB()
-    let ctx = CGContext(data: nil, width: 2, height: 2, bitsPerComponent: 8, bytesPerRow: 0,
+    let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                         space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
     ctx.setFillColor(CGColor(red: 0, green: 0, blue: 1, alpha: 1))
-    ctx.fill(CGRect(x: 0, y: 1, width: 2, height: 1))
+    ctx.fill(CGRect(x: 0, y: height / 2, width: width, height: (height + 1) / 2))
     ctx.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
-    ctx.fill(CGRect(x: 0, y: 0, width: 2, height: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height / 2))
     let image = try #require(ctx.makeImage())
     let data = NSMutableData()
     let dest = try #require(CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil))
@@ -410,6 +414,259 @@ struct OFDTests {
         #expect(top.b > 200 && top.r < 60)
         let bottom = bitmap.colorAt(xMM: 70, yMM: 65)
         #expect(bottom.r > 200 && bottom.g < 60)
+    }
+
+    @Test func compositeImageInheritsParentMatrixAndClip() throws {
+        let png = try twoTonePNGData()
+        let res = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <ofd:Res xmlns:ofd="http://www.ofdspec.org/2016">
+          <ofd:MultiMedias>
+            <ofd:MultiMedia ID="img1"><ofd:MediaFile>media/img.png</ofd:MediaFile></ofd:MultiMedia>
+          </ofd:MultiMedias>
+          <ofd:CompositeGraphicUnits>
+            <ofd:CompositeGraphicUnit ID="unit1"><ofd:Content><ofd:Layer Type="Body">
+              <ofd:ImageObject Boundary="0 0 40 40" ResourceID="img1">
+                <ofd:Clips><ofd:Clip><ofd:Area><ofd:Path Boundary="0 0 20 40">
+                  <ofd:AbbreviatedData>M 0 0 L 20 0 L 20 40 L 0 40 C</ofd:AbbreviatedData>
+                </ofd:Path></ofd:Area></ofd:Clip></ofd:Clips>
+              </ofd:ImageObject>
+            </ofd:Layer></ofd:Content></ofd:CompositeGraphicUnit>
+            <ofd:CompositeGraphicUnit ID="unit2"><ofd:Content><ofd:Layer Type="Body">
+              <ofd:ImageObject Boundary="0 0 40 40" ResourceID="img1"/>
+            </ofd:Layer></ofd:Content></ofd:CompositeGraphicUnit>
+          </ofd:CompositeGraphicUnits>
+        </ofd:Res>
+        """
+        let layer = """
+        <ofd:CompositeObject Boundary="100 40 40 40" CTM="0.5 0 0 0.5 0 0" ResourceID="unit1"/>
+        <ofd:CompositeObject Boundary="140 40 40 40" ResourceID="unit2"/>
+        """
+        let url = try writeTempZip(makeZipData(files: [
+            ("OFD.xml", Data(ofdHeader.utf8)),
+            ("Doc_0/Document.xml", Data(documentXML(body: "\n        <ofd:DocumentRes>Res.xml</ofd:DocumentRes>").utf8)),
+            ("Doc_0/Pages/Page_0/Content.xml", Data(pageXML(layerXML: layer).utf8)),
+            ("Doc_0/Res.xml", Data(res.utf8)),
+            ("Doc_0/media/img.png", png),
+        ]))
+        defer { try? FileManager.default.removeItem(at: url) }
+        let result = try convertOFD(url)
+        #expect(result.warnings.isEmpty, "warnings=\(result.warnings)")
+        let bitmap = try renderBitmap(try #require(result.pdfDocument), page: 0)
+        let topLeft = bitmap.colorAt(xMM: 105, yMM: 45)
+        let bottomLeft = bitmap.colorAt(xMM: 105, yMM: 55)
+        #expect(topLeft.b > 200 && topLeft.r < 60, "复合对象内图片应继承父级平移与缩放：\(topLeft)")
+        #expect(bottomLeft.r > 200 && bottomLeft.g < 60, "图片上下方向应保持：\(bottomLeft)")
+        let clippedRight = bitmap.colorAt(xMM: 115, yMM: 45)
+        let clippedBottomRight = bitmap.colorAt(xMM: 115, yMM: 55)
+        #expect(clippedRight.r > 240 && clippedRight.g > 240 && clippedRight.b > 240,
+                "图片与裁剪必须共用同一父级变换链：\(clippedRight)")
+        #expect(clippedBottomRight.r > 240 && clippedBottomRight.b > 240)
+        let translatedTop = bitmap.colorAt(xMM: 155, yMM: 50)
+        let translatedBottom = bitmap.colorAt(xMM: 155, yMM: 70)
+        #expect(translatedTop.b > 200 && translatedTop.r < 60, "仅平移的复合对象图片应落在父级边界内：\(translatedTop)")
+        #expect(translatedBottom.r > 200 && translatedBottom.g < 60)
+    }
+
+    @Test func largePixelImageIsDownsampledWithinOutputBudget() throws {
+        let png = try twoTonePNGData(width: 2400, height: 1600)
+        let res = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <ofd:Res xmlns:ofd="http://www.ofdspec.org/2016">
+          <ofd:MultiMedias>
+            <ofd:MultiMedia ID="img1"><ofd:MediaFile>media/img.png</ofd:MediaFile></ofd:MultiMedia>
+          </ofd:MultiMedias>
+        </ofd:Res>
+        """
+        let url = try writeTempZip(makeZipData(files: [
+            ("OFD.xml", Data(ofdHeader.utf8)),
+            ("Doc_0/Document.xml", Data(documentXML(body: "\n        <ofd:DocumentRes>Res.xml</ofd:DocumentRes>").utf8)),
+            ("Doc_0/Pages/Page_0/Content.xml", Data(pageXML(layerXML:
+                "<ofd:ImageObject BoundBox=\"40 30 60 40\" ResourceID=\"img1\"/>").utf8)),
+            ("Doc_0/Res.xml", Data(res.utf8)),
+            ("Doc_0/media/img.png", png),
+        ]))
+        defer { try? FileManager.default.removeItem(at: url) }
+        let result = try convertOFD(url)
+        let downsample = result.warnings.first { $0.contains("降采样") && $0.contains("img1") }
+        #expect(downsample?.contains("2400×1600") == true, "warnings=\(result.warnings)")
+        #expect(OFDRenderer.structuredIssues(from: result.warnings).contains {
+            $0.pageIndex == 0 && $0.category == "图像" && $0.message.contains("降采样")
+        })
+        let bitmap = try renderBitmap(try #require(result.pdfDocument), page: 0)
+        let top = bitmap.colorAt(xMM: 70, yMM: 35)
+        let bottom = bitmap.colorAt(xMM: 70, yMM: 65)
+        #expect(top.b > 200 && top.r < 60, "降采样后仍应保持上蓝：\(top)")
+        #expect(bottom.r > 200 && bottom.g < 60, "降采样后仍应保持下红：\(bottom)")
+    }
+
+    @Test func imageSamplingBudgetBoundsExtremeGeometryAndUnknownMetadata() {
+        let budget = OFDImageSamplingBudget.self
+        let maxPixels = Double(budget.maxSourcePixels)
+        let huge = budget.plan(widthPt: 1e300, heightPt: 1e300, sourceWidth: 100_000, sourceHeight: 100_000)
+        #expect(!huge.directDecode)
+        #expect(huge.maxPixelSize >= 1 && huge.maxPixelSize <= budget.maxSide)
+        #expect(Double(huge.maxPixelSize) * Double(huge.maxPixelSize) <= maxPixels)
+
+        let tinySource = budget.plan(widthPt: 1e300, heightPt: 1e300, sourceWidth: 2, sourceHeight: 2)
+        #expect(tinySource.directDecode)
+
+        // 总像素 1MP 未超 16MP，但单边 10000 > 8192，必须禁止直接解码。
+        let wide = budget.plan(widthPt: 4_000, heightPt: 2_000, sourceWidth: 10_000, sourceHeight: 100)
+        #expect(!wide.directDecode, "单边超过 8192 的源图不能直接解码")
+        #expect(wide.maxPixelSize >= 1 && wide.maxPixelSize <= budget.maxSide)
+        #expect(Double(wide.maxPixelSize) * Double(wide.maxPixelSize) <= maxPixels)
+
+        let unknown = budget.plan(widthPt: 100_000, heightPt: 100_000, sourceWidth: nil, sourceHeight: nil)
+        #expect(!unknown.directDecode)
+        #expect(unknown.maxPixelSize >= 1)
+        #expect(Double(unknown.maxPixelSize) * Double(unknown.maxPixelSize) <= maxPixels,
+                "未知元数据回退也不得超过 16MP：\(unknown.maxPixelSize)")
+        #expect(unknown.maxPixelSize <= Int(sqrt(maxPixels)))
+
+        let normal = budget.plan(widthPt: 170, heightPt: 113, sourceWidth: 2, sourceHeight: 2)
+        #expect(normal.directDecode)
+    }
+
+    @Test func wideImageOverSideLimitIsDownsampled() throws {
+        let png = try twoTonePNGData(width: 10_000, height: 100)
+        let res = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <ofd:Res xmlns:ofd="http://www.ofdspec.org/2016">
+          <ofd:MultiMedias>
+            <ofd:MultiMedia ID="img1"><ofd:MediaFile>media/img.png</ofd:MediaFile></ofd:MultiMedia>
+          </ofd:MultiMedias>
+        </ofd:Res>
+        """
+        let url = try writeTempZip(makeZipData(files: [
+            ("OFD.xml", Data(ofdHeader.utf8)),
+            ("Doc_0/Document.xml", Data(documentXML(body: "\n        <ofd:DocumentRes>Res.xml</ofd:DocumentRes>").utf8)),
+            ("Doc_0/Pages/Page_0/Content.xml", Data(pageXML(layerXML:
+                "<ofd:ImageObject BoundBox=\"20 20 100 40\" ResourceID=\"img1\"/>").utf8)),
+            ("Doc_0/Res.xml", Data(res.utf8)),
+            ("Doc_0/media/img.png", png),
+        ]))
+        defer { try? FileManager.default.removeItem(at: url) }
+        let result = try convertOFD(url)
+        #expect(result.warnings.contains { $0.contains("10000×100") && $0.contains("降采样") },
+                "warnings=\(result.warnings)")
+        let bitmap = try renderBitmap(try #require(result.pdfDocument), page: 0)
+        let top = bitmap.colorAt(xMM: 70, yMM: 30)
+        let bottom = bitmap.colorAt(xMM: 70, yMM: 50)
+        #expect(top.b > 200 && top.r < 60, "超单边图像降采样后仍保持上蓝：\(top)")
+        #expect(bottom.r > 200 && bottom.g < 60, "超单边图像降采样后仍保持下红：\(bottom)")
+    }
+
+    @Test func extremeImageScaleDoesNotOverflowBudget() throws {
+        let png = try twoTonePNGData()
+        let res = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <ofd:Res xmlns:ofd="http://www.ofdspec.org/2016">
+          <ofd:MultiMedias>
+            <ofd:MultiMedia ID="img1"><ofd:MediaFile>media/img.png</ofd:MediaFile></ofd:MultiMedia>
+          </ofd:MultiMedias>
+        </ofd:Res>
+        """
+        let url = try writeTempZip(makeZipData(files: [
+            ("OFD.xml", Data(ofdHeader.utf8)),
+            ("Doc_0/Document.xml", Data(documentXML(body: "\n        <ofd:DocumentRes>Res.xml</ofd:DocumentRes>").utf8)),
+            ("Doc_0/Pages/Page_0/Content.xml", Data(pageXML(layerXML:
+                "<ofd:ImageObject BoundBox=\"20 20 20 20\" CTM=\"1e20 0 0 1e20 0 0\" ResourceID=\"img1\"/>").utf8)),
+            ("Doc_0/Res.xml", Data(res.utf8)),
+            ("Doc_0/media/img.png", png),
+        ]))
+        defer { try? FileManager.default.removeItem(at: url) }
+        let result = try convertOFD(url)
+        #expect(result.pageCount == 1)
+        #expect(!result.warnings.contains { $0.contains("图像 img1") }, "warnings=\(result.warnings)")
+    }
+
+    @Test func oversizedPageScalesCanvasAndContentUniformly() throws {
+        let content = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">
+          <ofd:Area><ofd:PhysicalBox>0 0 6000 3000</ofd:PhysicalBox></ofd:Area>
+          <ofd:Content><ofd:Layer Type="Body">
+            <ofd:PathObject Boundary="5900 100 50 50" Fill="true" Stroke="false">
+              <ofd:FillColor Value="255 0 0"/>
+              <ofd:AbbreviatedData>M 0 0 L 50 0 L 50 50 L 0 50 C</ofd:AbbreviatedData>
+            </ofd:PathObject>
+          </ofd:Layer></ofd:Content>
+        </ofd:Page>
+        """
+        let url = try writeTempZip(makeZip(files: [
+            ("OFD.xml", ofdHeader),
+            ("Doc_0/Document.xml", documentXML(body: "")),
+            ("Doc_0/Pages/Page_0/Content.xml", content),
+        ]))
+        defer { try? FileManager.default.removeItem(at: url) }
+        let result = try convertOFD(url)
+        #expect(abs(result.pageSizes[0].width - 14_000) < 1, "sizes=\(result.pageSizes)")
+        #expect(abs(result.pageSizes[0].height - 7_000) < 1, "sizes=\(result.pageSizes)")
+        #expect(result.warnings.contains { $0.contains("第 1 页：") && $0.contains("等比缩放") },
+                "warnings=\(result.warnings)")
+        let bitmap = try renderBitmap(try #require(result.pdfDocument), page: 0,
+                                      scale: 0.05, contentWidthMM: 6000)
+        let corner = bitmap.colorAt(xMM: 5925, yMM: 125)
+        #expect(corner.r > 180 && corner.g < 60 && corner.b < 60,
+                "等比缩放后右边缘内容必须仍在页面内：\(corner)")
+        let empty = bitmap.colorAt(xMM: 100, yMM: 100)
+        #expect(empty.r > 240 && empty.g > 240 && empty.b > 240)
+    }
+
+    @Test func multiDocumentBodyWarningsUseGlobalPageNumbers() throws {
+        let ofd = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <ofd:OFD xmlns:ofd="http://www.ofdspec.org/2016" Version="1.0" DocType="OFD">
+          <ofd:DocBody><ofd:DocInfo><ofd:Title>第一文档体</ofd:Title></ofd:DocInfo>
+            <ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot></ofd:DocBody>
+          <ofd:DocBody><ofd:DocInfo><ofd:Title>第二文档体</ofd:Title></ofd:DocInfo>
+            <ofd:DocRoot>Doc_1/Document.xml</ofd:DocRoot></ofd:DocBody>
+        </ofd:OFD>
+        """
+        let doc0 = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <ofd:Document xmlns:ofd="http://www.ofdspec.org/2016">
+          <ofd:CommonData><ofd:PageArea><ofd:PhysicalBox>0 0 210 297</ofd:PhysicalBox></ofd:PageArea></ofd:CommonData>
+          <ofd:Pages>
+            <ofd:Page ID="1" BaseLoc="Pages/Page_0/Content.xml"/>
+            <ofd:Page ID="2" BaseLoc="Pages/Page_1/Content.xml"/>
+          </ofd:Pages>
+        </ofd:Document>
+        """
+        let doc1 = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <ofd:Document xmlns:ofd="http://www.ofdspec.org/2016">
+          <ofd:CommonData><ofd:PageArea><ofd:PhysicalBox>0 0 210 297</ofd:PhysicalBox></ofd:PageArea></ofd:CommonData>
+          <ofd:Pages><ofd:Page ID="3" BaseLoc="Pages/Page_0/Content.xml"/></ofd:Pages>
+        </ofd:Document>
+        """
+        let secondBodyPage = pageXML(layerXML: """
+        <ofd:UnknownThing/>
+        <ofd:TextObject Boundary="20 20 80 12" Size="5" Font="不存在字型XYZ">
+          <ofd:TextCode X="0" Y="10">回退</ofd:TextCode>
+        </ofd:TextObject>
+        """)
+        let emptyPage = pageXML(layerXML: "")
+        let url = try writeTempZip(makeZip(files: [
+            ("OFD.xml", ofd),
+            ("Doc_0/Document.xml", doc0),
+            ("Doc_1/Document.xml", doc1),
+            ("Doc_0/Pages/Page_0/Content.xml", emptyPage),
+            ("Doc_0/Pages/Page_1/Content.xml", emptyPage),
+            ("Doc_1/Pages/Page_0/Content.xml", secondBodyPage),
+        ]))
+        defer { try? FileManager.default.removeItem(at: url) }
+        let result = try convertOFD(url)
+        #expect(result.pageCount == 3)
+        #expect(result.warnings.contains { $0.hasPrefix("第 3 页：") && $0.contains("UnknownThing") },
+                "warnings=\(result.warnings)")
+        #expect(!result.warnings.contains { $0.hasPrefix("第 1 页：") && $0.contains("UnknownThing") })
+        #expect(result.warnings.contains { $0.hasPrefix("第 3 页：") && $0.contains("系统字体替代") },
+                "warnings=\(result.warnings)")
+        let issues = OFDRenderer.structuredIssues(from: result.warnings)
+        #expect(issues.filter { $0.message.contains("UnknownThing") }.map(\.pageIndex) == [2])
+        #expect(issues.filter { $0.message.contains("系统字体替代") }.map(\.pageIndex) == [2])
     }
 
     @Test func templatesRenderInZOrder() throws {

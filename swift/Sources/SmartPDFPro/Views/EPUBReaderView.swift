@@ -198,22 +198,23 @@ private struct ChapterWebView: NSViewRepresentable {
     let storageKey: String?
 
     func makeNSView(context: Context) -> WKWebView {
-        // 先异步安装解析前离线规则，安装完成后 coordinator 才加载章节。
+        // 先异步安装解析前离线规则，安装完成后 coordinator 才加载最新待处理章节。
         let coordinator = context.coordinator
-        let target = chapterIndex
         Task { @MainActor in
             await coordinator.installOfflineProtection()
-            coordinator.sync(to: target)
         }
         return coordinator.webView
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
-        context.coordinator.sync(to: chapterIndex)
+        let coordinator = context.coordinator
+        Task { @MainActor in
+            coordinator.sync(to: chapterIndex)
+        }
     }
 
     func makeCoordinator() -> ChapterWebViewCoordinator {
-        ChapterWebViewCoordinator(book: book, storageKey: storageKey)
+        ChapterWebViewCoordinator(book: book, storageKey: storageKey, initialChapterIndex: chapterIndex)
     }
 
     static func dismantleNSView(_ nsView: WKWebView, coordinator: ChapterWebViewCoordinator) {
@@ -255,10 +256,13 @@ final class ChapterWebViewCoordinator: NSObject, WKNavigationDelegate, WKScriptM
     private var ruleListInstalled = false
     /// 离线规则编译失败时禁止加载任何章节，避免以无保护 WebView 访问远程资源。
     private(set) var protectionFailed = false
+    /// 仅供测试注入规则编译结果；默认使用真实 WKContentRuleListStore。
+    var compileOfflineRules: () async -> WKContentRuleList? = EPUBOfflineRules.compiledRuleList
 
-    init(book: EPUBBook, storageKey: String?) {
+    init(book: EPUBBook, storageKey: String?, initialChapterIndex: Int? = nil) {
         self.book = book
         self.storageKey = storageKey
+        pendingChapterIndex = initialChapterIndex
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         // 书籍内容是不可信输入：禁止页面脚本执行；原生滚动进度由宿主 evaluateJavaScript 完成。
@@ -277,17 +281,24 @@ final class ChapterWebViewCoordinator: NSObject, WKNavigationDelegate, WKScriptM
         handler.target = self
     }
 
-    /// 安装解析前离线规则；安装完成前不加载章节。
+    /// 安装解析前离线规则；安装完成前不加载章节，完成后消费最新待处理章节。
+    @MainActor
     func installOfflineProtection() async {
-        if let rules = await EPUBOfflineRules.compiledRuleList() {
+        if let rules = await compileOfflineRules() {
             contentController.add(rules)
             ruleListInstalled = true
+            if let target = pendingChapterIndex {
+                pendingChapterIndex = nil
+                sync(to: target)
+            }
         } else {
             ruleListInstalled = false
             protectionFailed = true
+            pendingChapterIndex = nil
         }
     }
 
+    @MainActor
     func sync(to index: Int) {
         guard book.chapters.indices.contains(index), index != currentChapterIndex else { return }
         guard ruleListInstalled else {
@@ -297,6 +308,7 @@ final class ChapterWebViewCoordinator: NSObject, WKNavigationDelegate, WKScriptM
         loadChapter(index)
     }
 
+    @MainActor
     private func loadChapter(_ index: Int) {
         guard book.chapters.indices.contains(index), index != currentChapterIndex else { return }
         currentChapterIndex = index
@@ -310,23 +322,27 @@ final class ChapterWebViewCoordinator: NSObject, WKNavigationDelegate, WKScriptM
     }
 
     /// 仅为测试暴露当前导航状态：是否已挂载离线规则、是否因规则不可用而拒绝加载。
-    var isOfflineProtected: Bool { ruleListInstalled }
-    var isProtectionFailed: Bool { protectionFailed }
+    @MainActor var isOfflineProtected: Bool { ruleListInstalled }
+    @MainActor var isProtectionFailed: Bool { protectionFailed }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard let key = storageKey,
-              let fraction = message.body as? Double,
-              book.chapters.indices.contains(currentChapterIndex) else { return }
-        EPUBReadingPosition.saveScrollFraction(min(max(fraction, 0), 1), key: key, chapterIndex: currentChapterIndex)
+        Task { @MainActor in
+            guard let key = storageKey,
+                  let fraction = message.body as? Double,
+                  book.chapters.indices.contains(currentChapterIndex) else { return }
+            EPUBReadingPosition.saveScrollFraction(min(max(fraction, 0), 1), key: key, chapterIndex: currentChapterIndex)
+        }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         webView.evaluateJavaScript(Self.scrollReporter, completionHandler: nil)
-        let fraction = pendingRestoreFraction
-        pendingRestoreFraction = 0
-        guard fraction > 0.02 else { return }
-        let script = "window.scrollTo(0, Math.max(0, (document.documentElement.scrollHeight - (window.innerHeight || 0)) * \(fraction)));"
-        webView.evaluateJavaScript(script, completionHandler: nil)
+        Task { @MainActor in
+            let fraction = pendingRestoreFraction
+            pendingRestoreFraction = 0
+            guard fraction > 0.02 else { return }
+            let script = "window.scrollTo(0, Math.max(0, (document.documentElement.scrollHeight - (window.innerHeight || 0)) * \(fraction)));"
+            webView.evaluateJavaScript(script, completionHandler: nil)
+        }
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {

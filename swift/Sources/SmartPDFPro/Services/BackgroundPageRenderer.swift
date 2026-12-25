@@ -272,12 +272,21 @@ final class BackgroundRenderingCoordinator {
 class BackgroundPageStore: ObservableObject {
     let layer: RenderLayer
 
+    private struct RetryState {
+        let attempts: Int
+        let nextAllowed: Date
+    }
+
     private let lock = NSLock()
     private var generations: [UUID: Int] = [:]
     private var pendingIDs: [String: Int] = [:]
+    private var retryStates: [String: RetryState] = [:]
     private var nextRequestID = 0
     /// false 时发布直接落在完成线程（仅测试用，避免依赖主线程 runloop）。
     var publishOnMain = true
+    var retryBackoffBase: TimeInterval = 0.25
+    var retryBackoffCap: TimeInterval = 4.0
+    var maxAutoWakeups = 2
 
     init(layer: RenderLayer) {
         self.layer = layer
@@ -330,6 +339,10 @@ class BackgroundPageStore: ObservableObject {
         if RenderCache.shared.image(layer: layer, key: key) != nil { return }
         lock.lock()
         let generation = generations[documentID, default: 0]
+        if let retry = retryStates[key], Date() < retry.nextAllowed {
+            lock.unlock()
+            return
+        }
         if pendingIDs[key] != nil {
             lock.unlock()
             return
@@ -358,6 +371,9 @@ class BackgroundPageStore: ObservableObject {
         for key in Array(pendingIDs.keys) where key.hasPrefix(prefix) {
             pendingIDs.removeValue(forKey: key)
         }
+        for key in Array(retryStates.keys) where key.hasPrefix(prefix) {
+            retryStates.removeValue(forKey: key)
+        }
         lock.unlock()
 
         RenderCache.shared.removeAll(documentID: documentID)
@@ -368,6 +384,7 @@ class BackgroundPageStore: ObservableObject {
         lock.lock()
         generations.removeAll()
         pendingIDs.removeAll()
+        retryStates.removeAll()
         lock.unlock()
         RenderCache.shared.clear()
         notifyObservers()
@@ -404,14 +421,43 @@ class BackgroundPageStore: ObservableObject {
         generation: Int,
         documentID: UUID
     ) {
-        guard let rendered else { return }
         let apply = { [weak self] in
             guard let self else { return }
             self.lock.lock()
             let fresh = self.pendingIDs[key] == requestID
                 && self.generations[documentID, default: 0] == generation
+            guard fresh else {
+                self.lock.unlock()
+                return
+            }
+            guard let rendered else {
+                // 渲染失败：按 requestID 释放占位，退避后允许同键再次请求。
+                self.pendingIDs.removeValue(forKey: key)
+                let attempts = min((self.retryStates[key]?.attempts ?? 0) + 1, 30)
+                let delay = min(
+                    self.retryBackoffBase * pow(2, Double(attempts - 1)),
+                    self.retryBackoffCap
+                )
+                let nextAllowed = Date().addingTimeInterval(delay)
+                self.retryStates[key] = RetryState(attempts: attempts, nextAllowed: nextAllowed)
+                let shouldWake = attempts <= self.maxAutoWakeups
+                self.lock.unlock()
+                if shouldWake && self.publishOnMain {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                        guard let self else { return }
+                        self.lock.lock()
+                        let current = self.retryStates[key]
+                        let valid = self.generations[documentID, default: 0] == generation
+                            && self.pendingIDs[key] == nil
+                            && current?.nextAllowed == nextAllowed
+                        self.lock.unlock()
+                        guard valid else { return }
+                        self.notifyObservers()
+                    }
+                }
+                return
+            }
             self.lock.unlock()
-            guard fresh else { return }
             // 先写缓存再清除 pendingID，避免完成回调与下一次 request 之间出现重复提交的窗口。
             RenderCache.shared.setImage(
                 rendered.image, layer: self.layer, key: key, pixels: rendered.pixels
@@ -421,6 +467,7 @@ class BackgroundPageStore: ObservableObject {
                 && self.generations[documentID, default: 0] == generation
             if stillFresh {
                 self.pendingIDs.removeValue(forKey: key)
+                self.retryStates.removeValue(forKey: key)
             }
             self.lock.unlock()
             guard stillFresh else { return }

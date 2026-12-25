@@ -280,15 +280,63 @@ final class MOBIBookParser {
 
     // MARK: - 组合文件回退
 
+    static let maxFallbackCandidates = 8
+    static let maxFallbackTextBytes = 16 * 1024 * 1024
+
+    struct FallbackCandidate {
+        let textBytes: Int
+        let encrypted: Bool
+    }
+
+    struct FallbackBudget {
+        var candidates = 0
+        var textBytes = 0
+        var exhausted = false
+
+        mutating func allow(_ candidateTextBytes: Int) -> Bool {
+            guard !exhausted, candidates < MOBIBookParser.maxFallbackCandidates,
+                  candidateTextBytes <= MOBIBookParser.maxFallbackTextBytes - textBytes else {
+                exhausted = true
+                return false
+            }
+            candidates += 1
+            textBytes += candidateTextBytes
+            return true
+        }
+    }
+
+    /// 回退候选的低成本检查：只读 MOBI 签名、头长度与文本记录偏移，不展开正文、EXTH 或图片。
+    func fallbackCandidate(_ pdb: PDB, recordShift: Int) -> FallbackCandidate? {
+        guard let rec0 = pdb.recordRange(recordShift), rec0.count >= 20,
+              fourCC(rec0.lowerBound + 16) == "MOBI" else { return nil }
+        let compression = Int(readU16(rec0.lowerBound))
+        guard compression == 1 || compression == 2 else { return nil }
+        if Int(readU16(rec0.lowerBound + 12)) != 0 {
+            return FallbackCandidate(textBytes: 0, encrypted: true)
+        }
+        let textRecords = Int(readU16(rec0.lowerBound + 8))
+        guard textRecords > 0, recordShift + textRecords < pdb.recordCount else { return nil }
+        let mobiBase = rec0.lowerBound + 16
+        guard mobiBase + 24 <= rec0.upperBound else { return nil }
+        let headerLength = Int(readU32(mobiBase + 4))
+        guard headerLength >= 24, mobiBase + headerLength <= rec0.upperBound else { return nil }
+        var textBytes = 0
+        for recordIndex in (recordShift + 1)...(recordShift + textRecords) {
+            guard let range = pdb.recordRange(recordIndex) else { return nil }
+            textBytes += range.count
+            guard textBytes <= MOBIReader.maxInputBytes else { return nil }
+        }
+        return FallbackCandidate(textBytes: textBytes, encrypted: false)
+    }
+
     /// KF8 文件中寻找旧版 MOBI 回退：
     /// 1) 共享记录表中出现的第二个 MOBI 头（KindleGen/Amazon 组合布局，KF8 头在记录 0）；
     /// 2) 文件后部拼接的第二个 PalmDB。DRM 一律向上传播，绝不静默跳过。
     func findFallbackBook(_ pdb: PDB) throws -> (html: String, warnings: [String])? {
+        var budget = FallbackBudget()
         for recordIndex in 1..<min(pdb.recordCount, 4096) {
-            guard let range = pdb.recordRange(recordIndex), range.count >= 20 else { continue }
-            guard fourCC(range.lowerBound + 16) == "MOBI" else { continue }
-            let compression = Int(readU16(range.lowerBound))
-            guard compression == 1 || compression == 2 else { continue }
+            guard let candidate = fallbackCandidate(pdb, recordShift: recordIndex) else { continue }
+            guard budget.allow(candidate.textBytes) else { break }
             do {
                 return try parseBook(pdb, recordShift: recordIndex, allowEmbeddedFallback: false)
             } catch {
@@ -300,8 +348,10 @@ final class MOBIBookParser {
         let scanStart = max(rec0.upperBound, 78)
         let scanEnd = min(count, scanStart + 64 * 1024)
         var candidate = scanStart
-        while candidate < scanEnd {
-            if let embedded = tryEmbeddedPDB(at: candidate) {
+        while candidate < scanEnd, !budget.exhausted {
+            if let embedded = tryEmbeddedPDB(at: candidate),
+               let header = fallbackCandidate(embedded, recordShift: 0),
+               budget.allow(header.textBytes) {
                 do {
                     return try parseBook(embedded, recordShift: 0, allowEmbeddedFallback: false)
                 } catch {
@@ -311,11 +361,17 @@ final class MOBIBookParser {
             }
             candidate += 1
         }
+        if budget.exhausted {
+            warnings.append("回退候选过多，已按解析预算停止尝试，部分回退内容可能未显示。")
+        }
         return nil
     }
 
     func tryEmbeddedPDB(at base: Int) -> PDB? {
         guard base >= 16, base + 78 <= count else { return nil }
+        let firstOffset = Int(readU32(base + 78))
+        guard (firstOffset >= base && firstOffset <= count)
+                || (firstOffset < base && base + firstOffset <= count) else { return nil }
         let recordCount = Int(readU16(base + 76))
         guard recordCount >= 1 else { return nil }
         let listEnd = base + 78 + recordCount * 8

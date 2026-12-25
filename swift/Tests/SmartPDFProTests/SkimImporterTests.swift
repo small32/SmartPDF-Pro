@@ -121,6 +121,63 @@ struct SkimImporterTests {
         #expect(quadPoints.map(\.y).min() == 0 && quadPoints.map(\.y).max() == 15)
     }
 
+    @Test func importsSkimInkAtNonZeroOriginAndRendersAtSavedPosition() throws {
+        let notes: [[String: Any]] = [[
+            "type": "/Ink", "pageIndex": 0, "bounds": "{{50, 60}, {120, 90}}",
+            "contents": "手写", "color": [0.0, 0.0, 1.0, 1.0] as [Double],
+            "pointLists": [
+                [NSString(string: "{0, 0}"), NSString(string: "{40, 30}"), NSString(string: "{80, 10}"), NSString(string: "{120, 60}")],
+                [NSString(string: "{10, 70}"), NSString(string: "{60, 80}")]
+            ]
+        ]]
+        let parsed = SkimImporter.annotations(from: try Self.realArchive(notes))
+        #expect(parsed.count == 1)
+        let item = try #require(parsed.first)
+        #expect(item.bounds == NSRect(x: 50, y: 60, width: 120, height: 90))
+        #expect(item.strokes[0].first == NSPoint(x: 50, y: 60))
+        #expect(item.strokes[0].last == NSPoint(x: 170, y: 120))
+
+        let document = try Self.makePDF(pageCount: 1, width: 400, height: 300)
+        try SkimImporter.validate(parsed, for: document)
+        AnnotationWriter.importSkim(parsed, into: document)
+        let savedData = try #require(document.dataRepresentation())
+        let saved = try #require(PDFDocument(data: savedData))
+        let savedPage = try #require(saved.page(at: 0))
+        let ink = try #require(savedPage.annotations.first { $0.type == "Ink" })
+        #expect(ink.bounds == item.bounds)
+        #expect(ink.shouldPrint)
+        let origin = ink.bounds.origin
+        let points = (ink as? PDFAnnotationInk)?.paths?.flatMap { path -> [NSPoint] in
+            (0..<path.elementCount).compactMap { index in
+                var associated = [NSPoint](repeating: .zero, count: 3)
+                let type = path.element(at: index, associatedPoints: &associated)
+                guard type == .moveTo || type == .lineTo, let point = associated.first else { return nil }
+                return NSPoint(x: point.x + origin.x, y: point.y + origin.y)
+            }
+        } ?? []
+        for expected in [NSPoint(x: 50, y: 60), NSPoint(x: 170, y: 120), NSPoint(x: 60, y: 130), NSPoint(x: 110, y: 140)] {
+            #expect(points.contains { abs($0.x - expected.x) <= 1 && abs($0.y - expected.y) <= 1 },
+                    "期望 \(expected) 出现在 InkList=\(points)")
+        }
+
+        let rendered = try Self.renderPixels(savedPage, width: 400, height: 300)
+        var minX = 400, maxX = -1, minRow = 300, maxRow = -1, count = 0
+        for row in 0..<300 {
+            for x in 0..<400 {
+                let i = row * rendered.bytesPerRow + x * 4
+                let r = Int(rendered.bytes[i]), g = Int(rendered.bytes[i + 1]), b = Int(rendered.bytes[i + 2])
+                if b > 150 && b > r + 60 && b > g + 30 {
+                    count += 1
+                    minX = min(minX, x); maxX = max(maxX, x)
+                    minRow = min(minRow, row); maxRow = max(maxRow, row)
+                }
+            }
+        }
+        #expect(count > 20, "Skim 手写未渲染")
+        #expect(abs(minX - 50) <= 4 && abs(maxX - 170) <= 4, "x=\(minX)..\(maxX)")
+        #expect(abs(minRow - (300 - 1 - 140)) <= 4 && abs(maxRow - (300 - 1 - 60)) <= 4, "row=\(minRow)..\(maxRow)")
+    }
+
     @Test func decodesFlatRTFDAttachmentsAndRemovesPlaceholder() throws {
         let rtfd = try Self.flatRTFDWithAttachment()
         #expect(String(decoding: rtfd.prefix(4), as: UTF8.self) == "rtfd")

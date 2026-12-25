@@ -1,5 +1,7 @@
+import AppKit
 import Foundation
 import PDFKit
+import SwiftUI
 import Testing
 @testable import SmartPDFPro
 
@@ -76,6 +78,66 @@ struct PDFOutlineTests {
         #expect(PDFOutlineBuilder.adjacent(in: bookmarks, currentPage: 4, direction: 1) == nil)
         #expect(PDFOutlineBuilder.adjacent(in: bookmarks, currentPage: 1, direction: -1)?.title == "第一章 概述")
         #expect(PDFOutlineBuilder.adjacent(in: bookmarks, currentPage: 0, direction: -1) == nil)
+    }
+
+    @Test func activeBookmarkUsesExplicitDepthNotIDLength() throws {
+        let bookmarks = PDFOutlineBuilder.build(from: try #require(PDFDocument(data: makeOutlinedPDF())))
+        #expect(bookmarks.map(\.depth) == [0, 0, 0])
+        #expect(bookmarks[0].children.map(\.depth) == [1, 1])
+
+        let deep = PDFBookmark(id: "0.2.0.0", title: "深层章节", pageIndex: 3, depth: 3, children: [])
+        let shallowWithLongID = PDFBookmark(id: "0.100.10", title: "浅层长编号", pageIndex: 3, depth: 2, children: [])
+        var roots = (0...100).map { index in
+            PDFBookmark(id: "0.\(index)", title: "项 \(index)", pageIndex: 0, depth: 0, children: [])
+        }
+        roots[2] = PDFBookmark(id: "0.2", title: "容器", pageIndex: 0, depth: 0, children: [
+            PDFBookmark(id: "0.2.0", title: "中层", pageIndex: 0, depth: 1, children: [deep])
+        ])
+        roots[100] = PDFBookmark(id: "0.100", title: "容器 100", pageIndex: 0, depth: 0, children: [shallowWithLongID])
+        #expect(PDFOutlineBuilder.activeBookmark(in: roots, currentPage: 3)?.title == "深层章节",
+                "同页多个书签必须按显式深度而非 ID 字符数选最深项")
+    }
+
+    @Test @MainActor func outlineViewDropsStaleWrappersWhenOutlineChanges() async throws {
+        _ = NSApplication.shared
+        let document = try #require(PDFDocument(data: makeOutlinedPDF()))
+        let sourceData = try #require(document.dataRepresentation())
+        let tab = DocumentTab(url: URL(fileURLWithPath: "/tmp/stale-outline.pdf"), kind: .pdf,
+                              pdfDocument: document, sourceData: sourceData)
+        func tree(titlePrefix: String, firstPage: Int) -> [PDFBookmark] {
+            [PDFBookmark(id: "0.1", title: "\(titlePrefix)第一章", pageIndex: firstPage, depth: 0, children: [
+                PDFBookmark(id: "0.1.1", title: "\(titlePrefix)小节", pageIndex: firstPage + 1, depth: 1, children: [])
+            ])]
+        }
+        tab.bookmarks = tree(titlePrefix: "旧", firstPage: 0)
+        let host = NSHostingView(rootView: BookmarkOutlineView(tab: tab))
+        let window = NSWindow(contentRect: NSRect(x: 20, y: 20, width: 360, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.order(.below, relativeTo: 0)
+        defer { window.close() }
+        host.layoutSubtreeIfNeeded()
+        func outline(in view: NSView) -> NSOutlineView? {
+            if let match = view as? NSOutlineView { return match }
+            return view.subviews.lazy.compactMap { outline(in: $0) }.first
+        }
+        let table = try #require(outline(in: host))
+        func titles() -> [String] {
+            (0..<table.numberOfRows).compactMap {
+                (table.view(atColumn: 0, row: $0, makeIfNecessary: false) as? NSTableCellView)?.textField?.stringValue
+            }
+        }
+        #expect(titles() == ["旧第一章（第 1 页）", "旧小节（第 2 页）"])
+        tab.bookmarks = tree(titlePrefix: "新", firstPage: 3)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while titles() != ["新第一章（第 4 页）", "新小节（第 5 页）"] && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        #expect(titles() == ["新第一章（第 4 页）", "新小节（第 5 页）"],
+                "路径 ID 不变但标题与页面重排时必须清掉旧 wrapper：\(titles())")
+        table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        #expect(tab.currentPageIndex == 3, "点击刷新后的书签应跳转到新目的地")
     }
 
     @Test func extractKeepsOutlinesAndRemapsTargetsToExtractedPages() throws {

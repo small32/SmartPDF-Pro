@@ -140,16 +140,16 @@ enum PDFSearchService {
     /// 页内命中上下文：取命中所在行的文本，超长时以命中为中心截取窗口并加省略号。
     static func snippet(in text: String, range: Range<String.Index>, maxLength: Int = 80) -> String {
         let lineRange = text.lineRange(for: range)
-        let lineStart = lineRange.lowerBound
-        let flat = String(text[lineRange]).replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        let line = text[lineRange]
+        let leadingWhitespace = line.prefix(while: \.isWhitespace).count
+        let flat = String(line.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines))
         guard flat.count > maxLength else { return flat }
-        let offsetInLine = text.distance(from: lineStart, to: range.lowerBound)
-        let lead = text.distance(from: lineStart, to: range.upperBound)
-        let startInFlat = min(max(0, offsetInLine - 12), max(0, flat.count - maxLength))
+        // 摘要已去掉行首缩进，命中偏移必须同步扣除，否则窗口会滑过命中词。
+        let matchOffset = max(0, text.distance(from: lineRange.lowerBound, to: range.lowerBound) - leadingWhitespace)
+        let startInFlat = min(max(0, matchOffset - 12), max(0, flat.count - maxLength))
         let window = String(flat.dropFirst(startInFlat).prefix(maxLength))
         let hasLeadingEllipsis = startInFlat > 0
         let hasTrailingEllipsis = startInFlat + maxLength < flat.count
-        _ = lead
         return (hasLeadingEllipsis ? "…" : "") + window + (hasTrailingEllipsis ? "…" : "")
     }
 
