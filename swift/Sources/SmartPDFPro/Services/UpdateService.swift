@@ -126,6 +126,8 @@ final class UpdateService: ObservableObject {
     @Published private(set) var installable: InstallableUpdate?
     @Published private(set) var stagedPackage: StagedPackage?
     @Published private(set) var isInstalling = false
+    /// 新版已完成首帧确认且安装事务成功；此后旧实例只负责立即退出，不再询问未保存文档。
+    var isRestartingAfterUpdate = false
     @Published private(set) var installLocationProblem: String?
     @Published var errorMessage: String?
     @Published var infoMessage: String?
@@ -136,6 +138,15 @@ final class UpdateService: ObservableObject {
     /// 安装安全前置：存在未保存修改或打印/转换进行中时禁止替换应用（由 AppDelegate 注入）。
     var hasUnsavedDocuments: () -> Bool = { false }
     var isPrintingBusy: () -> Bool = { false }
+    // 安装成功后的退出动作可注入，确保测试不会真的结束测试进程。
+    var requestApplicationTermination: () -> Void = { NSApp.terminate(nil) }
+    var scheduleFallbackExit: (@escaping () -> Void) -> Void = { forcedExit in
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 3, execute: forcedExit)
+    }
+    var forceExitAfterFailedTermination: () -> Void = {
+        AppLogger.record("旧实例未在宽限期内退出，强制结束旧进程")
+        _exit(EXIT_SUCCESS)
+    }
 
     // 仓库同时发布 Rust（v*）与 Swift（swift-v*）两个列车，不能用仓库级 /releases/latest，
     // 否则较新的 Rust 正式版会遮蔽 Swift 更新。拉取正式发布列表后在本地按 swift-v* 筛选。
@@ -405,6 +416,7 @@ final class UpdateService: ObservableObject {
             return
         }
         isInstalling = true
+        isRestartingAfterUpdate = false
         errorMessage = nil
         infoMessage = nil
         let version = staged.version
@@ -429,7 +441,7 @@ final class UpdateService: ObservableObject {
         }
     }
 
-    private func finishInstall(success: Bool, message: String?, version: String) {
+    func finishInstall(success: Bool, message: String?, version: String) {
         installHandle = nil
         installPanel?.close()
         installPanel = nil
@@ -443,8 +455,16 @@ final class UpdateService: ObservableObject {
             return
         }
         discardStagedPackage()
+        isRestartingAfterUpdate = true
         AppLogger.record("安装 \(version) 成功，新版启动已确认，旧实例退出")
-        NSApp.terminate(nil)
+        // NSApp.terminate 可能被普通退出流程（面板/未保存提示/重入）拦下；
+        // 先排空当前安装回调，再发起终止，并用独立队列兜底，确保旧进程一定被替换。
+        let forcedExit = forceExitAfterFailedTermination
+        scheduleFallbackExit(forcedExit)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isRestartingAfterUpdate else { return }
+            self.requestApplicationTermination()
+        }
     }
 
     /// 安装事务期间禁用所有窗口，防止用户在启动确认前继续编辑。

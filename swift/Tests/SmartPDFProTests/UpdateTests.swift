@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import SmartPDFPro
@@ -969,5 +970,98 @@ struct UpdateCheckPolicyTests {
         await service.check()
         #expect(service.stagedPackage == nil)
         #expect(service.installable?.requiresChecksumConfirmation == true)
+    }
+}
+
+
+@Suite("更新完成后旧进程退出")
+@MainActor
+struct UpdateRestartTests {
+    @Test func successfulInstallSchedulesTerminationAndFallbackOnMainQueue() async throws {
+        _ = NSApplication.shared
+        let service = UpdateService()
+        var events: [String] = []
+        var scheduledFallback: (() -> Void)?
+        service.requestApplicationTermination = { events.append("terminate") }
+        service.scheduleFallbackExit = { forcedExit in
+            events.append("schedule")
+            scheduledFallback = forcedExit
+        }
+        service.forceExitAfterFailedTermination = { events.append("forced") }
+
+        service.finishInstall(success: true, message: nil, version: "9.9.0")
+        #expect(service.isRestartingAfterUpdate)
+        #expect(!service.isInstalling)
+        #expect(events == ["schedule"], "应先登记兜底退出，再异步发起正常终止")
+        for _ in 0..<20 where !events.contains("terminate") { await Task.yield() }
+        #expect(events == ["schedule", "terminate"])
+        let fallback = try #require(scheduledFallback)
+        fallback()
+        #expect(events == ["schedule", "terminate", "forced"], "正常终止未结束进程时兜底必须强制退出旧实例")
+    }
+
+    @Test func failedInstallDoesNotRequestTermination() async throws {
+        _ = NSApplication.shared
+        let service = UpdateService()
+        var events: [String] = []
+        service.requestApplicationTermination = { events.append("terminate") }
+        service.scheduleFallbackExit = { _ in events.append("schedule") }
+        service.finishInstall(success: false, message: "安装失败", version: "9.9.0")
+        for _ in 0..<5 { await Task.yield() }
+        #expect(!service.isRestartingAfterUpdate)
+        #expect(!service.isInstalling)
+        #expect(service.errorMessage == "安装失败")
+        #expect(events.isEmpty)
+    }
+
+    @Test func completedUpdateBypassesNormalTerminationGuardsEvenWithDirtyTab() {
+        let service = UpdateService.shared
+        let original = service.isRestartingAfterUpdate
+        defer { service.isRestartingAfterUpdate = original }
+        let delegate = AppDelegate()
+        let store = DocumentStore()
+        let tab = DocumentTab(url: URL(fileURLWithPath: "/tmp/update-dirty.pdf"), kind: .pdf)
+        tab.isDirty = true
+        store.tabs = [tab]
+        delegate.store = store
+        service.isRestartingAfterUpdate = true
+        #expect(delegate.applicationShouldTerminate(NSApplication.shared) == .terminateNow,
+                "安装事务已完成，旧实例必须退出，不能再次被未保存提示或安装中守卫拦截")
+    }
+
+    @Test func newProcessReapsVerifiedLingeringParentAfterGracePeriod() {
+        var scheduled: (() -> Void)?
+        var terminated: [Int32] = []
+        let executable = "/Applications/SmartPDF Test.app/Contents/MacOS/SmartPDFPro"
+        UpdateInstaller.scheduleLingeringParentCleanup(
+            environment: [UpdateInstaller.updateParentPIDKey: "4242"],
+            expectedExecutablePath: executable,
+            schedule: { scheduled = $0 }, isAlive: { _ in true },
+            processPath: { _ in executable }, terminate: { terminated.append($0) }
+        )
+        #expect(terminated.isEmpty, "必须等待首帧确认后的宽限期，不能立即结束旧进程")
+        scheduled?()
+        #expect(terminated == [4242])
+    }
+
+    @Test func parentReaperIgnoresExitedReusedOrUnrelatedProcess() {
+        var scheduledCount = 0
+        var terminated: [Int32] = []
+        let executable = "/Applications/SmartPDF Test.app/Contents/MacOS/SmartPDFPro"
+        func run(pid: String = "4242", alive: Bool, actualPath: String? = executable) {
+            UpdateInstaller.scheduleLingeringParentCleanup(
+                environment: [UpdateInstaller.updateParentPIDKey: pid],
+                expectedExecutablePath: executable,
+                schedule: { work in scheduledCount += 1; work() }, isAlive: { _ in alive },
+                processPath: { _ in actualPath }, terminate: { terminated.append($0) }
+            )
+        }
+        run(alive: false)
+        run(alive: true, actualPath: "/Applications/Other.app/Contents/MacOS/Other")
+        run(alive: true, actualPath: nil)
+        run(pid: "not-a-pid", alive: true)
+        run(pid: String(getpid()), alive: true)
+        #expect(terminated.isEmpty)
+        #expect(scheduledCount == 3, "仅有效的其他存活 PID 才进入宽限期检查")
     }
 }

@@ -16,6 +16,7 @@ final class LaunchConfirmation {
     /// 首帧就绪后执行的事务恢复回调；默认清理/登记崩溃遗留的更新事务。
     var onFirstFrame: (() -> Void)? = {
         UpdateInstaller.recoverInterruptedInstallations()
+        UpdateInstaller.scheduleLingeringParentCleanup()
     }
 
     var isArmed: Bool { pendingVersion != nil && !didSignal }

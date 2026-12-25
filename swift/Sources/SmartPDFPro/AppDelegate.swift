@@ -83,6 +83,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // 新版已确认启动且安装事务完成：旧实例必须立即让出，不再走未保存文档或普通关闭拦截。
+        if UpdateService.shared.isRestartingAfterUpdate { return .terminateNow }
         // 安装事务（原子交换 + 新版启动确认）不可被 ⌘Q 打断，否则可能留下未确认的新版与备份。
         guard !UpdateService.shared.isInstalling else { return .terminateCancel }
         let hasUnsaved = store?.tabs.contains(where: \.isDirty) ?? false

@@ -417,6 +417,8 @@ enum UpdateInstaller {
         process.executableURL = executable
         var environment = ProcessInfo.processInfo.environment
         environment["SMARTPDF_UPDATE_CONFIRM"] = version
+        // 新版首帧确认后若旧父实例仍未退出（旧版缺少退出兜底），由新进程在宽限期后结束它。
+        environment[Self.updateParentPIDKey] = String(getpid())
         process.environment = environment
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
@@ -645,6 +647,42 @@ enum UpdateInstaller {
         guard pid > 0 else { return false }
         if kill(pid, 0) == 0 { return true }
         return errno == EPERM
+    }
+
+    static let updateParentPIDKey = "SMARTPDF_UPDATE_PARENT_PID"
+    static let parentExitGracePeriod: TimeInterval = 5
+
+    static func processExecutablePath(_ pid: Int32) -> String? {
+        guard pid > 0 else { return nil }
+        var buffer = [CChar](repeating: 0, count: 4 * 1024)
+        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        return length > 0 ? String(cString: buffer) : nil
+    }
+
+    /// 首帧确认后的收尾兜底：旧实例代码可能存在退出缺陷而继续占用内存与窗口。
+    /// 宽限期后仅当同 PID 仍指向同一应用可执行文件时才发送 SIGTERM，避免误伤已复用的 PID。
+    static func scheduleLingeringParentCleanup(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        expectedExecutablePath: String? = Bundle.main.executableURL?.resolvingSymlinksInPath().standardizedFileURL.path,
+        schedule: @escaping (@escaping () -> Void) -> Void = { work in
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + parentExitGracePeriod, execute: work)
+        },
+        isAlive: @escaping (Int32) -> Bool = isProcessAlive,
+        processPath: @escaping (Int32) -> String? = processExecutablePath,
+        terminate: @escaping (Int32) -> Void = { pid in _ = kill(pid, SIGTERM) }
+    ) {
+        guard let raw = environment[updateParentPIDKey], let pid = Int32(raw), pid > 0, pid != getpid() else { return }
+        schedule {
+            guard isAlive(pid) else { return }
+            func normalized(_ path: String) -> String {
+                URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+            }
+            if let expectedExecutablePath {
+                guard let actual = processPath(pid), normalized(actual) == normalized(expectedExecutablePath) else { return }
+            }
+            AppLogger.record("更新完成但旧实例仍存活，结束旧进程 \(pid)")
+            terminate(pid)
+        }
     }
 
     static func createStagingDirectory(in parent: URL) throws -> URL {
