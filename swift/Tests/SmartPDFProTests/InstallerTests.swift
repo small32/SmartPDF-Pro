@@ -139,6 +139,7 @@ struct ZipValidationTests {
         entries.append(zipEntry("SmartPDF Pro.app/Contents/", mode: 0o40755))
         entries.append(zipEntry("SmartPDF Pro.app/Contents/MacOS/", mode: 0o40755))
         entries.append(zipEntry("__MACOSX/._SmartPDF Pro.app"))
+        entries.append(zipEntry("__MACOSX/", size: 0, mode: 0o40755))
         try UpdateInstaller.validateEntries(entries)
     }
 

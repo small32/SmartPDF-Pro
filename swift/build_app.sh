@@ -74,7 +74,12 @@ if [ "$MODE" = release ]; then
   echo "==> 打包 release zip"
   mkdir -p dist/swift
   archive="dist/swift/SmartPDF-Pro-Swift-macOS-$ARCH.zip"
-  ditto -c -k --sequesterRsrc --keepParent "$APP" "$archive"
+  # --norsrc 不生成 __MACOSX/._* AppleDouble 元数据；旧版安装器会把根部 __MACOSX 错判为应用目录外文件。
+  ditto -c -k --norsrc --keepParent "$APP" "$archive"
+  if unzip -Z1 "$archive" | grep -qE '^__MACOSX(/|$)'; then
+    echo "发布归档不应包含 __MACOSX 元数据" >&2
+    exit 1
+  fi
   (cd dist/swift && shasum -a 256 "${archive##*/}" > "${archive##*/}.sha256")
   echo "$archive"
   echo "$archive.sha256"
