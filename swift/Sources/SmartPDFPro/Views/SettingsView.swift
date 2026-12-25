@@ -4,10 +4,24 @@ import SwiftUI
 struct SettingsView: View {
     @ObservedObject private var preferences = Preferences.shared
 
+    private final class Presentation: ObservableObject {
+        @Published var showingUpdate = false
+    }
+    @StateObject private var presentation = Presentation()
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             GroupBox(label: Text("软件更新").font(.headline)) {
                 VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("当前版本：\(AppVersion.current ?? "未知")")
+                        Spacer()
+                        Button("检查更新…") {
+                            presentation.showingUpdate = true
+                            Task { await UpdateService.shared.check() }
+                        }
+                    }
+                    .sheet(isPresented: $presentation.showingUpdate) { UpdateView(service: .shared) }
                     Toggle("启动时检查更新", isOn: $preferences.checksForUpdatesAtLaunch)
                     Toggle("允许在应用内下载和安装更新", isOn: $preferences.allowsOnlineInstall)
                     if let ignored = preferences.ignoredVersion, !ignored.isEmpty {

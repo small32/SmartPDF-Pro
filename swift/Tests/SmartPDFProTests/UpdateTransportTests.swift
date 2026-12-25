@@ -1,4 +1,5 @@
 import Combine
+import CryptoKit
 import Darwin
 import Foundation
 import Testing
@@ -348,7 +349,7 @@ struct UpdateTransportTests {
         let update = InstallableUpdate(
             archive: base.archive,
             signature: UpdateAsset(
-                name: base.signature.name,
+                name: base.signature?.name ?? "SmartPDF-Pro-Swift-macOS-arm64.zip.sig",
                 browserDownloadURL: URL(string: "http://127.0.0.1:\(server.port)/sig")!,
                 size: 16_384, digest: nil
             ),
@@ -400,7 +401,7 @@ struct UpdateTransportTests {
         let update = InstallableUpdate(
             archive: base.archive,
             signature: UpdateAsset(
-                name: base.signature.name,
+                name: base.signature?.name ?? "SmartPDF-Pro-Swift-macOS-arm64.zip.sig",
                 browserDownloadURL: URL(string: "http://127.0.0.1:\(server.port)/sig1")!,
                 size: Int64(body.count), digest: nil
             ),
@@ -445,7 +446,7 @@ struct UpdateTransportTests {
         let update = InstallableUpdate(
             archive: base.archive,
             signature: UpdateAsset(
-                name: base.signature.name,
+                name: base.signature?.name ?? "SmartPDF-Pro-Swift-macOS-arm64.zip.sig",
                 browserDownloadURL: URL(string: "http://127.0.0.1:\(server.port)/sig-redirect")!,
                 size: Int64(body.count), digest: nil
             ),
@@ -459,5 +460,180 @@ struct UpdateTransportTests {
         let stagedURL = staged.archiveURL
         service.setAvailability(false)
         #expect(!FileManager.default.fileExists(atPath: stagedURL.path))
+    }
+
+    private func hexDigest(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    @Test func productionPathReportsLiveTransferredBytesAndSpeed() async throws {
+        let total = 96 * 1024
+        let payload = Data((0..<total).map { UInt8(($0 * 31 + 7) & 0xFF) })
+        let server = try LocalHTTPTestServer { path, client in
+            guard path == "/archive" else {
+                _ = Self.sendAll(client, Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+                return
+            }
+            let header = "HTTP/1.1 200 OK\r\nContent-Length: \(total)\r\nConnection: close\r\n\r\n"
+            guard Self.sendAll(client, Data(header.utf8)) else { return }
+            let chunkSize = 8 * 1024
+            var offset = 0
+            while offset < total {
+                let end = min(offset + chunkSize, total)
+                guard Self.sendAll(client, payload.subdata(in: offset..<end)) else { return }
+                offset = end
+                usleep(220_000)
+            }
+        }
+        defer { server.stop() }
+        let service = makeService()
+        service.archiveStartValidator = { _ in true }
+        service.signatureFetcher = { _, _ in Data("signature".utf8) }
+        service.archiveVerifier = { _, _, _ in }
+        var transferred: [Int64] = []
+        var speeds: [Double] = []
+        let byteSub = service.$transferredBytes.sink { transferred.append($0) }
+        let speedSub = service.$bytesPerSecond.sink { speeds.append($0) }
+        defer { byteSub.cancel(); speedSub.cancel() }
+        service.downloadAndVerify(installable(asset(URL(string: "http://127.0.0.1:\(server.port)/archive")!, size: total)))
+        let deadline = Date().addingTimeInterval(10)
+        while service.isDownloading && Date() < deadline {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        #expect(!service.isDownloading)
+        #expect(service.errorMessage == nil)
+        let duringTransfer = Array(transferred.dropLast())
+        #expect(duringTransfer == duringTransfer.sorted(), "transferredBytes 在传输中应单调增长，实际=\(transferred)")
+        #expect(transferred.contains { $0 > 0 && $0 < Int64(total) }, "应观察到真实中间传输字节，实际=\(transferred)")
+        #expect((transferred.max() ?? 0) == Int64(total))
+        #expect(transferred.last == 0, "传输结束后 transferredBytes 应复位")
+        #expect(speeds.contains { $0 > 0 }, "bytesPerSecond 应按真实字节差更新，实际=\(speeds)")
+        #expect(service.transferredBytes == 0)
+        #expect(service.bytesPerSecond == 0)
+        service.setAvailability(false)
+    }
+
+    @Test func unsignedChecksumPathRequiresConfirmationAndMatchesThreeDigestSources() async throws {
+        let payload = Data("verified archive bytes".utf8)
+        let archiveDigest = hexDigest(payload)
+        let goodLine = "\(archiveDigest)  SmartPDF-Pro-Swift-macOS-arm64.zip\n"
+        let wrongNameLine = "\(archiveDigest)  another.zip\n"
+        let wrongDigestLine = "\(String(repeating: "0", count: 64))  SmartPDF-Pro-Swift-macOS-arm64.zip\n"
+        let oversized = Data(repeating: 0x41, count: 8192)
+        let server = try LocalHTTPTestServer { path, client in
+            let body: Data
+            switch path {
+            case "/archive": body = payload
+            case "/checksum": body = Data(goodLine.utf8)
+            case "/checksum-wrong-name": body = Data(wrongNameLine.utf8)
+            case "/checksum-wrong-digest": body = Data(wrongDigestLine.utf8)
+            case "/checksum-oversized": body = oversized
+            default: body = Data()
+            }
+            let header = "HTTP/1.1 200 OK\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+            guard Self.sendAll(client, Data(header.utf8)) else { return }
+            _ = Self.sendAll(client, body)
+        }
+        defer { server.stop() }
+        let base = URL(string: "http://127.0.0.1:\(server.port)")!
+        let archive = asset(base.appendingPathComponent("archive"), size: payload.count)
+        func checksumAsset(path: String, body: Data) -> UpdateAsset {
+            UpdateAsset(name: "SmartPDF-Pro-Swift-macOS-arm64.zip.sha256",
+                        browserDownloadURL: base.appendingPathComponent(path),
+                        size: Int64(body.count), digest: "sha256:" + hexDigest(body))
+        }
+        let unsigned = InstallableUpdate(archive: archive, signature: nil,
+                                         checksum: checksumAsset(path: "checksum", body: Data(goodLine.utf8)),
+                                         sha256: archiveDigest)
+        let service = makeService()
+        service.archiveStartValidator = { _ in true }
+        service.redirectValidator = { _ in true }
+        var archiveRequested = false
+        service.archiveFetcher = { _, _ in archiveRequested = true; throw CancellationError() }
+
+        service.downloadAndVerify(unsigned)
+        #expect(!service.isDownloading)
+        #expect(!archiveRequested)
+        #expect(service.errorMessage?.contains("确认") == true)
+
+        let realService = makeService()
+        realService.archiveStartValidator = { _ in true }
+        realService.redirectValidator = { _ in true }
+        realService.downloadAndVerify(unsigned, confirmChecksumOnly: true)
+        try await waitUntilIdle(realService)
+        #expect(realService.errorMessage == nil)
+        let staged = try #require(realService.stagedPackage)
+        #expect(try Data(contentsOf: staged.archiveURL) == payload)
+        realService.setAvailability(false)
+
+        for (path, body) in [
+            ("checksum-wrong-name", Data(wrongNameLine.utf8)),
+            ("checksum-wrong-digest", Data(wrongDigestLine.utf8)),
+            ("checksum-oversized", oversized)
+        ] {
+            let bad = makeService()
+            bad.archiveStartValidator = { _ in true }
+            bad.redirectValidator = { _ in true }
+            bad.downloadAndVerify(InstallableUpdate(archive: archive, signature: nil,
+                                                    checksum: checksumAsset(path: path, body: body),
+                                                    sha256: archiveDigest), confirmChecksumOnly: true)
+            try await waitUntilIdle(bad)
+            #expect(bad.stagedPackage == nil, "校验文件异常必须拒绝暂存：\(path)")
+            #expect(bad.errorMessage != nil)
+        }
+    }
+
+    @Test func githubCheckUses30SecondTimeoutAndRetriesOnlyTransientFailures() async throws {
+        let json = Data("""
+        [{
+          "tag_name": "swift-v0.6.1", "name": null, "body": null,
+          "html_url": "https://github.com/small32/SmartPDF-Pro/releases/tag/swift-v0.6.1",
+          "draft": false, "prerelease": false, "assets": []
+        }]
+        """.utf8)
+        let lock = NSLock()
+        var requestCount = 0
+        let server = try LocalHTTPTestServer { _, client in
+            let attempt = lock.withLock { () -> Int in
+                requestCount += 1
+                return requestCount
+            }
+            if attempt < 3 {
+                _ = Self.sendAll(client, Data("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+            } else {
+                let header = "HTTP/1.1 200 OK\r\nContent-Length: \(json.count)\r\nConnection: close\r\n\r\n"
+                guard Self.sendAll(client, Data(header.utf8)) else { return }
+                _ = Self.sendAll(client, json)
+            }
+        }
+        defer { server.stop() }
+        let service = makeService()
+        service.checkEndpoint = URL(string: "http://127.0.0.1:\(server.port)/releases")!
+        service.checkRetryDelayNanoseconds = 1_000
+        var observedTimeout: TimeInterval = -1
+        service.checkSessionFactory = { timeout in
+            observedTimeout = timeout
+            return URLSession(configuration: .ephemeral)
+        }
+        await service.check()
+        #expect(observedTimeout == 30)
+        #expect(lock.withLock { requestCount } == 3)
+        #expect(service.errorMessage == nil)
+        #expect(service.release?.tagName == "swift-v0.6.1")
+        #expect(!service.isUpdateAvailable, "无可用资产时不应暴露安装入口")
+
+        let notFoundLock = NSLock()
+        var notFoundCount = 0
+        let notFoundServer = try LocalHTTPTestServer { _, client in
+            notFoundLock.withLock { notFoundCount += 1 }
+            _ = Self.sendAll(client, Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+        }
+        defer { notFoundServer.stop() }
+        let clientErrorService = makeService()
+        clientErrorService.checkEndpoint = URL(string: "http://127.0.0.1:\(notFoundServer.port)/releases")!
+        clientErrorService.checkRetryDelayNanoseconds = 1_000
+        await clientErrorService.check()
+        #expect(notFoundLock.withLock { notFoundCount } == 1, "4xx 不应重试")
+        #expect(clientErrorService.errorMessage != nil)
     }
 }

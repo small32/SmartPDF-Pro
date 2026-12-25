@@ -2,7 +2,15 @@ import AppKit
 import Foundation
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    weak var store: DocumentStore?
+    weak var store: DocumentStore? {
+        didSet {
+            if pendingUpdateNotice, let store {
+                pendingUpdateNotice = false
+                store.isUpdatePanelPresented = true
+            }
+        }
+    }
+    private var pendingUpdateNotice = false
     private var keyMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -48,8 +56,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { @MainActor [weak self] in
             let service = UpdateService.shared
             service.onAutomaticUpdateFound = { [weak self] in
-                guard let self, let store = self.store, store.activeTab != nil else { return }
-                store.isUpdatePanelPresented = true
+                guard let self else { return }
+                if let store = self.store {
+                    store.isUpdatePanelPresented = true
+                } else {
+                    self.pendingUpdateNotice = true
+                }
             }
             service.hasUnsavedDocuments = { [weak self] in
                 self?.store?.tabs.contains(where: \.isDirty) ?? false

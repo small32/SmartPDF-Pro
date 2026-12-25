@@ -5,6 +5,13 @@ import UniformTypeIdentifiers
 struct AppCommands: Commands {
     @ObservedObject var store: DocumentStore
     @ObservedObject private var preferences = Preferences.shared
+    @ObservedObject private var updates = UpdateService.shared
+
+    private var updateCommandTitle: String {
+        if updates.isDownloading { return "查看下载进度…" }
+        if updates.stagedPackage != nil { return "更新已就绪…" }
+        return "检查更新…"
+    }
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
@@ -141,8 +148,12 @@ struct AppCommands: Commands {
             Button("导入 Skim 批注…") { importSkim() }
         }
 
-        CommandGroup(after: .help) {
-            Button("检查更新…") { store.isUpdatePanelPresented = true }
+        CommandGroup(after: .appInfo) {
+            Button(updateCommandTitle) {
+                store.isUpdatePanelPresented = true
+                Task { await updates.check() }
+            }
+            .disabled(updates.isInstalling)
         }
     }
 

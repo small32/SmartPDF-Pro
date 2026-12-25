@@ -7,22 +7,50 @@ import Testing
 @Suite("更新资产匹配")
 struct UpdateAssetMatchingTests {
     private let hex = String(repeating: "ab", count: 32)
+    private let checksumHex = String(repeating: "cd", count: 32)
+    private let tag = "swift-v0.7.0"
+    private var assetRoot: String { "https://github.com/small32/SmartPDF-Pro/releases/download/\(tag)" }
 
     private func release(json: String) throws -> UpdateRelease {
         try JSONDecoder().decode(UpdateRelease.self, from: Data(json.utf8))
     }
 
-    private func baseJSON(assets: String) -> String {
+    private func baseJSON(assets: String, tag: String = "swift-v0.7.0",
+                          draft: Bool = false, prerelease: Bool = false) -> String {
         """
         {
-          "tag_name": "swift-v0.7.0",
+          "tag_name": "\(tag)",
           "name": "Swift 0.7.0",
           "body": "release body",
-          "html_url": "https://github.com/small32/SmartPDF-Pro/releases/tag/swift-v0.7.0",
-          "draft": false,
-          "prerelease": false,
+          "html_url": "https://github.com/small32/SmartPDF-Pro/releases/tag/\(tag)",
+          "draft": \(draft),
+          "prerelease": \(prerelease),
           "assets": [\(assets)]
         }
+        """
+    }
+
+    private func archiveJSON(url: String? = nil, digest: String? = nil, size: Int = 6_000_000) -> String {
+        """
+        { "name": "SmartPDF-Pro-Swift-macOS-arm64.zip",
+          "browser_download_url": "\(url ?? "\(assetRoot)/SmartPDF-Pro-Swift-macOS-arm64.zip")",
+          "size": \(size), "digest": "\(digest ?? "sha256:\(hex)")" }
+        """
+    }
+
+    private func signatureJSON(url: String? = nil, size: Int = 242, digest: String? = nil) -> String {
+        """
+        { "name": "SmartPDF-Pro-Swift-macOS-arm64.zip.sig",
+          "browser_download_url": "\(url ?? "\(assetRoot)/SmartPDF-Pro-Swift-macOS-arm64.zip.sig")",
+          "size": \(size), "digest": \(digest.map { "\"\($0)\"" } ?? "null") }
+        """
+    }
+
+    private func checksumJSON(url: String? = nil, digest: String? = nil, size: Int = 101) -> String {
+        """
+        { "name": "SmartPDF-Pro-Swift-macOS-arm64.zip.sha256",
+          "browser_download_url": "\(url ?? "\(assetRoot)/SmartPDF-Pro-Swift-macOS-arm64.zip.sha256")",
+          "size": \(size), "digest": "\(digest ?? "sha256:\(checksumHex)")" }
         """
     }
 
@@ -31,51 +59,76 @@ struct UpdateAssetMatchingTests {
           { "name": "SmartPDF-Pro-macOS-arm64.zip",
             "browser_download_url": "https://github.com/small32/SmartPDF-Pro/releases/download/v0.7.0/SmartPDF-Pro-macOS-arm64.zip",
             "size": 5000000, "digest": "sha256:\(hex)" },
-          { "name": "SmartPDF-Pro-Swift-macOS-arm64.zip",
-            "browser_download_url": "https://github.com/small32/SmartPDF-Pro/releases/download/swift-v0.7.0/SmartPDF-Pro-Swift-macOS-arm64.zip",
-            "size": 6000000, "digest": "sha256:\(hex)" },
-          { "name": "SmartPDF-Pro-Swift-macOS-arm64.zip.sig",
-            "browser_download_url": "https://github.com/small32/SmartPDF-Pro/releases/download/swift-v0.7.0/SmartPDF-Pro-Swift-macOS-arm64.zip.sig",
-            "size": 242 }
+          \(archiveJSON()),
+          \(signatureJSON())
         """)
         let installable = try #require(UpdateService.findInstallable(in: try release(json: json)))
         #expect(installable.archive.name == "SmartPDF-Pro-Swift-macOS-arm64.zip")
         #expect(installable.archive.size == 6000000)
-        #expect(installable.signature.name.hasSuffix(".zip.sig"))
+        #expect(installable.signature?.name.hasSuffix(".zip.sig") == true)
         #expect(installable.sha256 == hex)
+        #expect(!installable.requiresChecksumConfirmation)
+        #expect(installable.checksum == nil, "签名分支优先，不依赖 .sha256 资产")
     }
 
     @Test func missingSignatureYieldsNothing() throws {
-        let json = baseJSON(assets: """
-          { "name": "SmartPDF-Pro-Swift-macOS-arm64.zip",
-            "browser_download_url": "https://github.com/x/y/releases/download/swift-v0.7.0/SmartPDF-Pro-Swift-macOS-arm64.zip",
-            "size": 6000000, "digest": "sha256:\(hex)" }
-        """)
+        let json = baseJSON(assets: archiveJSON(url: "https://github.com/x/y/releases/download/swift-v0.7.0/SmartPDF-Pro-Swift-macOS-arm64.zip"))
         #expect(UpdateService.findInstallable(in: try release(json: json)) == nil)
+    }
+
+    @Test func missingSignatureRequiresExactChecksumPairAndConfirmation() throws {
+        let json = baseJSON(assets: "\(archiveJSON()),\(checksumJSON())")
+        let installable = try #require(UpdateService.findInstallable(in: try release(json: json)))
+        #expect(installable.signature == nil)
+        #expect(installable.requiresChecksumConfirmation)
+        #expect(installable.checksum?.name == "SmartPDF-Pro-Swift-macOS-arm64.zip.sha256")
+        #expect(installable.sha256 == hex)
+    }
+
+    @Test func officialUnsignedReleaseMatchesExactZIPAndChecksumPair() throws {
+        let json = """
+        {
+          "tag_name": "swift-v0.6.1", "name": "Swift 0.6.1", "body": null,
+          "html_url": "https://github.com/small32/SmartPDF-Pro/releases/tag/swift-v0.6.1",
+          "draft": false, "prerelease": false,
+          "assets": [
+            { "name": "SmartPDF-Pro-Swift-macOS-arm64.zip",
+              "browser_download_url": "https://github.com/small32/SmartPDF-Pro/releases/download/swift-v0.6.1/SmartPDF-Pro-Swift-macOS-arm64.zip",
+              "size": 2835715, "digest": "sha256:96cedea320de9aed757b21c40773fc3bc240860835571e9ed608e7c40a8d48be" },
+            { "name": "SmartPDF-Pro-Swift-macOS-arm64.zip.sha256",
+              "browser_download_url": "https://github.com/small32/SmartPDF-Pro/releases/download/swift-v0.6.1/SmartPDF-Pro-Swift-macOS-arm64.zip.sha256",
+              "size": 101, "digest": "sha256:5280e49fb88e66459648abc714bb75fc90556dbab1cba9ecf7d20d3d637a104b" }
+          ]
+        }
+        """
+        let installable = try #require(UpdateService.findInstallable(in: try release(json: json)))
+        #expect(installable.requiresChecksumConfirmation)
+        #expect(installable.sha256 == "96cedea320de9aed757b21c40773fc3bc240860835571e9ed608e7c40a8d48be")
+        #expect(installable.checksum?.digest == "sha256:5280e49fb88e66459648abc714bb75fc90556dbab1cba9ecf7d20d3d637a104b")
+        #expect(installable.archive.size == 2835715)
     }
 
     @Test func oversizedSignatureYieldsNothing() throws {
-        let json = baseJSON(assets: """
-          { "name": "SmartPDF-Pro-Swift-macOS-arm64.zip",
-            "browser_download_url": "https://github.com/x/y/releases/download/swift-v0.7.0/SmartPDF-Pro-Swift-macOS-arm64.zip",
-            "size": 6000000, "digest": "sha256:\(hex)" },
-          { "name": "SmartPDF-Pro-Swift-macOS-arm64.zip.sig",
-            "browser_download_url": "https://github.com/x/y/releases/download/swift-v0.7.0/SmartPDF-Pro-Swift-macOS-arm64.zip.sig",
-            "size": 20000 }
-        """)
+        let json = baseJSON(assets: "\(archiveJSON()),\(signatureJSON(size: 20000)),\(checksumJSON())")
         #expect(UpdateService.findInstallable(in: try release(json: json)) == nil)
     }
 
+    @Test func invalidSignatureNeverDowngradesToChecksum() throws {
+        for url in [
+            "https://evil.example.com/SmartPDF-Pro-Swift-macOS-arm64.zip.sig",
+            "http://github.com/small32/SmartPDF-Pro/releases/download/swift-v0.7.0/SmartPDF-Pro-Swift-macOS-arm64.zip.sig",
+            "https://github.com/small32/SmartPDF-Pro/releases/download/swift-v0.6.0/SmartPDF-Pro-Swift-macOS-arm64.zip.sig",
+            "https://github.com/small32/SmartPDF-Pro/releases/download/swift-v0.7.0/SmartPDF-Pro-Swift-macOS-arm64.zip.sig?x=1"
+        ] {
+            let json = baseJSON(assets: "\(archiveJSON()),\(signatureJSON(url: url)),\(checksumJSON())")
+            #expect(UpdateService.findInstallable(in: try release(json: json)) == nil,
+                    "异常 .sig 不得降级为无签名包：\(url)")
+        }
+    }
+
     @Test func invalidDigestsAreRejected() throws {
-        for digest in ["", "md5:0123456789abcdef", "sha256:xyz", "sha256:\(String(repeating: "g", count: 64))", "sha256:\(String(repeating: "a", count: 63))"] {
-            let json = baseJSON(assets: """
-              { "name": "SmartPDF-Pro-Swift-macOS-arm64.zip",
-                "browser_download_url": "https://github.com/x/y/releases/download/swift-v0.7.0/SmartPDF-Pro-Swift-macOS-arm64.zip",
-                "size": 6000000, "digest": "\(digest)" },
-              { "name": "SmartPDF-Pro-Swift-macOS-arm64.zip.sig",
-                "browser_download_url": "https://github.com/x/y/releases/download/swift-v0.7.0/SmartPDF-Pro-Swift-macOS-arm64.zip.sig",
-                "size": 242 }
-            """)
+        for digest in ["", "\(String(repeating: "a", count: 64))", "md5:0123456789abcdef", "sha256:xyz", "sha256:\(String(repeating: "g", count: 64))", "sha256:\(String(repeating: "a", count: 63))"] {
+            let json = baseJSON(assets: "\(archiveJSON(digest: digest)),\(signatureJSON()),\(checksumJSON())")
             #expect(UpdateService.findInstallable(in: try release(json: json)) == nil,
                     "digest 应被拒绝：\(digest)")
         }
@@ -83,30 +136,40 @@ struct UpdateAssetMatchingTests {
 
     @Test func nonGitHubHostsAreRejected() throws {
         let json = baseJSON(assets: """
-          { "name": "SmartPDF-Pro-Swift-macOS-arm64.zip",
-            "browser_download_url": "https://evil.example.com/SmartPDF-Pro-Swift-macOS-arm64.zip",
-            "size": 6000000, "digest": "sha256:\(hex)" },
-          { "name": "SmartPDF-Pro-Swift-macOS-arm64.zip.sig",
-            "browser_download_url": "https://github.com/x/y/releases/download/swift-v0.7.0/SmartPDF-Pro-Swift-macOS-arm64.zip.sig",
-            "size": 242 }
+          \(archiveJSON(url: "https://evil.example.com/SmartPDF-Pro-Swift-macOS-arm64.zip")),
+          \(signatureJSON()),
+          \(checksumJSON())
         """)
         #expect(UpdateService.findInstallable(in: try release(json: json)) == nil)
     }
 
-    @Test func zeroSizedAssetsAreRejected() throws {
-        let json = baseJSON(assets: """
-          { "name": "SmartPDF-Pro-Swift-macOS-arm64.zip",
-            "browser_download_url": "https://github.com/x/y/releases/download/swift-v0.7.0/SmartPDF-Pro-Swift-macOS-arm64.zip",
-            "size": 0, "digest": "sha256:\(hex)" },
-          { "name": "SmartPDF-Pro-Swift-macOS-arm64.zip.sig",
-            "browser_download_url": "https://github.com/x/y/releases/download/swift-v0.7.0/SmartPDF-Pro-Swift-macOS-arm64.zip.sig",
-            "size": 242 }
+    @Test func checksumURLAndDigestMustMatchOfficialRelease() throws {
+        for url in [
+            "https://github.com/other/SmartPDF-Pro/releases/download/swift-v0.7.0/SmartPDF-Pro-Swift-macOS-arm64.zip.sha256",
+            "https://github.com/small32/SmartPDF-Pro/releases/download/swift-v0.6.0/SmartPDF-Pro-Swift-macOS-arm64.zip.sha256",
+            "http://github.com/small32/SmartPDF-Pro/releases/download/swift-v0.7.0/SmartPDF-Pro-Swift-macOS-arm64.zip.sha256",
+            "https://github.com/small32/SmartPDF-Pro/releases/download/swift-v0.7.0/SHA256SUMS.txt"
+        ] {
+            let json = baseJSON(assets: "\(archiveJSON()),\(checksumJSON(url: url))")
+            #expect(UpdateService.findInstallable(in: try release(json: json)) == nil, "校验文件地址不符：\(url)")
+        }
+        let badDigest = baseJSON(assets: """
+          \(archiveJSON()),
+          { "name": "SmartPDF-Pro-Swift-macOS-arm64.zip.sha256",
+            "browser_download_url": "\(assetRoot)/SmartPDF-Pro-Swift-macOS-arm64.zip.sha256",
+            "size": 101, "digest": null }
         """)
+        #expect(UpdateService.findInstallable(in: try release(json: badDigest)) == nil)
+    }
+
+    @Test func zeroSizedAssetsAreRejected() throws {
+        let json = baseJSON(assets: "\(archiveJSON(size: 0)),\(signatureJSON()),\(checksumJSON())")
         #expect(UpdateService.findInstallable(in: try release(json: json)) == nil)
     }
 
     @Test func archiveNamesAreSwiftSpecific() {
         #expect(UpdateService.swiftArchiveName == "SmartPDF-Pro-Swift-macOS-arm64.zip")
+        #expect(UpdateService.swiftChecksumName == "SmartPDF-Pro-Swift-macOS-arm64.zip.sha256")
         #expect(UpdateService.machineArchitecture == "arm64")
     }
 
@@ -121,6 +184,38 @@ struct UpdateAssetMatchingTests {
         """)
         #expect(UpdateService.findInstallable(in: try release(json: json)) == nil)
     }
+
+    @Test func onlyStableThreeSegmentSwiftTagsAreAccepted() throws {
+        for tag in ["swift-v0.7", "swift-v0.7.0-rc1", "swift-v0.7.0.1", "v0.7.0"] {
+            #expect(!UpdateService.isValidStableSwiftTag(tag), "非法 tag：\(tag)")
+        }
+        #expect(UpdateService.isValidStableSwiftTag("swift-v0.7.0"))
+        #expect(UpdateService.isValidStableSwiftTag("swift-v0.6.10"))
+        let draft = baseJSON(assets: "\(archiveJSON()),\(signatureJSON())", draft: true)
+        let prerelease = baseJSON(assets: "\(archiveJSON()),\(signatureJSON())", prerelease: true)
+        #expect(UpdateService.findInstallable(in: try release(json: draft)) == nil)
+        #expect(UpdateService.findInstallable(in: try release(json: prerelease)) == nil)
+    }
+
+    @Test func checksumParserMatchesOnlyExactArchiveName() {
+        let file = "\(hex)  SmartPDF-Pro-Swift-macOS-arm64.zip\n"
+        #expect(UpdateService.parseChecksum(text: file, for: "SmartPDF-Pro-Swift-macOS-arm64.zip") == hex)
+        #expect(UpdateService.parseChecksum(text: "\(hex) *SmartPDF-Pro-Swift-macOS-arm64.zip\n",
+                                            for: "SmartPDF-Pro-Swift-macOS-arm64.zip") == hex)
+        #expect(UpdateService.parseChecksum(text: file, for: "other.zip") == nil)
+        #expect(UpdateService.parseChecksum(text: "\(hex)  SmartPDF-Pro-Swift-macOS-arm64.zip\n\(checksumHex)  SmartPDF-Pro-Swift-macOS-arm64.zip\n",
+                                            for: "SmartPDF-Pro-Swift-macOS-arm64.zip") == nil)
+        #expect(UpdateService.parseChecksum(text: "broken line\n", for: "SmartPDF-Pro-Swift-macOS-arm64.zip") == nil)
+    }
+
+    @Test func verificationIdentityDistinguishesSignedAndUnsigned() throws {
+        let signed = UpdateService.findInstallable(in: try release(json: baseJSON(assets: "\(archiveJSON()),\(signatureJSON())")))
+        let unsigned = UpdateService.findInstallable(in: try release(json: baseJSON(assets: "\(archiveJSON()),\(checksumJSON())")))
+        let signed2 = UpdateService.findInstallable(in: try release(json: baseJSON(assets: "\(archiveJSON()),\(signatureJSON(size: 243))")))
+        #expect(signed?.verificationIdentity != unsigned?.verificationIdentity)
+        #expect(signed?.verificationIdentity != signed2?.verificationIdentity)
+        #expect(signed?.verificationIdentity == signed?.verificationIdentity)
+    }
 }
 
 // MARK: - 校验原语
@@ -128,18 +223,28 @@ struct UpdateAssetMatchingTests {
 @Suite("更新下载状态生命周期")
 @MainActor
 struct UpdateDownloadLifecycleTests {
-    private func makeUpdate(signatureURL: URL? = nil) -> InstallableUpdate {
+    private func makeUpdate(signatureURL: URL? = nil, signed: Bool = true) -> InstallableUpdate {
         let archive = UpdateAsset(
             name: "SmartPDF-Pro-Swift-macOS-arm64.zip",
             browserDownloadURL: URL(string: "https://github.com/small32/SmartPDF-Pro/releases/download/swift-v0.6.1/archive.zip")!,
             size: 1024, digest: "sha256:" + String(repeating: "a", count: 64)
         )
-        let signature = UpdateAsset(
+        let signature = signed ? UpdateAsset(
             name: "SmartPDF-Pro-Swift-macOS-arm64.zip.sig",
             browserDownloadURL: signatureURL ?? URL(string: "https://github.com/small32/SmartPDF-Pro/releases/download/swift-v0.6.1/archive.zip.sig")!,
             size: 200, digest: nil
+        ) : nil
+        let checksum = signed ? nil : UpdateAsset(
+            name: "SmartPDF-Pro-Swift-macOS-arm64.zip.sha256",
+            browserDownloadURL: URL(string: "https://github.com/small32/SmartPDF-Pro/releases/download/swift-v0.6.1/archive.zip.sha256")!,
+            size: 101, digest: "sha256:" + String(repeating: "c", count: 64)
         )
-        return InstallableUpdate(archive: archive, signature: signature, sha256: archive.digest!.replacingOccurrences(of: "sha256:", with: ""))
+        return InstallableUpdate(
+            archive: archive,
+            signature: signature,
+            checksum: checksum,
+            sha256: archive.digest!.replacingOccurrences(of: "sha256:", with: "")
+        )
     }
 
     private func makeService() -> UpdateService {
@@ -228,6 +333,113 @@ struct UpdateDownloadLifecycleTests {
         #expect(service.downloadProgress == nil)
         #expect(service.stagedPackage == nil)
         #expect(service.infoMessage?.contains("取消") == true)
+    }
+
+    @Test func unsignedUpdateRequiresExplicitChecksumConfirmationBeforeDownload() async throws {
+        let service = makeService()
+        var archiveRequested = false
+        service.archiveFetcher = { _, _ in
+            archiveRequested = true
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("update-unsigned-\(UUID().uuidString).zip")
+            try Data("archive".utf8).write(to: url)
+            return url
+        }
+        service.checksumVerifier = { _, _ in }
+        let update = makeUpdate(signed: true).archive
+        let unsigned = InstallableUpdate(archive: update, signature: nil, checksum: nil,
+                                         sha256: String(repeating: "a", count: 64))
+        #expect(unsigned.requiresChecksumConfirmation)
+
+        service.downloadAndVerify(unsigned)
+        #expect(!service.isDownloading)
+        #expect(!archiveRequested)
+        #expect(service.errorMessage?.contains("确认") == true)
+        #expect(service.stagedPackage == nil)
+
+        service.errorMessage = nil
+        service.downloadAndVerify(unsigned, confirmChecksumOnly: true)
+        #expect(service.isDownloading)
+        try await waitUntilIdle(service)
+        #expect(archiveRequested)
+        #expect(service.errorMessage == nil)
+        let staged = try #require(service.stagedPackage)
+        #expect(staged.update.requiresChecksumConfirmation)
+        service.setAvailability(false)
+    }
+
+    @Test func signedUpdateNeverDowngradesWhenConfirmChecksumOnlyIsPassed() async throws {
+        let service = makeService()
+        var receivedSignature: Data?
+        var checksumVerifierCalled = false
+        service.signatureFetcher = { _, _ in Data("signature".utf8) }
+        service.archiveFetcher = { _, _ in
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("update-signed-\(UUID().uuidString).zip")
+            try Data("archive".utf8).write(to: url)
+            return url
+        }
+        service.archiveVerifier = { _, signature, _ in receivedSignature = signature }
+        service.checksumVerifier = { _, _ in checksumVerifierCalled = true }
+
+        service.downloadAndVerify(makeUpdate(), confirmChecksumOnly: true)
+        try await waitUntilIdle(service)
+        #expect(receivedSignature == Data("signature".utf8))
+        #expect(!checksumVerifierCalled)
+        #expect(service.stagedPackage?.update.requiresChecksumConfirmation == false)
+        service.setAvailability(false)
+    }
+
+    @Test func cancelDownloadDiscardsStagedPackageAndBlocksInstall() async throws {
+        let service = makeService()
+        service.signatureFetcher = { _, _ in Data("signature".utf8) }
+        service.archiveFetcher = { _, _ in
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("update-cancel-\(UUID().uuidString).zip")
+            try Data("archive".utf8).write(to: url)
+            return url
+        }
+        service.archiveVerifier = { _, _, _ in }
+        service.downloadAndVerify(makeUpdate())
+        try await waitUntilIdle(service)
+        let stagedURL = try #require(service.stagedPackage?.archiveURL)
+
+        service.cancelDownload()
+        #expect(service.stagedPackage == nil)
+        #expect(!FileManager.default.fileExists(atPath: stagedURL.path))
+        #expect(service.transferredBytes == 0)
+        #expect(service.bytesPerSecond == 0)
+        service.startInstall()
+        #expect(!service.isInstalling)
+    }
+
+    @Test func downloadEntryRejectsUpdateWhoseIdentityDiffersFromSelectedRelease() async throws {
+        let service = makeService()
+        let digest = String(repeating: "a", count: 64)
+        let checksumDigest = String(repeating: "c", count: 64)
+        service.releaseFetcher = { [
+            UpdateRelease(
+                tagName: "swift-v0.9.9", name: nil, body: nil,
+                htmlURL: URL(string: "https://github.com/small32/SmartPDF-Pro/releases/tag/swift-v0.9.9")!,
+                draft: false, prerelease: false,
+                assets: [
+                    UpdateAsset(name: "SmartPDF-Pro-Swift-macOS-arm64.zip",
+                                browserDownloadURL: URL(string: "https://github.com/small32/SmartPDF-Pro/releases/download/swift-v0.9.9/SmartPDF-Pro-Swift-macOS-arm64.zip")!,
+                                size: 1024, digest: "sha256:\(digest)"),
+                    UpdateAsset(name: "SmartPDF-Pro-Swift-macOS-arm64.zip.sha256",
+                                browserDownloadURL: URL(string: "https://github.com/small32/SmartPDF-Pro/releases/download/swift-v0.9.9/SmartPDF-Pro-Swift-macOS-arm64.zip.sha256")!,
+                                size: 101, digest: "sha256:\(checksumDigest)")
+                ]
+            )
+        ] }
+        await service.check()
+        let selected = try #require(service.installable)
+        #expect(selected.requiresChecksumConfirmation)
+
+        var archiveRequested = false
+        service.archiveFetcher = { _, _ in archiveRequested = true; throw CancellationError() }
+        let signedInstead = makeUpdate(signed: true)
+        service.downloadAndVerify(signedInstead, confirmChecksumOnly: true)
+        #expect(!service.isDownloading)
+        #expect(!archiveRequested)
+        #expect(service.errorMessage?.contains("校验信息") == true)
     }
 }
 
@@ -338,12 +550,12 @@ struct UpdateCheckInstallExclusionTests {
     private func makeUpdate(digest: String = String(repeating: "a", count: 64)) -> InstallableUpdate {
         let archive = UpdateAsset(
             name: "SmartPDF-Pro-Swift-macOS-arm64.zip",
-            browserDownloadURL: URL(string: "https://github.com/small32/SmartPDF-Pro/releases/download/swift-v0.6.1/archive.zip")!,
+            browserDownloadURL: URL(string: "https://github.com/small32/SmartPDF-Pro/releases/download/swift-v0.6.1/SmartPDF-Pro-Swift-macOS-arm64.zip")!,
             size: 1024, digest: "sha256:\(digest)"
         )
         let signature = UpdateAsset(
             name: "SmartPDF-Pro-Swift-macOS-arm64.zip.sig",
-            browserDownloadURL: URL(string: "https://github.com/small32/SmartPDF-Pro/releases/download/swift-v0.6.1/archive.zip.sig")!,
+            browserDownloadURL: URL(string: "https://github.com/small32/SmartPDF-Pro/releases/download/swift-v0.6.1/SmartPDF-Pro-Swift-macOS-arm64.zip.sig")!,
             size: 200, digest: nil
         )
         return InstallableUpdate(archive: archive, signature: signature, sha256: digest)
@@ -357,10 +569,10 @@ struct UpdateCheckInstallExclusionTests {
           "draft": false, "prerelease": false,
           "assets": [
             { "name": "SmartPDF-Pro-Swift-macOS-arm64.zip",
-              "browser_download_url": "https://github.com/small32/SmartPDF-Pro/releases/download/\(tag)/archive.zip",
+              "browser_download_url": "https://github.com/small32/SmartPDF-Pro/releases/download/\(tag)/SmartPDF-Pro-Swift-macOS-arm64.zip",
               "size": 1024, "digest": "sha256:\(digest)" },
             { "name": "SmartPDF-Pro-Swift-macOS-arm64.zip.sig",
-              "browser_download_url": "https://github.com/small32/SmartPDF-Pro/releases/download/\(tag)/archive.zip.sig",
+              "browser_download_url": "https://github.com/small32/SmartPDF-Pro/releases/download/\(tag)/SmartPDF-Pro-Swift-macOS-arm64.zip.sig",
               "size": 200, "digest": null }
           ]
         }
@@ -562,5 +774,147 @@ struct UpdateReleaseTrainAndRedirectTests {
             #expect(result.request == nil, "应拒绝重定向：\(rejected)")
         }
         #expect(!ArchiveDownloadDelegate.allowedUpdateRedirect(URL(string: "https://github.com@evil.example/a")))
+    }
+}
+
+// MARK: - 检查策略与暂存包绑定
+
+@Suite("更新检查策略")
+@MainActor
+struct UpdateCheckPolicyTests {
+    private let digest = String(repeating: "a", count: 64)
+    private let checksumDigest = String(repeating: "c", count: 64)
+    private let tag = "swift-v0.9.0"
+    private var root: String { "https://github.com/small32/SmartPDF-Pro/releases/download/swift-v0.9.0" }
+
+    private func makeService() -> UpdateService {
+        let service = UpdateService()
+        service.preferences = Preferences(defaults: UserDefaults(suiteName: "UpdateCheckPolicyTests.\(UUID().uuidString)")!)
+        return service
+    }
+
+    private func releaseJSON(signed: Bool, digest: String? = nil) -> String {
+        let archiveDigest = digest ?? self.digest
+        let companion = signed ? """
+          { "name": "SmartPDF-Pro-Swift-macOS-arm64.zip.sig",
+            "browser_download_url": "\(root)/SmartPDF-Pro-Swift-macOS-arm64.zip.sig",
+            "size": 200, "digest": null }
+        """ : """
+          { "name": "SmartPDF-Pro-Swift-macOS-arm64.zip.sha256",
+            "browser_download_url": "\(root)/SmartPDF-Pro-Swift-macOS-arm64.zip.sha256",
+            "size": 101, "digest": "sha256:\(checksumDigest)" }
+        """
+        return """
+        [{
+          "tag_name": "\(tag)", "name": null, "body": null,
+          "html_url": "https://github.com/small32/SmartPDF-Pro/releases/tag/\(tag)",
+          "draft": false, "prerelease": false,
+          "assets": [
+            { "name": "SmartPDF-Pro-Swift-macOS-arm64.zip",
+              "browser_download_url": "\(root)/SmartPDF-Pro-Swift-macOS-arm64.zip",
+              "size": 1024, "digest": "sha256:\(archiveDigest)" },
+            \(companion)
+          ]
+        }]
+        """
+    }
+
+    private func setFetcher(_ service: UpdateService, json: String) {
+        service.releaseFetcher = {
+            try JSONDecoder().decode([UpdateRelease].self, from: Data(json.utf8))
+        }
+    }
+
+    private func stage(_ service: UpdateService, update: InstallableUpdate, confirmChecksumOnly: Bool = false) async throws {
+        service.signatureFetcher = { _, _ in Data("signature".utf8) }
+        service.archiveFetcher = { _, _ in
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("update-policy-\(UUID().uuidString).zip")
+            try Data("archive".utf8).write(to: url)
+            return url
+        }
+        service.archiveVerifier = { _, _, _ in }
+        service.checksumVerifier = { _, _ in }
+        service.downloadAndVerify(update, confirmChecksumOnly: confirmChecksumOnly)
+        let deadline = Date().addingTimeInterval(5)
+        while service.isDownloading && Date() < deadline {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        #expect(!service.isDownloading)
+        #expect(service.stagedPackage != nil)
+    }
+
+    @Test func manualCheckDoesNotSuppressIgnoredVersionButAutomaticDoes() async throws {
+        let service = makeService()
+        service.preferences.ignoredVersion = "0.9.0"
+        setFetcher(service, json: releaseJSON(signed: true))
+        var automaticCallbacks = 0
+        service.onAutomaticUpdateFound = { automaticCallbacks += 1 }
+
+        await service.check()
+        #expect(service.isUpdateAvailable)
+        #expect(service.installable != nil)
+        #expect(automaticCallbacks == 0)
+
+        await service.check(automatic: true)
+        #expect(!service.isUpdateAvailable)
+        #expect(service.installable == nil)
+        #expect(automaticCallbacks == 0)
+        #expect(service.infoMessage?.contains("已被忽略") == true)
+    }
+
+    @Test func automaticCheckNotifiesOnlyWhenLaunchPreferenceStillEnabled() async throws {
+        let service = makeService()
+        service.preferences.checksForUpdatesAtLaunch = false
+        setFetcher(service, json: releaseJSON(signed: false))
+        var notifications = 0
+        service.onAutomaticUpdateFound = { notifications += 1 }
+
+        await service.check(automatic: true)
+        #expect(notifications == 0)
+        #expect(service.isUpdateAvailable)
+
+        service.preferences.checksForUpdatesAtLaunch = true
+        await service.check(automatic: true)
+        #expect(notifications == 1)
+    }
+
+    @Test func checkFailureKeepsVerifiedPackageInstallable() async throws {
+        let service = makeService()
+        setFetcher(service, json: releaseJSON(signed: true))
+        await service.check()
+        let update = try #require(service.installable)
+        try await stage(service, update: update)
+        let stagedURL = try #require(service.stagedPackage?.archiveURL)
+
+        service.releaseFetcher = { throw URLError(.notConnectedToInternet) }
+        await service.check()
+        #expect(service.errorMessage?.contains("检查更新失败") == true)
+        #expect(service.stagedPackage?.archiveURL == stagedURL)
+        #expect(service.installable?.verificationIdentity == update.verificationIdentity)
+        #expect(!service.isUpdateBusy)
+        service.setAvailability(false)
+        #expect(!FileManager.default.fileExists(atPath: stagedURL.path))
+    }
+
+    @Test func stagedPackageIsInvalidatedWhenSameVersionChangesVerificationMode() async throws {
+        let service = makeService()
+        setFetcher(service, json: releaseJSON(signed: false))
+        await service.check()
+        let unsigned = try #require(service.installable)
+        #expect(unsigned.requiresChecksumConfirmation)
+        try await stage(service, update: unsigned, confirmChecksumOnly: true)
+        let oldURL = try #require(service.stagedPackage?.archiveURL)
+
+        setFetcher(service, json: releaseJSON(signed: true))
+        await service.check()
+        #expect(service.stagedPackage == nil)
+        #expect(!FileManager.default.fileExists(atPath: oldURL.path))
+        #expect(service.installable?.requiresChecksumConfirmation == false)
+
+        try await stage(service, update: try #require(service.installable))
+        setFetcher(service, json: releaseJSON(signed: false))
+        await service.check()
+        #expect(service.stagedPackage == nil)
+        #expect(service.installable?.requiresChecksumConfirmation == true)
     }
 }

@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct ContentView: View {
+    var preferences: Preferences = .shared
     @EnvironmentObject var store: DocumentStore
     @ObservedObject private var printing = PrintingService.shared
 
@@ -67,7 +68,7 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $store.isUpdatePanelPresented) {
-            UpdateView()
+            UpdateView(service: .shared)
                 .environmentObject(store)
         }
         .overlay {
@@ -133,6 +134,7 @@ struct ContentView: View {
                 let maxSidebarWidth = SidebarPanelView.maximumWidth
                 SidebarSplitView(
                     tab: tab,
+                    preferences: preferences,
                     hasSidebar: tab.pdfDocument != nil,
                     sidebar: AnyView(Group {
                         if tab.pdfDocument != nil {

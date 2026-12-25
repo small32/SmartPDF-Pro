@@ -32,16 +32,16 @@ Swift 版可直接打开 XPS，按文档页序转换为 PDF 阅读和打印。�
 
 在 macOS 菜单 **SmartPDF Pro → 检查更新…** 中查看版本、更新说明和更新设置。默认每次启动仅向 GitHub Releases 列表查询一次并筛选 Swift 独立发布列车（`swift-v*`）的最新正式版，不上传文档内容或文件路径。可以关闭启动检查，或忽略指定版本。手动检查仍会显示被忽略的版本。
 
-- 选择 **下载更新** 后，应用按当前运行版本的架构下载 ZIP，显示进度并允许取消。关闭应用后需要重新下载。
+- 从应用菜单或设置手动检查，选择 **下载更新** 后可查看进度、速度和已下载大小，支持取消或转入后台。下载完成后可稍后安装；退出应用后需要重新下载。
 - 选择 **安装并重新启动** 前，请先另存未保存的修改，并完成打印任务。旧窗口会保留到新版完成首帧并确认启动。启动失败或 45 秒内没有收到确认时，应用会尝试回滚。若回滚失败，错误消息会显示旧版备份位置。更新日志在 `~/Library/Logs/SmartPDF Pro/update.log`。
 - 若只想收到通知，可关闭应用内更新。安装目录不可写、应用被重命名或发布包缺少校验信息时，请到 [GitHub Releases](https://github.com/small32/SmartPDF-Pro/releases/latest) 手动安装。
 
-更新器检查 GitHub 资产的 SHA-256 和发布者 Ed25519 签名，并核对应用标识、版本、处理器架构及 macOS 代码签名。未签名的旧版本只提供发布页入口。安装使用系统的 `/usr/bin/ssh-keygen` 验证签名，缺少该工具时会停止安装。
+更新器优先验证 GitHub 资产的 SHA-256 和发布者 Ed25519 签名。有 `.zip.sig` 时，签名缺陷或系统缺少 `/usr/bin/ssh-keygen` 均会阻止更新。仅提供 ZIP 和同名 `.zip.sha256` 时，需要你确认接受没有独立签名的发布包，再核对官方 GitHub 资产摘要、校验文件和实测 SHA-256。校验和不能独立证明发布者身份。安装前还会核对应用标识、版本、处理器架构及 macOS 代码签名。
 
 ### 发布者配置
 
 - macOS Release 一律在本地构建并校验。发布者使用与 `Resources/update-signers` 公钥配对的 OpenSSH Ed25519 专用私钥，在本地生成并验证同名 `.zip.sig`；签名身份为 `smartpdf`，命名空间为 `smartpdf-update`。私钥应单独备份，禁止提交、上传或写入工作流，普通构建和测试不需要私钥。
-- `.github/workflows` 不再自动构建或发布 macOS 应用；以后由维护者本地执行测试与 `swift/build_app.sh`，检查版本、`lipo`、`plutil` 和 `codesign --verify --strict`，然后在 GitHub Release 手工上传 ZIP、`.zip.sig` 与校验和。缺少更新签名时只能上传手动下载包，应用内自动更新不会将其视为可用更新。
+- `.github/workflows` 不再自动构建或发布 macOS 应用；以后由维护者本地执行测试与 `swift/build_app.sh`，检查版本、`lipo`、`plutil` 和 `codesign --verify --strict`，然后在 GitHub Release 手工上传 ZIP、`.zip.sig` 与校验和。建议始终提供独立签名。
 - Swift 更新器只接受 `SmartPDF-Pro-Swift-macOS-<arch>.zip` 资产和 `swift-v*` 标签，避免误升级旧版资产。
 - 产品版本单一来源为 `swift/Sources/SmartPDFPro/Resources/VERSION`，构建时同步写入 `Info.plist`，本地打包校验一致性。密钥轮换前，先用旧密钥签发信任新公钥的过渡版本，并更新签名回归样本。
 
@@ -66,7 +66,7 @@ open "dist/swift/arm64/SmartPDF Pro.app"
 macOS Release 只在本地构建：先执行 `SMARTPDF_WINDOW_TESTS=1 PRINT_WEB_TESTS=1 ./swift/run_tests.sh -j 6`，
 再用 `./swift/build_app.sh release arm64` 打包，核对版本、`lipo`（仅 arm64）、`plutil`、ZIP 完整性及
 `codesign --verify --strict`，然后手工上传 Swift 专用 Release 资产。GitHub 不自动构建或发布 macOS 应用。
-未提供 `.zip.sig` 时应用内自动更新不会接收该包。
+构建脚本同时生成使用 ZIP 基名的 `.zip.sha256`。只支持签名更新的旧客户端需要手动安装首个支持校验文件的版本。
 
 PDF 大纲书签侧栏、OFD 保真报告、全文搜索、书签大纲、EPUB 解析前离线阻断、Skim 导入前预览、非 PDF 打印预检、加密权限拒绝、更新事务恢复与高级对象级保真的说明、测试入口与界面烟测证据见 `QA_CHECKLIST.md`。
 

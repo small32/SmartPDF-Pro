@@ -38,6 +38,7 @@ struct SmartPDFProApp: App {
         }
         Settings {
             SettingsView()
+                .environmentObject(store)
                 .font(uiFont)
         }
     }

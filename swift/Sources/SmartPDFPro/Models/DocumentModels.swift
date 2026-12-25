@@ -162,7 +162,9 @@ final class DocumentTab: ObservableObject, Identifiable {
     var isBookmarkPanelPresented: Bool { isSidebarPresented && sidebarTab == .bookmarks }
     @Published var isSidebarPresented = true
     @Published var sidebarTab: SidebarTab = .thumbnails
-    @Published var sidebarWidth: CGFloat = 150
+    @Published var sidebarWidth: CGFloat = Preferences.defaultSidebarWidth
+    /// 侧栏宽度只在首次套用偏好时初始化；切换标签不得覆盖已打开文档各自的宽度。
+    var didInitializeSidebarWidth = false
 
     /// 书签入口复用同一侧栏并切到书签页；再次触发关闭侧栏。
     func toggleBookmarkSidebar() {

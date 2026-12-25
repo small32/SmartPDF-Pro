@@ -7,6 +7,8 @@ final class Preferences: ObservableObject {
 
     static let customScaleRange: ClosedRange<CGFloat> = 0.25...6.0
     static let zoomPresets: [CGFloat] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+    static let sidebarWidthRange: ClosedRange<CGFloat> = 124...450
+    static let defaultSidebarWidth: CGFloat = 150
 
     private enum Keys {
         static let checkAtLaunch = "updates.checkAtLaunch"
@@ -16,6 +18,7 @@ final class Preferences: ObservableObject {
         static let viewMode = "view.viewMode"
         static let zoomMode = "view.zoomMode"
         static let customScale = "view.customScale"
+        static let sidebarWidth = "view.sidebarWidth"
     }
 
     @Published var checksForUpdatesAtLaunch: Bool {
@@ -51,6 +54,9 @@ final class Preferences: ObservableObject {
     @Published var customScale: CGFloat {
         didSet { defaults.set(Double(customScale), forKey: Keys.customScale) }
     }
+    @Published var sidebarWidth: CGFloat {
+        didSet { defaults.set(Double(sidebarWidth), forKey: Keys.sidebarWidth) }
+    }
 
     private let defaults: UserDefaults
 
@@ -58,6 +64,11 @@ final class Preferences: ObservableObject {
     static func normalizeScale(_ value: CGFloat) -> CGFloat {
         guard value.isFinite else { return 1.0 }
         return min(max(value, customScaleRange.lowerBound), customScaleRange.upperBound)
+    }
+
+    static func normalizeSidebarWidth(_ value: CGFloat) -> CGFloat {
+        guard value.isFinite else { return defaultSidebarWidth }
+        return min(max(value, sidebarWidthRange.lowerBound), sidebarWidthRange.upperBound)
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -68,6 +79,7 @@ final class Preferences: ObservableObject {
             Keys.viewMode: ViewMode.continuous.rawValue,
             Keys.zoomMode: ZoomMode.fitWidth.rawValue,
             Keys.customScale: 1.0,
+            Keys.sidebarWidth: Double(Self.defaultSidebarWidth),
         ])
         checksForUpdatesAtLaunch = defaults.bool(forKey: Keys.checkAtLaunch)
         allowsOnlineInstall = defaults.bool(forKey: Keys.allowOnlineInstall)
@@ -79,15 +91,29 @@ final class Preferences: ObservableObject {
         let normalizedScale = CGFloat(storedScale).isFinite ? Self.normalizeScale(CGFloat(storedScale)) : 1.0
         customScale = normalizedScale >= Self.customScaleRange.lowerBound && normalizedScale <= Self.customScaleRange.upperBound
             ? normalizedScale : 1.0
+        let storedSidebarWidth = defaults.object(forKey: Keys.sidebarWidth) as? Double ?? Double(Self.defaultSidebarWidth)
+        sidebarWidth = storedSidebarWidth.isFinite
+            ? Self.normalizeSidebarWidth(CGFloat(storedSidebarWidth)) : Self.defaultSidebarWidth
     }
 
-    /// 套用当前持久化视图模式/缩放；用于新打开的文档和首次进入阅读视图。
+    /// 套用当前持久化视图模式/缩放；侧栏宽度仅首次套用，切换标签时不覆盖已打开文档的独立宽度。
     func applyViewSettings(to tab: DocumentTab) {
         tab.viewMode = viewMode
         tab.zoomMode = zoomMode
+        if !tab.didInitializeSidebarWidth {
+            tab.sidebarWidth = sidebarWidth
+            tab.didInitializeSidebarWidth = true
+        }
         if zoomMode == .custom {
             tab.scale = Self.normalizeScale(customScale)
         }
+    }
+
+    /// 仅用户拖动分隔条时保存全局侧栏宽度；已打开文档仍保留各自宽度。
+    func saveSidebarWidth(_ width: CGFloat) {
+        let normalized = Self.normalizeSidebarWidth(width)
+        guard abs(sidebarWidth - normalized) > 0.5 else { return }
+        sidebarWidth = normalized
     }
 
     /// 菜单/工具栏修改当前文档时同步保存，后续新文档及下次启动沿用。

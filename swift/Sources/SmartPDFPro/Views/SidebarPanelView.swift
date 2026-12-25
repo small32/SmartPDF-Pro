@@ -6,8 +6,8 @@ struct SidebarPanelView: View {
     @ObservedObject var tab: DocumentTab
     let maxWidth: CGFloat
 
-    static let minimumWidth: CGFloat = 124
-    static let maximumWidth: CGFloat = 450
+    static let minimumWidth: CGFloat = Preferences.sidebarWidthRange.lowerBound
+    static let maximumWidth: CGFloat = Preferences.sidebarWidthRange.upperBound
     static let readerMinimumWidth: CGFloat = 500
     static let dividerWidth: CGFloat = 1
     static let collapsedWidth: CGFloat = 28
@@ -81,11 +81,12 @@ struct SidebarCollapsedStrip: View {
 struct SidebarSplitView: NSViewRepresentable {
     @ObservedObject var tab: DocumentTab
     @EnvironmentObject var store: DocumentStore
+    var preferences: Preferences = .shared
     let hasSidebar: Bool
     let sidebar: AnyView
     let detail: AnyView
 
-    func makeCoordinator() -> Coordinator { Coordinator(tab: tab, hasSidebar: hasSidebar) }
+    func makeCoordinator() -> Coordinator { Coordinator(tab: tab, hasSidebar: hasSidebar, preferences: preferences) }
 
     func makeNSView(context: Context) -> NSSplitView {
         let split = NSSplitView()
@@ -110,6 +111,7 @@ struct SidebarSplitView: NSViewRepresentable {
         let previousDocumentID = coordinator.lastDocumentID
         coordinator.tab = tab
         coordinator.hasSidebar = hasSidebar
+        coordinator.preferences = preferences
         coordinator.lastExpanded = coordinator.isExpanded
         coordinator.lastDocumentID = tab.id
         coordinator.leftHost?.rootView = AnyView(sidebar.environmentObject(store))
@@ -124,6 +126,7 @@ struct SidebarSplitView: NSViewRepresentable {
             }
         }
         guard split.bounds.width > 0 else { return }
+        coordinator.recordSplitWidth(split)
         split.layoutSubtreeIfNeeded()
         if !coordinator.didRestoreInitialPosition {
             coordinator.didRestoreInitialPosition = true
@@ -133,23 +136,28 @@ struct SidebarSplitView: NSViewRepresentable {
         } else if !previousExpanded && coordinator.isExpanded {
             coordinator.restoreSidebarPosition()
         } else if previousExpanded && !coordinator.isExpanded && hasSidebar {
-            split.setPosition(SidebarPanelView.collapsedWidth, ofDividerAt: 0)
+            coordinator.collapseSidebar()
         }
+        coordinator.recordSplitWidth(split)
     }
 
     final class Coordinator: NSObject, NSSplitViewDelegate {
         var tab: DocumentTab
         var hasSidebar: Bool
+        var preferences: Preferences
         var lastExpanded: Bool
         var lastDocumentID: UUID
         var didRestoreInitialPosition = false
+        private var isApplyingInternalPosition = false
+        private var lastSplitWidth: CGFloat = 0
         weak var split: NSSplitView?
         var leftHost: NSHostingView<AnyView>?
         var rightHost: NSHostingView<AnyView>?
 
-        init(tab: DocumentTab, hasSidebar: Bool) {
+        init(tab: DocumentTab, hasSidebar: Bool, preferences: Preferences) {
             self.tab = tab
             self.hasSidebar = hasSidebar
+            self.preferences = preferences
             self.lastExpanded = hasSidebar && tab.isSidebarPresented
             self.lastDocumentID = tab.id
         }
@@ -188,25 +196,59 @@ struct SidebarSplitView: NSViewRepresentable {
             return min(max(proposedPosition, bounds.lower), bounds.upper)
         }
 
-        func splitView(_ splitView: NSSplitView, shouldAdjustSizeOfSubview view: NSView) -> Bool {
-            view !== splitView.arrangedSubviews.first
+        func splitView(_ split: NSSplitView, resizeSubviewsWithOldSize oldSize: NSSize) {
+            guard split.bounds.width > 0, split.arrangedSubviews.count == 2 else {
+                split.adjustSubviews()
+                return
+            }
+            isApplyingInternalPosition = true
+            defer { isApplyingInternalPosition = false }
+            let bounds = dividerBounds(in: split)
+            let width = min(max(tab.sidebarWidth, bounds.lower), bounds.upper)
+            let offset = width + split.dividerThickness
+            split.arrangedSubviews[0].frame = NSRect(x: 0, y: 0, width: width, height: split.bounds.height)
+            split.arrangedSubviews[1].frame = NSRect(x: offset, y: 0, width: max(0, split.bounds.width - offset), height: split.bounds.height)
+            didRestoreInitialPosition = true
+            recordSplitWidth(split)
+        }
+
+        func recordSplitWidth(_ split: NSSplitView) {
+            if split.bounds.width > 0 { lastSplitWidth = split.bounds.width }
         }
 
         func splitViewDidResizeSubviews(_ notification: Notification) {
-            guard let split = notification.object as? NSSplitView,
-                  split.arrangedSubviews.count == 2,
+            guard let split = notification.object as? NSSplitView else { return }
+            let currentSplitWidth = split.bounds.width
+            let splitResized = lastSplitWidth > 0 && abs(currentSplitWidth - lastSplitWidth) > 0.5
+            recordSplitWidth(split)
+            guard split.arrangedSubviews.count == 2,
                   split.arrangedSubviews[0] === leftHost,
-                  isExpanded else { return }
+                  isExpanded,
+                  didRestoreInitialPosition,
+                  !isApplyingInternalPosition,
+                  !splitResized else { return }
             let bounds = dividerBounds(in: split)
             let width = min(max(split.arrangedSubviews[0].frame.width, bounds.lower), bounds.upper)
             guard abs(tab.sidebarWidth - width) > 0.5 else { return }
             tab.sidebarWidth = width
+            preferences.saveSidebarWidth(width)
         }
 
         func restoreSidebarPosition() {
             guard let split, split.arrangedSubviews.count == 2 else { return }
             let bounds = dividerBounds(in: split)
+            isApplyingInternalPosition = true
+            defer { isApplyingInternalPosition = false }
             split.setPosition(min(max(tab.sidebarWidth, bounds.lower), bounds.upper), ofDividerAt: 0)
+            split.layoutSubtreeIfNeeded()
+        }
+
+        func collapseSidebar() {
+            guard let split, split.arrangedSubviews.count == 2 else { return }
+            isApplyingInternalPosition = true
+            defer { isApplyingInternalPosition = false }
+            split.setPosition(SidebarPanelView.collapsedWidth, ofDividerAt: 0)
+            split.layoutSubtreeIfNeeded()
         }
     }
 }

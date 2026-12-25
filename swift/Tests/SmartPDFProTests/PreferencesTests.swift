@@ -135,4 +135,60 @@ struct PreferencesPersistenceTests {
         #expect(Preferences(defaults: defaults).zoomMode == .fitWidth)
         #expect(preferences.customScale == 1.25)
     }
+
+    @Test func sidebarWidthDefaultsTo150AndClampsStoredValues() {
+        let name = "smartpdf.tests.sidebar.default.\(UUID().uuidString)"
+        let defaults = freshSuite(name)
+        defer { defaults.removePersistentDomain(forName: name) }
+        let preferences = Preferences(defaults: defaults)
+        #expect(preferences.sidebarWidth == 150)
+        #expect(Preferences.sidebarWidthRange == 124...450)
+
+        defaults.set(80.0, forKey: "view.sidebarWidth")
+        #expect(Preferences(defaults: defaults).sidebarWidth == 124)
+        defaults.set(999.0, forKey: "view.sidebarWidth")
+        #expect(Preferences(defaults: defaults).sidebarWidth == 450)
+        defaults.set(Double.infinity, forKey: "view.sidebarWidth")
+        #expect(Preferences(defaults: defaults).sidebarWidth == 150)
+        defaults.set("broken", forKey: "view.sidebarWidth")
+        #expect(Preferences(defaults: defaults).sidebarWidth == 150)
+        #expect(Preferences.normalizeSidebarWidth(.nan) == 150)
+        #expect(Preferences.normalizeSidebarWidth(0) == 124)
+        #expect(Preferences.normalizeSidebarWidth(999) == 450)
+    }
+
+    @Test func sidebarDragWidthPersistsAcrossRelaunchAndAppliesToNewTabsOnly() {
+        let name = "smartpdf.tests.sidebar.persist.\(UUID().uuidString)"
+        let defaults = freshSuite(name)
+        defer { defaults.removePersistentDomain(forName: name) }
+        let first = Preferences(defaults: defaults)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("SidebarPrefs-\(UUID()).pdf")
+        let tabA = DocumentService.shared.makeTab(for: url, preferences: first)
+        #expect(tabA.sidebarWidth == 150)
+
+        first.saveSidebarWidth(320)
+        #expect(first.sidebarWidth == 320)
+        #expect(defaults.object(forKey: "view.sidebarWidth") as? Double == 320)
+        let relaunched = Preferences(defaults: defaults)
+        #expect(relaunched.sidebarWidth == 320)
+        let fresh = DocumentService.shared.makeTab(for: url, preferences: relaunched)
+        #expect(fresh.sidebarWidth == 320)
+
+        tabA.sidebarWidth = 210
+        #expect(first.sidebarWidth == 320, "只改已打开文档的宽度不得污染全局偏好")
+        relaunched.applyViewSettings(to: tabA)
+        #expect(tabA.sidebarWidth == 210, "模拟切换标签重复套用偏好不得覆盖已打开文档宽度")
+        relaunched.saveViewSettings(from: tabA)
+        #expect(relaunched.sidebarWidth == 320, "视图菜单保存不得改动侧栏宽度")
+        fresh.sidebarWidth = 275
+        relaunched.applyViewSettings(to: fresh)
+        #expect(fresh.sidebarWidth == 275)
+        #expect(DocumentService.shared.makeTab(for: url, preferences: relaunched).sidebarWidth == 320)
+
+        relaunched.saveSidebarWidth(600)
+        #expect(relaunched.sidebarWidth == 450)
+        relaunched.saveSidebarWidth(10)
+        #expect(relaunched.sidebarWidth == 124)
+        #expect(Preferences(defaults: defaults).sidebarWidth == 124)
+    }
 }

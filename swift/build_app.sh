@@ -75,7 +75,9 @@ if [ "$MODE" = release ]; then
   mkdir -p dist/swift
   archive="dist/swift/SmartPDF-Pro-Swift-macOS-$ARCH.zip"
   ditto -c -k --sequesterRsrc --keepParent "$APP" "$archive"
+  (cd dist/swift && shasum -a 256 "${archive##*/}" > "${archive##*/}.sha256")
   echo "$archive"
+  echo "$archive.sha256"
 fi
 
 echo "==> 完成"

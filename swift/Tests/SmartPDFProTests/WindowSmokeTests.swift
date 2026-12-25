@@ -8,6 +8,21 @@ import WebKit
 @MainActor
 @Suite("真实阅读窗口", .enabled(if: ProcessInfo.processInfo.environment["SMARTPDF_WINDOW_TESTS"] == "1"))
 struct WindowSmokeTests {
+    private final class IsolatedPreferences {
+        let name = UUID().uuidString
+        let defaults: UserDefaults
+        let preferences: Preferences
+
+        init() {
+            defaults = UserDefaults(suiteName: name)!
+            preferences = Preferences(defaults: defaults)
+        }
+
+        deinit { defaults.removePersistentDomain(forName: name) }
+    }
+
+    private let isolated = IsolatedPreferences()
+
     private func descendant<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
         if let match = view as? T { return match }
         for child in view.subviews {
@@ -39,6 +54,10 @@ struct WindowSmokeTests {
         }
     }
 
+    private func splitViews(_ view: NSView) -> [NSSplitView] {
+        (view as? NSSplitView).map { [$0] } ?? view.subviews.flatMap(splitViews)
+    }
+
     @Test func windowSmokeSwitchesXPSAndMOBI() async throws {
         _ = NSApplication.shared
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -55,7 +74,7 @@ struct WindowSmokeTests {
         let store = DocumentStore()
         store.tabs = [xps, mobi]
         store.activeTabID = xps.id
-        let host = NSHostingView(rootView: ContentView().environmentObject(store))
+        let host = NSHostingView(rootView: ContentView(preferences: isolated.preferences).environmentObject(store))
         let window = NSWindow(contentRect: NSRect(x: 40, y: 40, width: 960, height: 680), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.title = "SmartPDF Pro 窗口测试"
@@ -106,12 +125,12 @@ struct WindowSmokeTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("sidebar-tabs.pdf")
         try data.write(to: url)
-        let tab = DocumentService.shared.makeTab(for: url)
+        let tab = DocumentService.shared.makeTab(for: url, preferences: isolated.preferences)
         #expect(tab.pdfDocument != nil)
         let store = DocumentStore()
         store.tabs = [tab]
         store.activeTabID = tab.id
-        let host = NSHostingView(rootView: ContentView().environmentObject(store))
+        let host = NSHostingView(rootView: ContentView(preferences: isolated.preferences).environmentObject(store))
         let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 1200, height: 760),
                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -266,7 +285,7 @@ struct WindowSmokeTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("thumbnail-resize.pdf")
         try data.write(to: url)
-        let tab = DocumentService.shared.makeTab(for: url)
+        let tab = DocumentService.shared.makeTab(for: url, preferences: isolated.preferences)
         let store = ThumbnailStore()
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 150, height: 480))
         scroll.contentView.postsBoundsChangedNotifications = true
@@ -324,11 +343,11 @@ struct WindowSmokeTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("sidebar-restore.pdf")
         try data.write(to: url)
-        let tab = DocumentService.shared.makeTab(for: url)
+        let tab = DocumentService.shared.makeTab(for: url, preferences: isolated.preferences)
         let store = DocumentStore()
         store.tabs = [tab]
         store.activeTabID = tab.id
-        let host = NSHostingView(rootView: ContentView().environmentObject(store))
+        let host = NSHostingView(rootView: ContentView(preferences: isolated.preferences).environmentObject(store))
         let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 1200, height: 760),
                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -370,12 +389,12 @@ struct WindowSmokeTests {
         let urlB = directory.appendingPathComponent("b.pdf")
         try data.write(to: urlA)
         try data.write(to: urlB)
-        let tabA = DocumentService.shared.makeTab(for: urlA)
-        let tabB = DocumentService.shared.makeTab(for: urlB)
+        let tabA = DocumentService.shared.makeTab(for: urlA, preferences: isolated.preferences)
+        let tabB = DocumentService.shared.makeTab(for: urlB, preferences: isolated.preferences)
         let store = DocumentStore()
         store.tabs = [tabA, tabB]
         store.activeTabID = tabA.id
-        let host = NSHostingView(rootView: ContentView().environmentObject(store))
+        let host = NSHostingView(rootView: ContentView(preferences: isolated.preferences).environmentObject(store))
         let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 1200, height: 760),
                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -421,7 +440,7 @@ struct WindowSmokeTests {
         let store = DocumentStore()
         store.tabs = [tab]
         store.activeTabID = tab.id
-        let host = NSHostingView(rootView: ContentView().environmentObject(store))
+        let host = NSHostingView(rootView: ContentView(preferences: isolated.preferences).environmentObject(store))
         let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 900, height: 700),
                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -471,5 +490,98 @@ struct WindowSmokeTests {
         defer { window.close() }
         try await waitFor { resolved == 1 }
         #expect(resolved == 1, "新 NSHostingView 内 @EnvironmentObject 必须可解析")
+    }
+
+    @Test func sidebarDragPersistsToNewWindowAndSurvivesRelaunch() async throws {
+        _ = NSApplication.shared
+        let defaults = isolated.defaults
+        let first = isolated.preferences
+        #expect(first.sidebarWidth == 150)
+        let data = try Self.makeThumbnailTestPDF(pageCount: 4)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("sidebar-persist-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let urlA = directory.appendingPathComponent("a.pdf")
+        let urlB = directory.appendingPathComponent("b.pdf")
+        try data.write(to: urlA)
+        try data.write(to: urlB)
+
+        let tabA = DocumentService.shared.makeTab(for: urlA, preferences: isolated.preferences)
+        #expect(tabA.sidebarWidth == 150)
+        let store1 = DocumentStore()
+        store1.tabs = [tabA]
+        store1.activeTabID = tabA.id
+        let host1 = NSHostingView(rootView: ContentView(preferences: isolated.preferences).environmentObject(store1))
+        let window1 = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 1200, height: 760),
+                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window1.isReleasedWhenClosed = false
+        window1.contentView = host1
+        window1.order(.below, relativeTo: 0)
+        defer { window1.close() }
+        try await waitFor { window1.isVisible && descendant(ThumbnailScrollView.self, in: host1) != nil }
+        let split1 = try #require(splitViews(host1).first { $0.arrangedSubviews.count == 2 })
+        host1.layoutSubtreeIfNeeded()
+        #expect(split1.arrangedSubviews[0].frame.width == 150)
+
+        split1.setPosition(340, ofDividerAt: 0)
+        host1.layoutSubtreeIfNeeded()
+        #expect(split1.arrangedSubviews[0].frame.width == 340)
+        try await waitFor { abs(tabA.sidebarWidth - 340) <= 0.5 }
+        #expect(first.sidebarWidth == 340)
+        #expect(defaults.object(forKey: "view.sidebarWidth") as? Double == 340)
+
+        window1.setContentSize(NSSize(width: 1000, height: 760))
+        host1.layoutSubtreeIfNeeded()
+        #expect(first.sidebarWidth == 340, "窗口自动布局不得覆盖已保存的拖动宽度")
+        #expect(abs(tabA.sidebarWidth - 340) <= 0.5)
+        tabA.isSidebarPresented = false
+        try await waitFor { descendant(ThumbnailScrollView.self, in: host1) == nil }
+        tabA.isSidebarPresented = true
+        try await waitFor { descendant(ThumbnailScrollView.self, in: host1) != nil }
+        host1.layoutSubtreeIfNeeded()
+        let restored = try #require(splitViews(host1).first { $0.arrangedSubviews.count == 2 })
+        #expect(abs(restored.arrangedSubviews[0].frame.width - 340) <= 1, "临时收起再展开应恢复 340 点")
+        #expect(first.sidebarWidth == 340)
+
+        let tabB = DocumentService.shared.makeTab(for: urlB, preferences: isolated.preferences)
+        #expect(tabB.sidebarWidth == 340, "新打开文档应继承全局拖动宽度")
+        store1.tabs.append(tabB)
+        store1.activeTabID = tabB.id
+        try await waitFor {
+            guard let split = splitViews(host1).first(where: { $0.arrangedSubviews.count == 2 }),
+                  let coordinator = split.delegate as? SidebarSplitView.Coordinator else { return false }
+            return coordinator.tab === tabB && abs(split.arrangedSubviews[0].frame.width - 340) <= 1
+        }
+        let splitB = try #require(splitViews(host1).first { $0.arrangedSubviews.count == 2 })
+        splitB.setPosition(260, ofDividerAt: 0)
+        host1.layoutSubtreeIfNeeded()
+        try await waitFor { abs(tabB.sidebarWidth - 260) <= 0.5 }
+        #expect(first.sidebarWidth == 260)
+        first.applyViewSettings(to: tabA)
+        first.applyViewSettings(to: tabB)
+        #expect(abs(tabA.sidebarWidth - 340) <= 0.5, "模拟切换标签不得覆盖已打开文档宽度")
+        #expect(abs(tabB.sidebarWidth - 260) <= 0.5)
+
+        let relaunched = Preferences(defaults: defaults)
+        #expect(relaunched.sidebarWidth == 260)
+        let reopened = DocumentService.shared.makeTab(for: urlA, preferences: relaunched)
+        #expect(reopened.sidebarWidth == 260)
+        let store2 = DocumentStore()
+        store2.tabs = [reopened]
+        store2.activeTabID = reopened.id
+        let host2 = NSHostingView(rootView: ContentView(preferences: relaunched).environmentObject(store2))
+        let window2 = NSWindow(contentRect: NSRect(x: 90, y: 90, width: 1200, height: 760),
+                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window2.isReleasedWhenClosed = false
+        window2.contentView = host2
+        window2.order(.below, relativeTo: 0)
+        defer { window2.close() }
+        try await waitFor { window2.isVisible && descendant(ThumbnailScrollView.self, in: host2) != nil }
+        let split2 = try #require(splitViews(host2).first { $0.arrangedSubviews.count == 2 })
+        host2.layoutSubtreeIfNeeded()
+        #expect(abs(split2.arrangedSubviews[0].frame.width - 260) <= 1,
+                "重启后真实新窗口应恢复上次拖动宽度：\(split2.arrangedSubviews.map(\.frame))")
+        #expect(relaunched.sidebarWidth == 260)
+        #expect(abs(reopened.sidebarWidth - 260) <= 0.5)
     }
 }
