@@ -358,7 +358,9 @@ final class ThumbnailTile: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        bounds.contains(point) ? self : nil
+        // AppKit 传入的是父视图坐标系的点，必须转到 tile 自身坐标再判断是否命中。
+        let localPoint = convert(point, from: superview)
+        return bounds.contains(localPoint) ? self : nil
     }
 
     override func mouseDown(with event: NSEvent) {

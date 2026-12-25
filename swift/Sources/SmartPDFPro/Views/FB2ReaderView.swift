@@ -134,7 +134,15 @@ final class FB2HTMLCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageH
         (function(){
           var id = \(literal);
           var el = document.getElementById(id) || document.getElementsByName(id)[0];
-          if (el) { window.scrollTo(0, Math.max(0, el.getBoundingClientRect().top + (window.scrollY || 0))); }
+          if (el) {
+            function jump(){
+              var top = el.getBoundingClientRect().top + (window.scrollY || 0);
+              if (top > 0) window.scrollTo(0, top);
+            }
+            jump();
+            // 高负载下 WebKit 首次回调时布局可能尚未完成，延迟复核一次。
+            setTimeout(jump, 120);
+          }
         })();
         """
         webView.evaluateJavaScript(script, completionHandler: nil)

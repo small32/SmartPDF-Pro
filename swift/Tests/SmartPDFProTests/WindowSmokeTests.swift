@@ -298,30 +298,39 @@ struct WindowSmokeTests {
         let reader = try #require(descendant(BackgroundPDFReaderNSView.self, in: host))
         #expect(tab.currentPageIndex == 0)
         let initialOriginY = reader.scrollView.contentView.bounds.origin.y
-        let localPoint = NSPoint(x: tile.bounds.midX, y: tile.bounds.midY)
-        #expect(tile.hitTest(localPoint) === tile, "点击缩略图任意位置应命中整块 tile")
+        let visibleTile = tile.convert(tile.bounds, to: nil).intersection(window.contentView!.bounds)
+        #expect(visibleTile.height > 10)
+        let clickPoint = NSPoint(x: visibleTile.midX, y: visibleTile.midY)
         #expect(tile.acceptsFirstMouse(for: nil))
+        let hit = window.contentView?.hitTest(clickPoint)
+        #expect(hit === tile, "真实窗口命中链应到达 tile \(tile.index)，实际=\(String(describing: hit))")
         let event = try #require(NSEvent.mouseEvent(
-            with: .leftMouseDown, location: tile.convert(localPoint, to: nil), modifierFlags: [], timestamp: 0,
+            with: .leftMouseDown, location: clickPoint, modifierFlags: [], timestamp: 0,
             windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
         ))
-        tile.mouseDown(with: event)
-        #expect(tab.currentPageIndex == 3)
+        hit?.mouseDown(with: event)
         try await waitFor { reader.scrollView.contentView.bounds.origin.y > initialOriginY + 100 }
 
         tab.viewMode = .single
         try await waitFor { reader.coordinator?.layout.frames.count == 1 && reader.coordinator?.layout.frames.first?.index == 3 }
-        let singleTile = try #require(descendants(ThumbnailTile.self, in: host).first { $0.index == 4 })
-        let singleLocal = NSPoint(x: singleTile.bounds.midX, y: singleTile.bounds.midY)
+        let safeSidebarRect = NSRect(x: 0, y: 0, width: window.contentView!.bounds.width,
+                                     height: window.contentView!.bounds.height - 60)
+        let singleTile = try #require(descendants(ThumbnailTile.self, in: host).first { tile in
+            tile.index != 3 && tile.convert(tile.bounds, to: nil).intersection(safeSidebarRect).height > 40
+        })
+        let singleVisible = singleTile.convert(singleTile.bounds, to: nil).intersection(safeSidebarRect)
+        #expect(singleVisible.height > 10)
+        let singlePoint = NSPoint(x: singleVisible.midX, y: singleVisible.midY)
+        let singleHit = window.contentView?.hitTest(singlePoint)
+        #expect(singleHit === singleTile, "单页模式下真实命中链也应到达 tile \(singleTile.index)，实际=\(String(describing: singleHit)) point=\(singlePoint) tileInWindow=\(singleTile.convert(singleTile.bounds, to: nil))")
         let singleEvent = try #require(NSEvent.mouseEvent(
-            with: .leftMouseDown, location: singleTile.convert(singleLocal, to: nil),
-            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
-            eventNumber: 0, clickCount: 1, pressure: 1
+            with: .leftMouseDown, location: singlePoint, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
         ))
-        singleTile.mouseDown(with: singleEvent)
-        #expect(tab.currentPageIndex == 4)
-        try await waitFor { reader.coordinator?.layout.frames.first?.index == 4 }
-        #expect(reader.coordinator?.layout.frames.first?.index == 4,
+        singleHit?.mouseDown(with: singleEvent)
+        #expect(tab.currentPageIndex == singleTile.index)
+        try await waitFor { reader.coordinator?.layout.frames.first?.index == singleTile.index }
+        #expect(reader.coordinator?.layout.frames.first?.index == singleTile.index,
                 "单页模式下点击缩略图必须重建主阅读区为被点击的页")
     }
 
