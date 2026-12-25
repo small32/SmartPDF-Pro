@@ -194,7 +194,9 @@ final class DocumentTab: ObservableObject, Identifiable {
     @Published var fidelityIssues: [FidelityIssue] = []
     @Published var isFidelityPanelPresented = false
     /// 全文搜索结果与面板状态。
-    @Published var searchQuery = ""
+    @Published var searchQuery = "" {
+        didSet { if searchQuery != oldValue { invalidateSearchResults() } }
+    }
     @Published var searchResults: [PDFSearchMatch] = []
     @Published var searchResultIndex: Int = 0
     @Published var searchError: String?
@@ -361,7 +363,12 @@ final class DocumentTab: ObservableObject, Identifiable {
     }
 
     func clearSearch() {
-        searchQuery = ""
+        if searchQuery.isEmpty { invalidateSearchResults() }
+        else { searchQuery = "" }
+    }
+
+    private func invalidateSearchResults() {
+        guard !searchResults.isEmpty || searchError != nil || searchSelection != nil || searchResultIndex != 0 else { return }
         searchResults = []
         searchResultIndex = 0
         searchError = nil
@@ -493,11 +500,7 @@ final class DocumentTab: ObservableObject, Identifiable {
         clampPage()
         if let pdfDocument { bookmarks = PDFOutlineBuilder.build(from: pdfDocument) }
         // 内容修订后旧搜索命中不再可信：清空结果与选择，由用户重新搜索。
-        if searchResultIndex != 0 || !searchResults.isEmpty || searchSelection != nil {
-            searchResults = []
-            searchResultIndex = 0
-            searchSelection = nil
-        }
+        invalidateSearchResults()
         invalidate()
     }
 
@@ -669,8 +672,9 @@ enum NaturalSort {
                     rnum.append(right[ri])
                     ri = right.index(after: ri)
                 }
-                let lv = Int(lnum) ?? 0
-                let rv = Int(rnum) ?? 0
+                let lv = lnum.drop(while: { $0 == "0" })
+                let rv = rnum.drop(while: { $0 == "0" })
+                if lv.count != rv.count { return lv.count < rv.count }
                 if lv != rv { return lv < rv }
             } else {
                 if lc != rc { return lc < rc }
@@ -678,6 +682,7 @@ enum NaturalSort {
                 ri = right.index(after: ri)
             }
         }
+        if li != left.endIndex || ri != right.endIndex { return li == left.endIndex }
         return left.count < right.count
     }
 }

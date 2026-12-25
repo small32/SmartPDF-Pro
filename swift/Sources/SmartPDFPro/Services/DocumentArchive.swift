@@ -62,7 +62,7 @@ enum DocumentArchive {
             let pieces = path.split(separator: "/", omittingEmptySubsequences: false)
             guard [0, 0x4000, 0x8000].contains(mode), !path.contains("\\"), !path.contains(":"), !path.contains("\0"),
                   pieces.count <= 64, pieces.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
-                  seen.insert(path.lowercased()).inserted else { throw Failure.unsafe }
+                  seen.insert(path.precomposedStringWithCanonicalMapping.lowercased()).inserted else { throw Failure.unsafe }
             guard size <= 128 * 1024 * 1024, size <= remaining else { throw Failure.tooLarge }
             remaining -= size
             let target = root.appendingPathComponent(path, isDirectory: false)

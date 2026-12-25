@@ -327,6 +327,93 @@ struct RawPDFSafetyTests {
         #expect(throws: RawPDFError.self) { _ = try RawPDFSource(data: pdf) }
     }
 
+    @Test func xrefStreamNonIntegerIndexAndWidthEntriesThrow() throws {
+        // 非整数元素被静默丢弃会把非法 /Index、/W 凑成合法长度，必须直接拒绝而不是错位解析。
+        for suffix in [" /Index [0 4 /Bad 1]", " /Index [/Bad 0 4]"] {
+            let pdf = Self.xrefStreamPDF(
+                directObjects: [
+                    (1, "<< /Type /Catalog /Pages 2 0 R >>"),
+                    (2, "<< /Type /Pages /Kids [] /Count 0 >>")
+                ],
+                xrefDictSuffix: suffix,
+                xrefNumber: 3
+            )
+            #expect(throws: RawPDFError.self) { _ = try RawPDFSource(data: pdf) }
+        }
+        // 多一个非整数但剩余整数恰好 3 个：旧 compactMap 会让它凑成合法 /W。
+        for widths in ["[/Bad 3 1]", "[1 3 1 /Bad]", "[1 3 1 0 /Bad]"] {
+            let badWidth = Self.xrefStreamPDF(
+                directObjects: [
+                    (1, "<< /Type /Catalog /Pages 2 0 R >>"),
+                    (2, "<< /Type /Pages /Kids [] /Count 0 >>")
+                ],
+                xrefDictSuffix: " /W \(widths)",
+                xrefNumber: 3
+            )
+            #expect(throws: RawPDFError.self) { _ = try RawPDFSource(data: badWidth) }
+        }
+    }
+
+    @Test func xrefStreamNonArrayIndexThrows() throws {
+        // /Index 非数组时不得静默退回默认 [0 /Size]，否则会错位解析交叉引用行。
+        for suffix in [" /Index 5", " /Index (0 5)", " /Index 4 0 R"] {
+            let pdf = Self.xrefStreamPDF(
+                directObjects: [
+                    (1, "<< /Type /Catalog /Pages 2 0 R >>"),
+                    (2, "<< /Type /Pages /Kids [] /Count 0 >>"),
+                    (4, "5")
+                ],
+                xrefDictSuffix: suffix,
+                xrefNumber: 5
+            )
+            #expect(throws: RawPDFError.self) { _ = try RawPDFSource(data: pdf) }
+        }
+    }
+
+    @Test func xrefStreamIndirectArrayIndexIsRejected() throws {
+        // 交叉引用表解析时对象索引尚未建立，间接 /Index 无法安全解析，必须拒绝而不是退回默认 [0 /Size]。
+        let pdf = Self.xrefStreamPDF(
+            directObjects: [
+                (1, "<< /Type /Catalog /Pages 2 0 R >>"),
+                (2, "<< /Type /Pages /Kids [] /Count 0 >>"),
+                (4, "[0 5]")
+            ],
+            xrefDictSuffix: " /Index 4 0 R",
+            xrefNumber: 5
+        )
+        #expect(throws: RawPDFError.self) { _ = try RawPDFSource(data: pdf) }
+    }
+
+    @Test func xrefStreamFilterArrayWithNonNameEntryThrows() throws {
+        // 非名称项被 compactMap 丢弃会让非法 /Filter 数组凑成合法过滤器链并错位 DecodeParms。
+        for filter in ["[/FlateDecode 5]", "[/FlateDecode (Bad)]"] {
+            let pdf = Self.xrefStreamPDF(
+                directObjects: [
+                    (1, "<< /Type /Catalog /Pages 2 0 R >>"),
+                    (2, "<< /Type /Pages /Kids [] /Count 0 >>")
+                ],
+                xrefDictSuffix: " /Filter \(filter)",
+                xrefNumber: 3
+            )
+            #expect(throws: RawPDFError.self) { _ = try RawPDFSource(data: pdf) }
+        }
+    }
+
+    @Test func indirectPageTreeKidsArrayReadsCompletely() throws {
+        let pdf = Self.rawPDF([
+            (1, "<< /Type /Catalog /Pages 2 0 R >>"),
+            (2, "<< /Type /Pages /Kids 10 0 R /Count 1 >>"),
+            (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>"),
+            (4, Self.contentStream("q 1 0 0 rg 0 0 50 50 re f Q\n")),
+            (10, "[3 0 R]")
+        ])
+        let source = try RawPDFSource(data: pdf)
+        let pages = try RawPDFAssembler.pages(in: source)
+        #expect(pages.count == 1)
+        let extracted = try PageEditService.extractData(from: pdf, pages: [0])
+        #expect(try RawPDFAssembler.pages(in: RawPDFSource(data: extracted)).count == 1)
+    }
+
     @Test func objectStreamNegativeFirstThrows() throws {
         let pdf = Self.xrefStreamPDF(
             directObjects: [

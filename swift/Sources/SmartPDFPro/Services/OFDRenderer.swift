@@ -72,9 +72,16 @@ enum OFDRenderer {
             if fit < 1 {
                 renderer.warnings.append("页面尺寸超过输出上限，已按 \(String(format: "%.3f", fit)) 倍等比缩放。")
             }
-            for template in page.backgroundTemplates { renderer.render(template) }
+            for template in page.backgroundTemplates {
+                renderer.render(template)
+                renderer.renderForeground(template)
+            }
             renderer.render(page.page)
-            for template in page.foregroundTemplates { renderer.render(template) }
+            for template in page.foregroundTemplates {
+                renderer.render(template)
+                renderer.renderForeground(template)
+            }
+            renderer.renderForeground(page.page)
             for message in renderer.warnings {
                 let tagged = "第 \(sizes.count + 1) 页：\(message)"
                 OFDParser.addWarning(&warnings, tagged)
@@ -183,14 +190,23 @@ private final class OFDPageRenderer {
     }
 
     func render(_ pageObject: OFDPageObject) {
-        // 层序：Background → Body → Foreground，同层按文档顺序（稳定排序）。
-        let layers = pageObject.layers.enumerated()
+        for layer in sortedLayers(of: pageObject) where layer.type != "Foreground" {
+            renderBlocks(layer.objects, layerDrawParam: layer.drawParam)
+        }
+    }
+
+    /// GB/T 33190 层叠序：前景层位于前景模板之上，最后绘制。
+    func renderForeground(_ pageObject: OFDPageObject) {
+        for layer in sortedLayers(of: pageObject) where layer.type == "Foreground" {
+            renderBlocks(layer.objects, layerDrawParam: layer.drawParam)
+        }
+    }
+
+    private func sortedLayers(of pageObject: OFDPageObject) -> [OFDLayer] {
+        pageObject.layers.enumerated()
             .sorted { ($0.element.type == "Foreground" ? 2 : $0.element.type == "Background" ? 0 : 1, $0.offset)
                      < ($1.element.type == "Foreground" ? 2 : $1.element.type == "Background" ? 0 : 1, $1.offset) }
             .map(\.element)
-        for layer in layers {
-            renderBlocks(layer.objects, layerDrawParam: layer.drawParam)
-        }
     }
 
     private func renderBlocks(_ blocks: [OFDPageBlock], layerDrawParam: String?) {
@@ -313,6 +329,10 @@ private final class OFDPageRenderer {
         let unitAlpha = alphaFactor(unit.alpha)
         let effectiveAlpha = max(0, min(1, objectAlpha * unitAlpha))
         ctx.saveGState()
+        guard applyClips(obj.clips, objectBoundary: obj.boundary) else {
+            ctx.restoreGState()
+            return
+        }
         if effectiveAlpha < 0.999 {
             // 分组透明度：整个复合图元先绘入透明层，再以总 Alpha 合成，避免重叠子对象透出。
             ctx.setAlpha(CGFloat(effectiveAlpha))
@@ -624,7 +644,11 @@ private final class OFDPageRenderer {
     // MARK: 路径
 
     private func drawPath(_ obj: OFDPathObject, layerDrawParam: String?) {
-        guard !obj.abbreviatedData.isEmpty, let path = buildPath(obj.abbreviatedData) else { return }
+        guard !obj.abbreviatedData.isEmpty else { return }
+        guard let path = buildPath(obj.abbreviatedData) else {
+            warn("路径 AbbreviatedData 缺少有效的起始指令或几何数据，已跳过。")
+            return
+        }
         let dp = effectiveDrawParam(obj.drawParam, layerDrawParam)
         let fill = obj.fill ?? false
         let stroke = obj.stroke ?? true
@@ -735,51 +759,55 @@ private final class OFDPageRenderer {
         var colors = stops.map { $0.copy(alpha: 1) ?? $0 }
         var locations = gradient.stops.map { CGFloat($0.position) }
         let mode = gradient.mapType.lowercased()
-        if mode != "direct" {
+        if mode == "repeat" || mode == "reflect" {
             let length = gradient.kind == .axial
                 ? hypot(gradient.endPoint[0] - gradient.startPoint[0], gradient.endPoint[1] - gradient.startPoint[1])
                 : abs(gradient.endRadius - gradient.startRadius)
-            if (mode == "repeat" || mode == "reflect"), let unit = gradient.mapUnit,
-               unit.isFinite, unit > 0, length.isFinite, length / unit > 0 {
-                let cycles = length / unit
-                if ceil(cycles) * Double(colors.count + 2) <= 4096 {
-                    var pattern = Array(zip(locations, colors))
-                    if locations[0] > 0 { pattern.insert((0, colors[0]), at: 0) }
-                    if locations.last! < 1 { pattern.append((1, colors.last!)) }
-                    colors.removeAll()
-                    locations.removeAll()
-                    for band in 0..<Int(ceil(cycles)) {
-                        let reverse = mode == "reflect" && band % 2 == 1
-                        for i in pattern.indices {
-                            let (offset, color) = pattern[reverse ? pattern.count - 1 - i : i]
-                            let position = Double(band) + (reverse ? 1 - offset : offset)
-                            if position > cycles {
-                                // 末段只取到实际终点，Extend 延用截断处的颜色。
-                                let previous = locations.last! * cycles
-                                let t = (cycles - previous) / (position - previous)
-                                // 与 CGGradient 一样在目标色彩空间中插值，避免中间色二次转换。
-                                let space = CGColorSpaceCreateDeviceRGB()
-                                guard let left = colors.last?.converted(to: space, intent: .defaultIntent, options: nil)?.components,
-                                      let right = color.converted(to: space, intent: .defaultIntent, options: nil)?.components else {
-                                    warn("渐变末段颜色转换失败，已回退纯色。")
-                                    return false
+            // MapUnit 缺省为轴线长度，此时单周期与 Direct 绘制一致，无需降级告警。
+            if let unit = gradient.mapUnit {
+                if unit.isFinite, unit > 0, length.isFinite, length / unit > 0 {
+                    let cycles = length / unit
+                    if ceil(cycles) * Double(colors.count + 2) <= 4096 {
+                        var pattern = Array(zip(locations, colors))
+                        if locations[0] > 0 { pattern.insert((0, colors[0]), at: 0) }
+                        if locations.last! < 1 { pattern.append((1, colors.last!)) }
+                        colors.removeAll()
+                        locations.removeAll()
+                        for band in 0..<Int(ceil(cycles)) {
+                            let reverse = mode == "reflect" && band % 2 == 1
+                            for i in pattern.indices {
+                                let (offset, color) = pattern[reverse ? pattern.count - 1 - i : i]
+                                let position = Double(band) + (reverse ? 1 - offset : offset)
+                                if position > cycles {
+                                    // 末段只取到实际终点，Extend 延用截断处的颜色。
+                                    let previous = locations.last! * cycles
+                                    let t = (cycles - previous) / (position - previous)
+                                    // 与 CGGradient 一样在目标色彩空间中插值，避免中间色二次转换。
+                                    let space = CGColorSpaceCreateDeviceRGB()
+                                    guard let left = colors.last?.converted(to: space, intent: .defaultIntent, options: nil)?.components,
+                                          let right = color.converted(to: space, intent: .defaultIntent, options: nil)?.components else {
+                                        warn("渐变末段颜色转换失败，已回退纯色。")
+                                        return false
+                                    }
+                                    let rgb = zip(left, right).prefix(3).map { $0 + ($1 - $0) * CGFloat(t) }
+                                    colors.append(CGColor(colorSpace: space, components: rgb + [1])!)
+                                    locations.append(1)
+                                    break
                                 }
-                                let rgb = zip(left, right).prefix(3).map { $0 + ($1 - $0) * CGFloat(t) }
-                                colors.append(CGColor(colorSpace: space, components: rgb + [1])!)
-                                locations.append(1)
-                                break
+                                locations.append(position / cycles)
+                                colors.append(color)
+                                if position == cycles { break }
                             }
-                            locations.append(position / cycles)
-                            colors.append(color)
-                            if position == cycles { break }
                         }
+                    } else {
+                        warn("渐变周期数量或色标过多，已按 Direct 绘制。")
                     }
                 } else {
-                    warn("渐变周期数量或色标过多，已按 Direct 绘制。")
+                    warn("渐变 MapUnit 无效，已按 Direct 绘制。")
                 }
-            } else {
-                warn("渐变 MapType=\(gradient.mapType) 或 MapUnit 无效，已按 Direct 绘制。")
             }
+        } else if mode != "direct" {
+            warn("渐变 MapType=\(gradient.mapType) 无效，已按 Direct 绘制。")
         }
         guard let cgGradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
                                           colors: colors as CFArray, locations: locations) else {
@@ -1228,6 +1256,10 @@ private final class OFDPageRenderer {
                     current = start
                 }
             default:
+                let token = tokens[index]
+                if token.count == 1, token.first?.isLetter == true {
+                    warn("路径缩写指令 \(token) 暂不支持，已跳过该指令。")
+                }
                 index += 1
             }
         }
@@ -1442,7 +1474,17 @@ private final class OFDPageRenderer {
         let space = color?.colorSpace.flatMap { resources.colorSpaces[$0] }
             ?? resources.defaultCS.flatMap { resources.colorSpaces[$0] }
         let maxValue = Double(1 << min(space?.bits ?? 8, 16)) - 1
-        let values = color?.values ?? []
+        let values: [Double]
+        if let index = color?.index {
+            if let palette = space?.palette, index >= 0, index < palette.count {
+                values = palette[index]
+            } else {
+                warn("颜色索引 \(index) 在颜色空间 \(color?.colorSpace ?? "缺省") 中不可用，已按黑色近似。")
+                values = []
+            }
+        } else {
+            values = color?.values ?? []
+        }
         func normalized(_ index: Int) -> Double {
             index < values.count ? values[index] / maxValue : 0
         }
@@ -1477,8 +1519,8 @@ private final class OFDPageRenderer {
     }
 
     private func alphaFactor(_ alpha: Double?) -> Double {
-        guard let alpha else { return 1 }
-        return max(0, min(alpha / 255.0, 1))
+        guard let alpha, alpha.isFinite, (0...255).contains(alpha) else { return 1 }
+        return alpha / 255.0
     }
 
     /// 解析绘制参数：沿 Relative 链回退合并（子优先、父兜底），防循环引用；

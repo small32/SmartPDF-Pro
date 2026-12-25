@@ -15,6 +15,8 @@ final class PrintingService: ObservableObject {
     @Published private(set) var conversionProgress: Double?
     /// 当前转换是否可取消。
     @Published private(set) var isConversionCancellable = false
+    /// 最近一次转换失败原因；新一轮转换或正常清理时清空。
+    @Published private(set) var conversionError: String?
 
     private var activeOperation: NSPrintOperation?
     private(set) var previewWindow: NSWindow?
@@ -92,10 +94,15 @@ final class PrintingService: ObservableObject {
 
     func closePreview() {
         previewWindow?.close()
+        if let observer = previewCloseObserver {
+            NotificationCenter.default.removeObserver(observer)
+            previewCloseObserver = nil
+        }
         previewWindow = nil
         previewView = nil
         previewController = nil
         previewTempURL = nil
+        conversionError = nil
         if !isBusy { tempStore.cleanup() }
     }
 
@@ -116,11 +123,15 @@ final class PrintingService: ObservableObject {
 
     func beginWebConversion(tab: DocumentTab, urls: [URL], showPrintPanel: Bool) {
         closePreview()
+        conversionState.cancel()
         conversionTask?.cancel()
+        // 旧任务可能仍在向旧目录写 PDF；直接删除旧目录，避免新旧写入器共用同一 print.pdf。
+        tempStore.cleanup()
         conversionGeneration += 1
         let generation = conversionGeneration
         conversionState = PrintConversionState()
         conversionState.beginPreparing()
+        conversionError = nil
         publishConversionState()
         isBusy = true
         conversionTask = Task { [weak self] in
@@ -130,6 +141,7 @@ final class PrintingService: ObservableObject {
 
     private func convertAndDeliver(tab: DocumentTab, urls: [URL], showPrintPanel: Bool, generation: Int) async {
         func isStale() -> Bool { generation != conversionGeneration }
+        guard !isStale() else { return }
         do {
             let pdfURL = try tempStore.fileURL("print.pdf")
             let writer = try PrintPDFWriter(url: pdfURL)
@@ -183,18 +195,17 @@ final class PrintingService: ObservableObject {
             guard !isStale() else { return }
             tempStore.cleanup()
             conversionState.fail(error.localizedDescription)
-            conversionStatus = "打印转换失败：\(error.localizedDescription)"
-            conversionProgress = nil
-            isConversionCancellable = false
+            conversionError = error.localizedDescription
+            publishConversionState()
             isBusy = false
         }
     }
 
     private func cleanupAfterConversion() {
         tempStore.cleanup()
-        conversionStatus = nil
-        conversionProgress = nil
-        isConversionCancellable = false
+        conversionState.cancel()
+        conversionError = nil
+        publishConversionState()
         isBusy = false
     }
 
@@ -207,7 +218,7 @@ final class PrintingService: ObservableObject {
         case .converting:
             let total = conversionState.totalPages
             conversionStatus = total > 0
-                ? "正在转换可打印内容（\(conversionState.completedPages)/\(total)）…"
+                ? "正在转换可打印内容（\(conversionState.completedPages)/\(total) 章）…"
                 : "正在转换可打印内容…"
         default:
             conversionStatus = nil

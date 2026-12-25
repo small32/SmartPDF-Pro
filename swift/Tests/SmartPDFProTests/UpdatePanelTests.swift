@@ -35,4 +35,22 @@ struct UpdatePanelTests {
         #expect(host.visibleRect.height > 200)
         #expect(checks == 1)
     }
+
+    @Test func staleScheduledFrameAfterReparentDoesNotSignal() async throws {
+        _ = NSApplication.shared
+        let probe = FirstFrameProbeView(frame: NSRect(x: 0, y: 0, width: 1, height: 1))
+        var fired = false
+        probe.onFirstFrame = { fired = true }
+        let window = NSWindow(contentRect: NSRect(x: 20, y: 20, width: 200, height: 100),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = probe
+        window.orderFront(nil)
+        defer { window.close(); probe.stopObserving() }
+        guard window.occlusionState.contains(.visible) else { return }
+        probe.draw(probe.bounds)
+        probe.viewDidMoveToWindow()
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(!fired, "已失效的首帧回调不得触发启动握手")
+    }
 }

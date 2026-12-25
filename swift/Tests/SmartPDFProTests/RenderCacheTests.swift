@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import PDFKit
 import Testing
 @testable import SmartPDFPro
 
@@ -47,6 +48,16 @@ struct RenderCacheTests {
         #expect(cache.count == 1)
         #expect(cache.usedPixelCount == 600)
         #expect(cache.evictedCount == 0)
+    }
+
+    @Test func oversizedEntryCannotExceedPixelBudget() {
+        let cache = LRUPageCache<Int>(itemLimit: 2, pixelBudget: 1_000)
+        cache.setValue(1, forKey: "a", pixels: 400)
+        cache.setValue(2, forKey: "big", pixels: 50_000)
+        #expect(cache.count == 1)
+        #expect(cache.usedPixelCount == 1_000)
+        #expect(cache.value(forKey: "a") == nil)
+        #expect(cache.value(forKey: "big") == 2)
     }
 
     @Test func hitAndMissCounters() {
@@ -138,5 +149,50 @@ struct SharedRenderCacheTests {
         #expect(keyA != keyOtherDoc)
         #expect(keyA != keyOtherLayer)
         #expect(keyA.hasPrefix(doc.uuidString + "|"))
+    }
+
+    @Test func memoryPressureMonitorTargetsSharedCache() {
+        #expect(RenderCache.isMonitoringSharedCache)
+    }
+
+    @Test func presentationPixelBoxReachesDocumentTier() {
+        let size = BackgroundPageRenderer.contentTargetSize(
+            pageBounds: CGSize(width: 612, height: 792), rotation: 0,
+            maxPixelSize: PresentationPageView.maxPixelSize
+        )
+        #expect(size == CGSize(width: 2448, height: 3168))
+        #expect(Int(size.width) * Int(size.height) <= RenderLayer.document.perPagePixelLimit)
+    }
+
+    @MainActor @Test func pageInvalidationDropsAnnotatedCompositeCache() throws {
+        let data = NSMutableData()
+        let consumer = try #require(CGDataConsumer(data: data))
+        var box = CGRect(x: 0, y: 0, width: 200, height: 100)
+        let pdf = try #require(CGContext(consumer: consumer, mediaBox: &box, nil))
+        pdf.beginPDFPage(nil)
+        pdf.endPDFPage()
+        pdf.closePDF()
+        let document = try #require(PDFDocument(data: data as Data))
+        let page = try #require(document.page(at: 0))
+        let note = PDFAnnotation(bounds: NSRect(x: 10, y: 10, width: 40, height: 20), forType: .square, withProperties: nil)
+        note.color = .red
+        page.addAnnotation(note)
+        let documentID = UUID()
+        defer { AnnotatedPageRenderer.shared.removeAll(documentID: documentID) }
+        let pixelSize = CGSize(width: 200, height: 100)
+
+        let first = try #require(AnnotatedPageRenderer.shared.image(
+            documentID: documentID, revision: 1, pageIndex: 0, page: page, pixelSize: pixelSize
+        ))
+        let cached = try #require(AnnotatedPageRenderer.shared.image(
+            documentID: documentID, revision: 1, pageIndex: 0, page: page, pixelSize: pixelSize
+        ))
+        #expect(first === cached)
+
+        PageRenderer.shared.invalidate(documentID: documentID)
+        let rebuilt = try #require(AnnotatedPageRenderer.shared.image(
+            documentID: documentID, revision: 1, pageIndex: 0, page: page, pixelSize: pixelSize
+        ))
+        #expect(rebuilt !== first)
     }
 }

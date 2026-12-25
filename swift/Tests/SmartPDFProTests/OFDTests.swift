@@ -1935,4 +1935,323 @@ struct OFDTests {
         #expect(!result.warnings.contains { $0.contains("图案填充") })
         assertShiftedGouraudTriangle(try renderBitmap(try #require(result.pdfDocument), page: 0))
     }
+
+    @Test func foregroundLayersDrawAfterForegroundTemplates() throws {
+        let bluePath = """
+        <ofd:PathObject Boundary="30 30 40 20" Stroke="false" Fill="true">
+          <ofd:FillColor Value="0 0 255"/>
+          <ofd:AbbreviatedData>S 0 0 L 40 0 L 40 20 L 0 20 C</ofd:AbbreviatedData>
+        </ofd:PathObject>
+        """
+        let redPath = """
+        <ofd:PathObject Boundary="40 35 20 10" Stroke="false" Fill="true">
+          <ofd:FillColor Value="255 0 0"/>
+          <ofd:AbbreviatedData>S 0 0 L 20 0 L 20 10 L 0 10 C</ofd:AbbreviatedData>
+        </ofd:PathObject>
+        """
+        let files: [(path: String, text: String)] = [
+            ("OFD.xml", ofdHeader),
+            ("Doc_0/Document.xml", documentXML(body: """
+            \n        <ofd:TemplatePage ID="tplFg" BaseLoc="Templates/fg.xml" ZOrder="Foreground"/>
+            """)),
+            ("Doc_0/Pages/Page_0/Content.xml", """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">
+              <ofd:Template TemplateID="tplFg"/>
+              <ofd:Content><ofd:Layer Type="Foreground">\(redPath)</ofd:Layer></ofd:Content>
+            </ofd:Page>
+            """),
+            ("Doc_0/Templates/fg.xml", pageXML(layerXML: bluePath)),
+        ]
+        let url = try writeTempZip(makeZip(files: files))
+        defer { try? FileManager.default.removeItem(at: url) }
+        let result = try convertOFD(url)
+        #expect(result.warnings.isEmpty, "warnings=\(result.warnings)")
+        let bitmap = try renderBitmap(try #require(result.pdfDocument), page: 0)
+        #expect(isRed(bitmap.colorAt(xMM: 50, yMM: 40)), "前景层应绘制在前景模板之上")
+        #expect(isBlue(bitmap.colorAt(xMM: 65, yMM: 40)))
+    }
+
+    @Test func pageAreaInheritsFromFirstReferencedTemplate() throws {
+        func templateArea(_ box: String) -> String {
+            """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">
+              <ofd:Area><ofd:PhysicalBox>\(box)</ofd:PhysicalBox></ofd:Area>
+              <ofd:Content><ofd:Layer Type="Body"/></ofd:Content>
+            </ofd:Page>
+            """
+        }
+        let files: [(path: String, text: String)] = [
+            ("OFD.xml", ofdHeader),
+            ("Doc_0/Document.xml", documentXML(body: """
+            \n        <ofd:TemplatePage ID="tplA" BaseLoc="Templates/a.xml"/>
+            \n        <ofd:TemplatePage ID="tplB" BaseLoc="Templates/b.xml"/>
+            """)),
+            ("Doc_0/Pages/Page_0/Content.xml", """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">
+              <ofd:Template TemplateID="tplA"/>
+              <ofd:Template TemplateID="tplB"/>
+              <ofd:Content><ofd:Layer Type="Body"/></ofd:Content>
+            </ofd:Page>
+            """),
+            ("Doc_0/Templates/a.xml", templateArea("0 0 100 200")),
+            ("Doc_0/Templates/b.xml", templateArea("0 0 120 180")),
+        ]
+        let url = try writeTempZip(makeZip(files: files))
+        defer { try? FileManager.default.removeItem(at: url) }
+        let result = try convertOFD(url)
+        #expect(result.warnings.isEmpty, "warnings=\(result.warnings)")
+        #expect(abs(result.pageSizes[0].width - 100 * mmToPt) < 0.5, "sizes=\(result.pageSizes)")
+        #expect(abs(result.pageSizes[0].height - 200 * mmToPt) < 0.5)
+    }
+
+    @Test func defaultCSChildElementAppliesToUnqualifiedColors() throws {
+        let res = """
+        <ofd:Res xmlns:ofd="http://www.ofdspec.org/2016">
+          <ofd:ColorSpaces><ofd:ColorSpace ID="CSGray" Type="GRAY" BitsPerComponent="8"/></ofd:ColorSpaces>
+        </ofd:Res>
+        """
+        let layer = """
+        <ofd:PathObject Boundary="20 20 40 30" Fill="true" Stroke="false">
+          <ofd:FillColor Value="128"/>
+          <ofd:AbbreviatedData>M 0 0 L 40 0 L 40 30 L 0 30 C</ofd:AbbreviatedData>
+        </ofd:PathObject>
+        """
+        let doc = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <ofd:Document xmlns:ofd="http://www.ofdspec.org/2016">
+          <ofd:CommonData>
+            <ofd:MaxUnitID>1000</ofd:MaxUnitID>
+            <ofd:PageArea><ofd:PhysicalBox>0 0 210 297</ofd:PhysicalBox></ofd:PageArea>
+            <ofd:DocumentRes>Res.xml</ofd:DocumentRes>
+            <ofd:DefaultCS>CSGray</ofd:DefaultCS>
+          </ofd:CommonData>
+          <ofd:Pages><ofd:Page ID="1" BaseLoc="Pages/Page_0/Content.xml"/></ofd:Pages>
+        </ofd:Document>
+        """
+        let url = try writeTempZip(makeZip(files: [
+            ("OFD.xml", ofdHeader), ("Doc_0/Document.xml", doc),
+            ("Doc_0/Res.xml", res), ("Doc_0/Pages/Page_0/Content.xml", pageXML(layerXML: layer)),
+        ]))
+        defer { try? FileManager.default.removeItem(at: url) }
+        let result = try convertOFD(url)
+        #expect(!result.warnings.contains { $0.contains("颜色空间") }, "warnings=\(result.warnings)")
+        let gray = try renderBitmap(try #require(result.pdfDocument), page: 0).colorAt(xMM: 40, yMM: 35)
+        #expect(abs(gray.r - gray.g) <= 4 && abs(gray.g - gray.b) <= 4, "DefaultCS gray=\(gray)")
+        #expect(gray.r >= 132 && gray.r <= 160)
+    }
+
+    @Test func paletteIndexedColorResolvesCVEntries() throws {
+        let res = """
+        <ofd:Res xmlns:ofd="http://www.ofdspec.org/2016">
+          <ofd:ColorSpaces>
+            <ofd:ColorSpace ID="CSIdx" Type="RGB" BitsPerComponent="8">
+              <ofd:Palette><ofd:CV>0 0 255</ofd:CV><ofd:CV>255 0 0</ofd:CV></ofd:Palette>
+            </ofd:ColorSpace>
+          </ofd:ColorSpaces>
+        </ofd:Res>
+        """
+        func rect(_ x: Int, _ index: Int) -> String {
+            """
+            <ofd:PathObject Boundary="\(x) 20 40 30" Fill="true" Stroke="false">
+              <ofd:FillColor Index="\(index)" ColorSpace="CSIdx"/>
+              <ofd:AbbreviatedData>M 0 0 L 40 0 L 40 30 L 0 30 C</ofd:AbbreviatedData>
+            </ofd:PathObject>
+            """
+        }
+        let url = try writeComplexPaintOFD(layer: rect(20, 0) + rect(80, 1) + rect(140, 9), resources: res)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let result = try convertOFD(url)
+        #expect(result.warnings.contains { $0.contains("颜色索引 9") }, "warnings=\(result.warnings)")
+        let bitmap = try renderBitmap(try #require(result.pdfDocument), page: 0)
+        #expect(isBlue(bitmap.colorAt(xMM: 40, yMM: 35)))
+        #expect(isRed(bitmap.colorAt(xMM: 100, yMM: 35)))
+        let invalid = bitmap.colorAt(xMM: 160, yMM: 35)
+        #expect(invalid.r < 30 && invalid.g < 30 && invalid.b < 30, "invalid=\(invalid)")
+    }
+
+    @Test func compositeObjectClipsApplyInParentSpace() throws {
+        let res = """
+        <ofd:Res xmlns:ofd="http://www.ofdspec.org/2016">
+          <ofd:CompositeGraphicUnits>
+            <ofd:CompositeGraphicUnit ID="unit1"><ofd:Content><ofd:Layer Type="Body">
+              <ofd:PathObject Boundary="0 0 40 40" Fill="true" Stroke="false">
+                <ofd:FillColor Value="255 0 0"/>
+                <ofd:AbbreviatedData>M 0 0 L 40 0 L 40 40 L 0 40 C</ofd:AbbreviatedData>
+              </ofd:PathObject>
+            </ofd:Layer></ofd:Content></ofd:CompositeGraphicUnit>
+          </ofd:CompositeGraphicUnits>
+        </ofd:Res>
+        """
+        let layer = """
+        <ofd:CompositeObject Boundary="20 20 40 40" ResourceID="unit1">
+          <ofd:Clips><ofd:Clip><ofd:Area>
+            <ofd:Path Boundary="0 0 20 40"><ofd:AbbreviatedData>M 0 0 L 20 0 L 20 40 L 0 40 C</ofd:AbbreviatedData></ofd:Path>
+          </ofd:Area></ofd:Clip></ofd:Clips>
+        </ofd:CompositeObject>
+        """
+        let url = try writeComplexPaintOFD(layer: layer, resources: res)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let result = try convertOFD(url)
+        #expect(!result.warnings.contains { $0.contains("Clips") || $0.contains("裁剪") }, "warnings=\(result.warnings)")
+        let bitmap = try renderBitmap(try #require(result.pdfDocument), page: 0)
+        #expect(isRed(bitmap.colorAt(xMM: 30, yMM: 40)))
+        #expect(isWhite(bitmap.colorAt(xMM: 50, yMM: 40)), "复合对象裁剪区外不应绘制")
+    }
+
+    @Test func invisibleGraphicUnitsAreNotRendered() throws {
+        let layer = """
+        <ofd:PathObject Boundary="20 20 40 40" Visible="false" Fill="true" Stroke="false">
+          <ofd:FillColor Value="255 0 0"/>
+          <ofd:AbbreviatedData>M 0 0 L 40 0 L 40 40 L 0 40 C</ofd:AbbreviatedData>
+        </ofd:PathObject>
+        <ofd:PathObject Boundary="30 30 20 20" Visible="0" Fill="true" Stroke="false">
+          <ofd:FillColor Value="0 255 0"/>
+          <ofd:AbbreviatedData>M 0 0 L 20 0 L 20 20 L 0 20 C</ofd:AbbreviatedData>
+        </ofd:PathObject>
+        <ofd:PathObject Boundary="80 20 40 40" Visible="true" Fill="true" Stroke="false">
+          <ofd:FillColor Value="0 0 255"/>
+          <ofd:AbbreviatedData>M 0 0 L 40 0 L 40 40 L 0 40 C</ofd:AbbreviatedData>
+        </ofd:PathObject>
+        """
+        let url = try writeComplexPaintOFD(layer: layer)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let result = try convertOFD(url)
+        #expect(result.warnings.isEmpty, "warnings=\(result.warnings)")
+        let bitmap = try renderBitmap(try #require(result.pdfDocument), page: 0)
+        #expect(isWhite(bitmap.colorAt(xMM: 25, yMM: 25)), "Visible=false 对象不应绘制")
+        #expect(isWhite(bitmap.colorAt(xMM: 40, yMM: 40)), "Visible=0 对象不应绘制")
+        #expect(isBlue(bitmap.colorAt(xMM: 100, yMM: 40)))
+    }
+
+    @Test func gradientSegmentPositionOutOfRangeUsesUniformDistribution() throws {
+        let layer = """
+        <ofd:PathObject Boundary="20 20 100 40" Fill="true" Stroke="false">
+          <ofd:FillColor><ofd:AxialShd StartPoint="0 0" EndPoint="100 0">
+            <ofd:Segment Position="2"><ofd:Color Value="255 0 0"/></ofd:Segment>
+            <ofd:Segment Position="0.5"><ofd:Color Value="0 255 0"/></ofd:Segment>
+            <ofd:Segment Position="-1"><ofd:Color Value="0 0 255"/></ofd:Segment>
+          </ofd:AxialShd></ofd:FillColor>
+          <ofd:AbbreviatedData>M 0 0 L 100 0 L 100 40 L 0 40 C</ofd:AbbreviatedData>
+        </ofd:PathObject>
+        """
+        let url = try writeComplexPaintOFD(layer: layer)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let result = try convertOFD(url)
+        #expect(!result.warnings.contains { $0.contains("渐变") }, "warnings=\(result.warnings)")
+        let bitmap = try renderBitmap(try #require(result.pdfDocument), page: 0)
+        #expect(isRed(bitmap.colorAt(xMM: 25, yMM: 40)), "Position=2 应按缺省均匀分布，首色标为红：\(bitmap.colorAt(xMM: 25, yMM: 40))")
+        #expect(bitmap.colorAt(xMM: 70, yMM: 40).g > 180, "中点应为绿色")
+        let edge = bitmap.colorAt(xMM: 118, yMM: 40)
+        #expect(edge.b > 200 && edge.r < 30 && edge.b > edge.g * 2, "Position=-1 应按缺省均匀分布，接近末端应明显偏蓝：\(edge)")
+    }
+
+    @Test func repeatGradientWithoutMapUnitHasNoDegradationWarning() throws {
+        let layer = """
+        <ofd:PathObject Boundary="20 20 100 40" Fill="true" Stroke="false">
+          <ofd:FillColor><ofd:AxialShd StartPoint="0 0" EndPoint="100 0" MapType="Repeat">
+            <ofd:Segment><ofd:Color Value="255 0 0"/></ofd:Segment>
+            <ofd:Segment><ofd:Color Value="0 0 255"/></ofd:Segment>
+          </ofd:AxialShd></ofd:FillColor>
+          <ofd:AbbreviatedData>M 0 0 L 100 0 L 100 40 L 0 40 C</ofd:AbbreviatedData>
+        </ofd:PathObject>
+        """
+        let url = try writeComplexPaintOFD(layer: layer)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let result = try convertOFD(url)
+        #expect(!result.warnings.contains { $0.contains("渐变") || $0.contains("MapUnit") }, "warnings=\(result.warnings)")
+        let bitmap = try renderBitmap(try #require(result.pdfDocument), page: 0)
+        #expect(isRed(bitmap.colorAt(xMM: 25, yMM: 40)))
+        #expect(isBlue(bitmap.colorAt(xMM: 115, yMM: 40)))
+    }
+
+    @Test func unsupportedReadDirectionAndPathCommandAreReported() throws {
+        let layer = """
+        <ofd:TextObject Boundary="20 20 80 12" Size="5" ReadDirection="90" Font="Helvetica">
+          <ofd:TextCode X="0" Y="10" DeltaX="5.5" DeltaY="0">ABC</ofd:TextCode>
+        </ofd:TextObject>
+        <ofd:PathObject Boundary="20 40 40 40" Fill="true" Stroke="false">
+          <ofd:FillColor Value="255 0 0"/>
+          <ofd:AbbreviatedData>M 0 0 X 5 5 L 40 0 L 40 40 L 0 40 C</ofd:AbbreviatedData>
+        </ofd:PathObject>
+        <ofd:PathObject Boundary="80 40 40 40" Fill="true" Stroke="false">
+          <ofd:FillColor Value="0 0 255"/>
+          <ofd:AbbreviatedData>INVALID 1 2</ofd:AbbreviatedData>
+        </ofd:PathObject>
+        """
+        let url = try writeComplexPaintOFD(layer: layer)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let result = try convertOFD(url)
+        #expect(result.warnings.contains { $0.contains("第 1 页：") && $0.contains("ReadDirection=90 暂不支持") },
+                "warnings=\(result.warnings)")
+        #expect(result.warnings.contains { $0.contains("路径缩写指令 X 暂不支持") }, "warnings=\(result.warnings)")
+        #expect(result.warnings.contains { $0.contains("缺少有效的起始指令或几何数据") }, "warnings=\(result.warnings)")
+        let bitmap = try renderBitmap(try #require(result.pdfDocument), page: 0)
+        #expect(isRed(bitmap.colorAt(xMM: 40, yMM: 60)))
+        #expect(isWhite(bitmap.colorAt(xMM: 100, yMM: 60)))
+    }
+
+    @Test func pageResFallsBackToDocumentBodyDirectory() throws {
+        let png = try twoTonePNGData()
+        let pageRes = """
+        <ofd:Res xmlns:ofd="http://www.ofdspec.org/2016">
+          <ofd:MultiMedias><ofd:MultiMedia ID="img1"><ofd:MediaFile>../../media/img.png</ofd:MediaFile></ofd:MultiMedia></ofd:MultiMedias>
+        </ofd:Res>
+        """
+        let doc = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <ofd:Document xmlns:ofd="http://www.ofdspec.org/2016">
+          <ofd:CommonData>
+            <ofd:MaxUnitID>1000</ofd:MaxUnitID>
+            <ofd:PageArea><ofd:PhysicalBox>0 0 210 297</ofd:PhysicalBox></ofd:PageArea>
+          </ofd:CommonData>
+          <ofd:Pages><ofd:Page ID="1" BaseLoc="Pages/Page_0/Content.xml"/></ofd:Pages>
+        </ofd:Document>
+        """
+        let page = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">
+          <ofd:PageRes>Pages/Page_0/PageRes.xml</ofd:PageRes>
+          <ofd:Content><ofd:Layer Type="Body">
+            <ofd:ImageObject Boundary="40 30 60 40" ResourceID="img1"/>
+          </ofd:Layer></ofd:Content>
+        </ofd:Page>
+        """
+        let url = try writeTempZip(makeZipData(files: [
+            ("OFD.xml", Data(ofdHeader.utf8)),
+            ("Doc_0/Document.xml", Data(doc.utf8)),
+            ("Doc_0/Pages/Page_0/Content.xml", Data(page.utf8)),
+            ("Doc_0/Pages/Page_0/PageRes.xml", Data(pageRes.utf8)),
+            ("Doc_0/media/img.png", png),
+        ]))
+        defer { try? FileManager.default.removeItem(at: url) }
+        let result = try convertOFD(url)
+        #expect(result.warnings.isEmpty, "warnings=\(result.warnings)")
+        let bitmap = try renderBitmap(try #require(result.pdfDocument), page: 0)
+        let top = bitmap.colorAt(xMM: 70, yMM: 35)
+        let bottom = bitmap.colorAt(xMM: 70, yMM: 65)
+        #expect(top.b > 200 && top.r < 60, "top=\(top)")
+        #expect(bottom.r > 200 && bottom.g < 60, "bottom=\(bottom)")
+    }
+
+    @Test func alphaOutOfRangeIsTreatedAsOpaque() throws {
+        let layer = """
+        <ofd:PathObject Boundary="20 20 40 30" Fill="true" Stroke="false">
+          <ofd:FillColor Value="255 0 0" Alpha="300"/>
+          <ofd:AbbreviatedData>M 0 0 L 40 0 L 40 30 L 0 30 C</ofd:AbbreviatedData>
+        </ofd:PathObject>
+        <ofd:PathObject Boundary="80 20 40 30" Fill="true" Stroke="false">
+          <ofd:FillColor Value="0 0 255" Alpha="-1"/>
+          <ofd:AbbreviatedData>M 0 0 L 40 0 L 40 30 L 0 30 C</ofd:AbbreviatedData>
+        </ofd:PathObject>
+        """
+        let url = try writeComplexPaintOFD(layer: layer)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let result = try convertOFD(url)
+        let bitmap = try renderBitmap(try #require(result.pdfDocument), page: 0)
+        #expect(isRed(bitmap.colorAt(xMM: 40, yMM: 35)), "Alpha=300 超出范围应按不透明处理")
+        #expect(isBlue(bitmap.colorAt(xMM: 100, yMM: 35)), "Alpha=-1 超出范围应按不透明处理")
+    }
 }

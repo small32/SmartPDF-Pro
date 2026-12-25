@@ -3,6 +3,7 @@ import CoreGraphics
 import Foundation
 import PDFKit
 import Testing
+import WebKit
 @testable import SmartPDFPro
 
 // MARK: - 辅助
@@ -314,6 +315,56 @@ struct WebPrintRendererTests {
         } catch {
             Issue.record("意外错误：\(error)")
         }
+    }
+
+    /// 预检与正式渲染共用同一符号链接/授权根校验，避免预检通过而转换失败。
+    @MainActor @Test func measureAndRenderRejectSymlinkEscapingResourceRoot() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SPPrintEscape-\(UUID().uuidString)", isDirectory: true)
+        let outsideDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SPPrintOutside-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: dir)
+            try? FileManager.default.removeItem(at: outsideDir)
+        }
+        let outsideHTML = outsideDir.appendingPathComponent("outside.html")
+        try "<html><body>outside</body></html>".write(to: outsideHTML, atomically: true, encoding: .utf8)
+        let link = dir.appendingPathComponent("link.html")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outsideHTML)
+        let renderer = WebPrintRenderer()
+
+        do {
+            _ = try await renderer.measure(urls: [link], resourceRoot: dir)
+            Issue.record("期望 measure 拒绝越界符号链接")
+        } catch WebPrintRendererError.loadFailed(let reason) {
+            #expect(reason.contains("不在允许的文档目录内"))
+        } catch {
+            Issue.record("意外错误：\(error)")
+        }
+        do {
+            try await renderer.render(urls: [link], resourceRoot: dir) { _ in }
+            Issue.record("期望 render 拒绝越界符号链接")
+        } catch WebPrintRendererError.loadFailed(let reason) {
+            #expect(reason.contains("不在允许的文档目录内"))
+        } catch {
+            Issue.record("意外错误：\(error)")
+        }
+    }
+
+    @MainActor @Test func offlineRuleListCompilesOnceForConcurrentCallers() async {
+        let lists = await withTaskGroup(of: WKContentRuleList?.self) { group in
+            for _ in 0..<4 {
+                group.addTask { await WebPrintRenderer.sharedOfflineRuleList() }
+            }
+            var result: [WKContentRuleList?] = []
+            for await list in group { result.append(list) }
+            return result
+        }
+        #expect(lists.count == 4)
+        #expect(lists.allSatisfy { $0 != nil })
+        #expect(Set(lists.compactMap { $0 }.map(ObjectIdentifier.init)).count == 1)
     }
 
     /// 取消回调为真时在触碰 WebView 前短路抛出 cancelled。
@@ -738,6 +789,85 @@ struct PrintPreviewTests {
         #expect(window.title == "打印预览 — 短章")
         #expect(service.previewView?.document?.pageCount == 1)
         let tempURL = try #require(service.previewTempURL)
+        #expect(FileManager.default.fileExists(atPath: tempURL.path))
+    }
+
+    @Test func conversionFailureExposesErrorWithoutStuckProgress() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SPPrintFail-\(UUID().uuidString)", isDirectory: true)
+        let outsideDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SPPrintFailOutside-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: dir)
+            try? FileManager.default.removeItem(at: outsideDir)
+        }
+        let outsideHTML = outsideDir.appendingPathComponent("outside.html")
+        try "<html><body>outside</body></html>".write(to: outsideHTML, atomically: true, encoding: .utf8)
+        let link = dir.appendingPathComponent("link.html")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outsideHTML)
+        let tab = DocumentTab(url: link, title: "越界链接", kind: .unsupported)
+        tab.printURLs = [link]
+        tab.tempDirectory = dir
+        let service = PrintingService()
+        defer { service.closePreview() }
+
+        service.beginWebConversion(tab: tab, urls: [link], showPrintPanel: false)
+        let deadline = Date().addingTimeInterval(10)
+        while service.isBusy && Date() < deadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(!service.isBusy)
+        #expect(service.conversionError?.contains("不在允许的文档目录内") == true)
+        #expect(service.conversionStatus == nil)
+        #expect(service.conversionProgress == nil)
+        #expect(!service.isConversionCancellable)
+        #expect(service.previewWindow == nil)
+        #expect(service.previewTempURL == nil)
+        #expect(service.tempStore.directory == nil)
+    }
+
+    @Test(.disabled(if: !Self.webTestsEnabled, "需要 PRINT_WEB_TESTS=1（WebKit 实测）"))
+    func overlappingConversionsUseIsolatedTempDirectories() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SPPrintOverlap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let longHTML = dir.appendingPathComponent("long.html")
+        let shortHTML = dir.appendingPathComponent("short.html")
+        try "<html><body style=\"margin:0\">\(String(repeating: "<div style=\"height:400px\"></div>", count: 40))</body></html>"
+            .write(to: longHTML, atomically: true, encoding: .utf8)
+        try "<html><body style=\"margin:0\"><div style=\"height:700px\"></div></body></html>"
+            .write(to: shortHTML, atomically: true, encoding: .utf8)
+        let service = PrintingService()
+        defer { service.closePreview() }
+        let firstTab = DocumentTab(url: longHTML, title: "长书", kind: .unsupported)
+        firstTab.printURLs = [longHTML]
+        firstTab.tempDirectory = dir
+        let secondTab = DocumentTab(url: shortHTML, title: "短章", kind: .unsupported)
+        secondTab.printURLs = [shortHTML]
+        secondTab.tempDirectory = dir
+
+        service.beginWebConversion(tab: firstTab, urls: [longHTML], showPrintPanel: false)
+        await Task.yield()
+        let firstDir = try #require(service.tempStore.directory)
+        service.beginWebConversion(tab: secondTab, urls: [shortHTML], showPrintPanel: false)
+        await Task.yield()
+        let secondDir = try #require(service.tempStore.directory)
+        #expect(firstDir != secondDir)
+        #expect(!FileManager.default.fileExists(atPath: firstDir.path))
+
+        let deadline = Date().addingTimeInterval(30)
+        while service.isBusy && Date() < deadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(!service.isBusy)
+        #expect(service.conversionError == nil)
+        #expect(service.previewWindow?.title == "打印预览 — 短章")
+        #expect(service.previewView?.document?.pageCount == 1)
+        let tempURL = try #require(service.previewTempURL)
+        #expect(tempURL.deletingLastPathComponent() == secondDir)
         #expect(FileManager.default.fileExists(atPath: tempURL.path))
     }
 

@@ -90,4 +90,15 @@ struct FB2Tests {
         #expect(throws: FB2ParserError.self) { try FB2Parser.parse(data: Data("<html/>".utf8)) }
         #expect(throws: FB2ParserError.self) { try FB2Parser.parse(data: Data("<FictionBook>".utf8)) }
     }
+
+    @MainActor @Test func repeatedNavigationFinishesOnlyRestoreScrollOnce() {
+        let key = "fb2-scroll-\(UUID().uuidString)"
+        UserDefaults.standard.set(0.4, forKey: "SmartPDFPro.FB2Scroll.\(key)")
+        defer { UserDefaults.standard.removeObject(forKey: "SmartPDFPro.FB2Scroll.\(key)") }
+        let coordinator = FB2HTMLCoordinator(storageKey: key)
+        coordinator.loadIfNeeded(html: "<html><body><p>正文</p></body></html>")
+        coordinator.webView(coordinator.webView, didFinish: nil)
+        coordinator.webView(coordinator.webView, didFinish: nil)
+        #expect(coordinator.scrollRestoreCount == 1)
+    }
 }

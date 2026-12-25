@@ -130,6 +130,7 @@ struct PDFSearchTests {
         #expect(tab.searchResultIndex == 4)
         // 无结果：错误提示、不跳页。
         tab.searchQuery = "没有这个词"
+        #expect(tab.searchResults.isEmpty && tab.searchSelection == nil && tab.searchResultIndex == 0)
         #expect(!tab.performSearch())
         #expect(tab.searchResults.isEmpty && tab.searchError == "未找到匹配项" && tab.searchSelection == nil)
         // 有结果后编辑文档：旧命中与选择必须失效。

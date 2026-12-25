@@ -9,7 +9,9 @@ enum AppLogger {
     private static let writeLock = NSLock()
 
     static func record(_ message: String) {
-        let line = "\(Int(Date().timeIntervalSince1970)) \(message)\n"
+        let safeMessage = message.replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+        let line = "\(Int(Date().timeIntervalSince1970)) \(safeMessage)\n"
         guard let data = line.data(using: .utf8) else { return }
         writeLock.lock()
         defer { writeLock.unlock() }

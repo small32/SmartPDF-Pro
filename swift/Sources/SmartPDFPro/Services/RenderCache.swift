@@ -90,16 +90,17 @@ final class LRUPageCache<V> {
     func setValue(_ value: V, forKey key: String, pixels: Int) {
         lock.lock()
         defer { lock.unlock() }
+        let cost = min(max(0, pixels), pixelBudget)
         removeUnlocked(key)
-        while order.count >= itemLimit || usedPixels + pixels > pixelBudget {
+        while order.count >= itemLimit || usedPixels + cost > pixelBudget {
             guard let oldest = order.first else { break }
             order.removeFirst()
             releaseUnlocked(oldest)
             evictedCount += 1
         }
-        entries[key] = Entry(value: value, pixels: max(0, pixels))
+        entries[key] = Entry(value: value, pixels: cost)
         order.append(key)
-        usedPixels += max(0, pixels)
+        usedPixels += cost
     }
 
     func removeValue(forKey key: String) {
@@ -163,12 +164,17 @@ final class LRUPageCache<V> {
 
 /// 双层渲染缓存（正文层 / 缩略图层）。键约定以 "<documentUUID>|" 开头，便于按文档失效。
 final class RenderCache {
-    static let shared = RenderCache()
+    static let shared: RenderCache = {
+        let cache = RenderCache()
+        cache.installMemoryPressureMonitor()
+        return cache
+    }()
 
     private let lock = NSLock()
     private var caches: [RenderLayer: LRUPageCache<NSImage>]
-    private static var memoryPressureInstalled = false
     private static var memoryPressureSource: DispatchSourceMemoryPressure?
+    private static weak var memoryPressureTarget: RenderCache?
+    static var isMonitoringSharedCache: Bool { memoryPressureTarget === shared }
 
     init(
         itemLimits: [RenderLayer: Int]? = nil,
@@ -182,7 +188,6 @@ final class RenderCache {
             )
         }
         caches = layers
-        installMemoryPressureMonitor()
     }
 
     func image(layer: RenderLayer, key: String) -> NSImage? {
@@ -233,15 +238,14 @@ final class RenderCache {
     }
 
     private func installMemoryPressureMonitor() {
-        Self.lockShared.once { [weak self] in
+        Self.lockShared.once {
             let source = DispatchSource.makeMemoryPressureSource(
                 eventMask: [.warning, .critical],
                 queue: DispatchQueue(label: "com.smartpdf.cache.memoryPressure")
             )
-            source.setEventHandler { [weak self] in
-                self?.handleMemoryWarning()
-            }
+            source.setEventHandler { self.handleMemoryWarning() }
             source.resume()
+            Self.memoryPressureTarget = self
             Self.memoryPressureSource = source
         }
     }

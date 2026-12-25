@@ -209,7 +209,7 @@ struct ContentView: View {
                 Text(tab.kind.displayName)
                 Picker("显示", selection: Binding(
                     get: { tab.viewMode },
-                    set: { tab.viewMode = $0; Preferences.shared.saveViewSettings(from: tab); tab.invalidate() }
+                    set: { tab.viewMode = $0; preferences.saveViewSettings(from: tab); tab.invalidate() }
                 )) {
                     ForEach(ViewMode.allCases, id: \.self) { mode in
                         Text(mode.title).tag(mode)
@@ -222,7 +222,7 @@ struct ContentView: View {
                         Button("\(Int((factor * 100).rounded()))%") {
                             tab.zoomMode = .custom
                             tab.scale = factor
-                            Preferences.shared.saveViewSettings(from: tab)
+                            preferences.saveViewSettings(from: tab)
                             tab.invalidate()
                         }
                     }
@@ -263,7 +263,7 @@ struct ContentView: View {
                 .help("精确交互模式由 PDFKit 提供文字选择、复制与链接点击；默认阅读由后台渲染")
                 Slider(value: Binding(
                     get: { tab.scale },
-                    set: { tab.scale = $0; tab.zoomMode = .custom; Preferences.shared.saveViewSettings(from: tab); tab.invalidate() }
+                    set: { tab.scale = $0; tab.zoomMode = .custom; preferences.saveViewSettings(from: tab); tab.invalidate() }
                 ), in: Preferences.customScaleRange)
                 .frame(width: 160)
             } else if let tab = store.activeTab {

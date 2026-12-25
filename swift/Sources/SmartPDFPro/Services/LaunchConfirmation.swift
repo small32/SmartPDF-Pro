@@ -20,9 +20,15 @@ final class LaunchConfirmation {
 
     var isArmed: Bool { pendingVersion != nil && !didSignal }
 
+    /// 握手版本号只能包含 ASCII 数字与点分版本号，防止环境变量注入额外的确认行。
+    nonisolated static func isValidVersion(_ version: String) -> Bool {
+        let pattern = #"^[0-9]+(\.[0-9]+)*$"#
+        return version.range(of: pattern, options: .regularExpression) != nil
+    }
+
     func arm(version: String? = ProcessInfo.processInfo.environment[LaunchConfirmation.environmentKey]) {
         guard !didSignal, pendingVersion == nil,
-              let version, !version.isEmpty else { return }
+              let version, Self.isValidVersion(version) else { return }
         pendingVersion = version
     }
 

@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import PDFKit
 import Testing
@@ -50,6 +51,44 @@ struct DocumentIntegrationTests {
         let vector = DocumentService.shared.makeTab(for: svg)
         #expect(vector.kind == .svg)
         #expect(vector.pageCount == 1)
+    }
+
+    @Test @MainActor func cbzRejectsOversizedImageDimensions() throws {
+        let image = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 9000, pixelsHigh: 2,
+            bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        let bomb = try #require(image.representation(using: .png, properties: [:]))
+        let zipURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).cbz")
+        let zip = XPSReaderTests.makeZipData(files: [("001.png", bomb)])
+        try zip.write(to: zipURL)
+        defer { try? FileManager.default.removeItem(at: zipURL) }
+        let tab = DocumentService.shared.makeTab(for: zipURL)
+        defer { tab.cleanupTempDirectory() }
+        #expect(tab.errorMessage?.contains("像素") == true)
+        #expect(tab.pageCount == 0)
+    }
+
+    @Test func rejectCanonicalEquivalentDuplicatePaths() throws {
+        let zip = XPSReaderTests.makeZipData(files: [
+            ("caf\u{00E9}.txt", Data("a".utf8)),
+            ("cafe\u{0301}.txt", Data("b".utf8)),
+        ])
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).zip")
+        try zip.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        #expect(throws: DocumentArchive.Failure.self) { try DocumentArchive.extract(url) }
+    }
+
+    @Test @MainActor func cbzRejectsExcessivePageCount() throws {
+        let tinyPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")!
+        let files = (0..<4097).map { (path: String(format: "p%04d.png", $0), data: tinyPNG) }
+        let zipURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).cbz")
+        try XPSReaderTests.makeZipData(files: files).write(to: zipURL)
+        defer { try? FileManager.default.removeItem(at: zipURL) }
+        let tab = DocumentService.shared.makeTab(for: zipURL)
+        defer { tab.cleanupTempDirectory() }
+        #expect(tab.errorMessage?.contains("上限") == true)
+        #expect(tab.pageCount == 0)
     }
 
     @Test @MainActor func readingAndPrintSources() throws {

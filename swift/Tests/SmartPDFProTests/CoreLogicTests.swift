@@ -1,9 +1,24 @@
+import AppKit
 import CoreGraphics
 import Testing
 @testable import SmartPDFPro
 
 @Suite("核心逻辑")
 struct CoreLogicTests {
+    @MainActor @Test func normalTerminationCleansOpenBooks() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tab = DocumentTab(url: directory.appendingPathComponent("book.epub"), tempDirectory: directory)
+        let store = DocumentStore()
+        store.tabs = [tab]
+        let delegate = AppDelegate()
+        delegate.store = store
+        delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+        #expect(tab.tempDirectory == nil)
+        #expect(!FileManager.default.fileExists(atPath: directory.path))
+    }
+
     @Test func versionCompare() {
         #expect(VersionCompare.isNewer("0.6.1", than: "0.6.0"))
         #expect(!VersionCompare.isNewer("0.6.0", than: "0.6.0"))
@@ -15,6 +30,8 @@ struct CoreLogicTests {
         let files = ["page10.png", "page2.png", "page1.png"]
         let sorted = files.sorted(by: NaturalSort.compare)
         #expect(sorted == ["page1.png", "page2.png", "page10.png"])
+        #expect(NaturalSort.compare("page10.png", "page10000000000000000000.png"))
+        #expect(NaturalSort.compare("page2.png", "page00010.png"))
     }
 
     @Test func finitePageSizeFallback() {

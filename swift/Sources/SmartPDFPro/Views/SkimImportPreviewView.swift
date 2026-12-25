@@ -12,6 +12,7 @@ final class SkimImportPreviewModel: ObservableObject {
     init(report: SkimImportReport) {
         self.report = report
         self.selectedIDs = Set(report.annotations.map(\.id))
+        self.previewPageIndex = availablePages.first ?? 0
     }
 
     var selectedAnnotations: [SkimAnnotation] {
@@ -84,11 +85,16 @@ final class SkimOverlayNSView: NSView {
         NSColor.windowBackgroundColor.setFill()
         NSBezierPath(rect: dirtyRect).fill()
         guard let page else { return }
-        let box = PageGeometry.finiteSize(page.bounds(for: .cropBox).size)
+        let cropBox = page.bounds(for: .cropBox)
+        let box = PageGeometry.finiteSize(cropBox.size)
         guard box.width > 0, box.height > 0 else { return }
-        let scale = min((bounds.width - 24) / box.width, (bounds.height - 24) / box.height)
-        let drawnWidth = box.width * scale
-        let drawnHeight = box.height * scale
+        let rotation = ((Int(page.rotation) % 360) + 360) % 360
+        let displayedWidth = rotation % 180 == 0 ? box.width : box.height
+        let displayedHeight = rotation % 180 == 0 ? box.height : box.width
+        let scale = min((bounds.width - 24) / displayedWidth, (bounds.height - 24) / displayedHeight)
+        guard scale.isFinite, scale > 0 else { return }
+        let drawnWidth = displayedWidth * scale
+        let drawnHeight = displayedHeight * scale
         let origin = CGPoint(x: (bounds.width - drawnWidth) / 2, y: (bounds.height - drawnHeight) / 2)
         let pageRect = CGRect(origin: origin, size: CGSize(width: drawnWidth, height: drawnHeight))
         NSColor.white.setFill()
@@ -98,8 +104,27 @@ final class SkimOverlayNSView: NSView {
         context.saveGState()
         context.translateBy(x: origin.x, y: origin.y)
         context.scaleBy(x: scale, y: scale)
-        context.translateBy(x: -page.bounds(for: .cropBox).minX, y: -page.bounds(for: .cropBox).minY)
         page.draw(with: .cropBox, to: context)
+        context.restoreGState()
+
+        // PDFKit 按 /Rotate 与 cropBox 原点旋转批注外观；叠层使用同一变换才能与导入结果重合。
+        context.saveGState()
+        context.translateBy(x: origin.x, y: origin.y)
+        context.scaleBy(x: scale, y: scale)
+        context.translateBy(x: -cropBox.minX, y: -cropBox.minY)
+        switch rotation {
+        case 90:
+            context.translateBy(x: 0, y: box.width)
+            context.rotate(by: -.pi / 2)
+        case 180:
+            context.translateBy(x: box.width, y: box.height)
+            context.rotate(by: .pi)
+        case 270:
+            context.translateBy(x: box.height, y: 0)
+            context.rotate(by: .pi / 2)
+        default:
+            break
+        }
         for item in annotations {
             let color = item.color ?? NSColor.orange
             let cg = color.cgColor
@@ -264,7 +289,10 @@ struct SkimImportPreviewView: View {
                     do {
                         try SkimImporter.validate(selected, for: document)
                         if tab.mutate({ AnnotationWriter.importSkim(selected, into: document) }) {
-                            tab.notice = "已导入 \(selected.count) 条 Skim 批注；跳过 \(report.skippedCount) 条。"
+                            let deselected = report.annotations.count - selected.count
+                            var notice = "已导入 \(selected.count) 条 Skim 批注；跳过 \(report.skippedCount) 条"
+                            if deselected > 0 { notice += "；未勾选 \(deselected) 条" }
+                            tab.notice = notice + "。"
                             tab.pendingSkimImport = nil
                             tab.isSkimImportPreviewPresented = false
                         }

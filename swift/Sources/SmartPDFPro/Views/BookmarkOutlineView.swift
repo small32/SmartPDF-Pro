@@ -61,11 +61,13 @@ private struct NSTableViewOutlineView: NSViewRepresentable {
         context.coordinator.tab = tab
         guard let table = scrollView.documentView as? NSOutlineView else { return }
         // 仅在书签树或高亮项变化时重载，避免随页码滚动反复重建。
-        if Coordinator.signature(for: tab.bookmarks) != context.coordinator.signature {
-            context.coordinator.reload()
-        }
+        let reloaded = Coordinator.signature(for: tab.bookmarks) != context.coordinator.signature
+        if reloaded { context.coordinator.reload() }
         let active = tab.activeBookmarkID
-        if active != context.coordinator.selectedID {
+        if active == nil, table.selectedRow >= 0 {
+            table.deselectAll(nil)
+        }
+        if reloaded || active != context.coordinator.selectedID {
             context.coordinator.selectedID = active
             if let id = active, let item = context.coordinator.item(forID: id) {
                 let row = table.row(forItem: item)

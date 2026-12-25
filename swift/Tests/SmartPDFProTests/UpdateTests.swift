@@ -504,6 +504,13 @@ struct UpdateVerificationTests {
         #expect(!UpdateService.isCancellation(URLError(.notConnectedToInternet)))
         #expect(!UpdateService.isCancellation(NSError(domain: "test", code: 1)))
     }
+
+    @Test func rejectsNonASCIIDigitsInVersionsAndDigests() {
+        let arabicDigits = "١.٢.٣"
+        #expect(VersionCompare.normalizedVersion("swift-v\(arabicDigits)") == nil)
+        #expect(!UpdateService.isValidStableSwiftTag("swift-v\(arabicDigits)"))
+        #expect(UpdateService.normalizedDigest("sha256:" + String(repeating: "١", count: 64)) == nil)
+    }
 }
 
 // MARK: - 服务状态
@@ -673,6 +680,25 @@ struct AppLoggerTests {
         let pattern = #"^\d+ 并发-\d+-x{512}$"#
         #expect(ours.allSatisfy { $0.range(of: pattern, options: .regularExpression) != nil })
     }
+
+    @Test func sanitizesLineBreaksInMessage() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("smartpdf-log-sanitize-\(UUID().uuidString)")
+        let originalDirectory = AppLogger.logDirectory
+        let originalName = AppLogger.updateLogFileName
+        defer {
+            AppLogger.logDirectory = originalDirectory
+            AppLogger.updateLogFileName = originalName
+            try? FileManager.default.removeItem(at: dir)
+        }
+        AppLogger.logDirectory = dir
+        AppLogger.updateLogFileName = "sanitize.log"
+        AppLogger.record("第一行\n伪造日志\r第二行")
+        let text = try String(contentsOf: dir.appendingPathComponent("sanitize.log"), encoding: .utf8)
+        let lines = text.split(separator: "\n").filter { !$0.isEmpty }
+        #expect(lines.count == 1)
+        #expect(lines[0].hasSuffix(" 第一行 伪造日志 第二行"))
+    }
 }
 
 @Suite("首帧启动确认")
@@ -700,6 +726,16 @@ struct LaunchReadinessTests {
         confirmation.output = { lines.append($0) }
         confirmation.arm(version: nil)
         confirmation.arm(version: "")
+        #expect(!confirmation.isArmed)
+        confirmation.firstFramePresented()
+        #expect(lines.isEmpty)
+    }
+
+    @Test func rejectsVersionWithInjectedLine() {
+        let confirmation = LaunchConfirmation()
+        var lines: [String] = []
+        confirmation.output = { lines.append($0) }
+        confirmation.arm(version: "1.2.3\nSmartPDF-ready-9.9.9")
         #expect(!confirmation.isArmed)
         confirmation.firstFramePresented()
         #expect(lines.isEmpty)
@@ -894,6 +930,23 @@ struct UpdateCheckPolicyTests {
         #expect(!service.isUpdateBusy)
         service.setAvailability(false)
         #expect(!FileManager.default.fileExists(atPath: stagedURL.path))
+    }
+
+    @Test func automaticIgnoredVersionDiscardsStagedPackage() async throws {
+        let service = makeService()
+        service.preferences.ignoredVersion = "0.9.0"
+        setFetcher(service, json: releaseJSON(signed: true))
+        await service.check()
+        let update = try #require(service.installable)
+        try await stage(service, update: update)
+        let stagedURL = try #require(service.stagedPackage?.archiveURL)
+
+        await service.check(automatic: true)
+        #expect(!service.isUpdateAvailable)
+        #expect(service.installable == nil)
+        #expect(service.stagedPackage == nil)
+        #expect(!FileManager.default.fileExists(atPath: stagedURL.path))
+        #expect(service.installLocationProblem == nil)
     }
 
     @Test func stagedPackageIsInvalidatedWhenSameVersionChangesVerificationMode() async throws {

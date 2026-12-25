@@ -11,6 +11,8 @@ final class PrintPreflightModel: ObservableObject {
     @Published var thumbnailFailedURLs: Set<URL> = []
     @Published var isMeasuring = false
     @Published var errorMessage: String?
+    private var measureGeneration = 0
+    private var hasAppliedMeasurements = false
 
     func thumbnail(for url: URL) -> NSImage? { thumbnails[url] }
 
@@ -41,15 +43,22 @@ final class PrintPreflightModel: ObservableObject {
 
     /// 从测量结果更新状态：可解码缩略图进入预览，其余 URL 明确标为失败（可与“加载中”区分）。
     func applyMeasurements(_ result: [PrintChapterMeasurement]) {
-        thumbnails = Dictionary(uniqueKeysWithValues: result.compactMap { item in
-            item.thumbnailPNG.flatMap { NSImage(data: $0) }.map { (item.url, $0) }
-        })
-        thumbnailFailedURLs = Set(result.filter { item in
-            item.thumbnailPNG.flatMap { NSImage(data: $0) } == nil
-        }.map(\.url))
-        previewURL = result.first?.url
+        let validURLs = Set(result.map(\.url))
+        let decoded = result.compactMap { item -> (URL, NSImage)? in
+            guard let png = item.thumbnailPNG, let image = NSImage(data: png) else { return nil }
+            return (item.url, image)
+        }
+        thumbnails = Dictionary(decoded, uniquingKeysWith: { first, _ in first })
+        thumbnailFailedURLs = validURLs.subtracting(thumbnails.keys)
+        let keptPreview = previewURL.flatMap { validURLs.contains($0) ? $0 : nil }
+        previewURL = keptPreview ?? result.first?.url
         measurements = result
-        selectedURLs = Set(result.map(\.url))
+        if hasAppliedMeasurements {
+            selectedURLs.formIntersection(validURLs)
+        } else {
+            selectedURLs = validURLs
+        }
+        hasAppliedMeasurements = true
     }
 
     func measure(tab: DocumentTab) async {
@@ -58,15 +67,24 @@ final class PrintPreflightModel: ObservableObject {
             errorMessage = "此文档没有可打印的章节。"
             return
         }
+        measureGeneration += 1
+        let generation = measureGeneration
         let resourceRoot = tab.epub?.rootURL ?? tab.tempDirectory
         isMeasuring = true
         errorMessage = nil
-        defer { isMeasuring = false }
+        defer { if generation == measureGeneration { isMeasuring = false } }
         do {
-            let renderer = WebPrintRenderer(options: .init(loadTimeout: 20, snapshotTimeout: 40))
+            let renderer = WebPrintRenderer(
+                options: .init(loadTimeout: 20, snapshotTimeout: 40),
+                isCancelled: { Task.isCancelled }
+            )
             let result = try await renderer.measure(urls: urls, resourceRoot: resourceRoot)
+            guard generation == measureGeneration, !Task.isCancelled else { return }
             applyMeasurements(result)
+        } catch WebPrintRendererError.cancelled {
+            return
         } catch {
+            guard generation == measureGeneration, !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -235,9 +253,13 @@ struct PrintPreflightView: View {
                             Button("取消转换") { printing.cancelConversion() }
                         }
                     } else {
-                        Text("输出为 612pt 宽 PDF 页面，逐页按 144 DPI 预算光栅化。")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
+                        if let error = printing.conversionError {
+                            Text("打印转换失败：\(error)").font(.caption).foregroundColor(.red).lineLimit(2)
+                        } else {
+                            Text("输出为 612pt 宽 PDF 页面，逐页按 144 DPI 预算光栅化。")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
                         Spacer()
                         Button("预览所选") {
                             tab.isPrintPreflightPresented = false

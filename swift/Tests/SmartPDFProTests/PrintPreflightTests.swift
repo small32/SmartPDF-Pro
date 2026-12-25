@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import Foundation
 import Testing
 @testable import SmartPDFPro
@@ -74,5 +75,74 @@ struct PrintPreflightTests {
         #expect(model.selectedPageCount == 4 && model.totalPageCount == 4)
         model.selectedURLs = Set(measurements.map(\.url))
         #expect(model.selectedPageCount == 4)
+    }
+
+    @MainActor @Test func remeasurePreservesChapterSelectionAndPreviewURL() throws {
+        let first = URL(fileURLWithPath: "/tmp/remeasure-ch1.html")
+        let second = URL(fileURLWithPath: "/tmp/remeasure-ch2.html")
+        let context = CGContext(
+            data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        context.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+        let png = try #require(
+            NSBitmapImageRep(cgImage: context.makeImage()!).representation(using: .png, properties: [:])
+        )
+        func measurement(_ url: URL) -> PrintChapterMeasurement {
+            PrintChapterMeasurement(
+                url: url, contentHeightPt: 792, pageCount: 1, scale: 2,
+                pixelWidth: 1224, pixelHeight: 1584, pagePixelHeights: [1584], thumbnailPNG: png
+            )
+        }
+        let model = PrintPreflightModel()
+        model.applyMeasurements([measurement(first), measurement(second)])
+        #expect(model.selectedURLs == [first, second])
+        #expect(model.previewURL == first)
+        #expect(model.thumbnailFailedURLs.isEmpty)
+
+        // 重试预览：用户已勾选的章节与正在查看的章节不应被重置。
+        model.selectedURLs = [second]
+        model.previewURL = second
+        model.applyMeasurements([measurement(second), measurement(first)])
+        #expect(model.selectedURLs == [second])
+        #expect(model.previewURL == second)
+        #expect(model.thumbnail(for: first) != nil && model.thumbnail(for: second) != nil)
+
+        // 用户主动清空勾选后重试仍保持清空。
+        model.selectedURLs = []
+        model.applyMeasurements([measurement(first), measurement(second)])
+        #expect(model.selectedMeasurements.isEmpty)
+
+        // 重复 URL 不应导致 Dictionary(uniqueKeysWithValues:) 崩溃。
+        model.applyMeasurements([measurement(first), measurement(first)])
+        #expect(model.measurements.count == 2)
+        #expect(model.thumbnail(for: first) != nil)
+    }
+
+    @MainActor @Test func measureRejectsSymlinkEscapingResourceRoot() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SPPreflightEscape-\(UUID().uuidString)", isDirectory: true)
+        let outsideDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SPPreflightOutside-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: dir)
+            try? FileManager.default.removeItem(at: outsideDir)
+        }
+        let outsideHTML = outsideDir.appendingPathComponent("outside.html")
+        try "<html><body>outside</body></html>".write(to: outsideHTML, atomically: true, encoding: .utf8)
+        let link = dir.appendingPathComponent("link.html")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outsideHTML)
+        let tab = DocumentTab(url: link, kind: .unsupported)
+        tab.printURLs = [link]
+        tab.tempDirectory = dir
+        let model = PrintPreflightModel()
+        await model.measure(tab: tab)
+        #expect(model.errorMessage?.contains("不在允许的文档目录内") == true)
+        #expect(model.measurements.isEmpty)
+        #expect(!model.isMeasuring)
     }
 }

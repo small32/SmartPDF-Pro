@@ -123,6 +123,8 @@ struct OFDColor {
     var values: [Double]
     var colorSpace: String?
     var alpha: Double?
+    /// 调色板颜色空间的 Color/@Index（优先于 Value）。
+    var index: Int?
     /// 非纯色：FillColor/StrokeColor 子元素 AxialShd 或 RadialShd。
     var gradient: OFDGradientSpec? = nil
     var pattern: OFDPatternSpec? = nil
@@ -212,6 +214,7 @@ struct OFDCompositeObject {
     var ctm: [Double]?
     var alpha: Double?
     var drawParam: String?
+    var clips: [OFDClip] = []
 }
 
 struct OFDImageObject {
@@ -255,6 +258,7 @@ struct OFDDrawParam {
 struct OFDColorSpace {
     var csType: String
     var bits: Int
+    var palette: [[Double]] = []
 }
 
 struct OFDResourceFont {

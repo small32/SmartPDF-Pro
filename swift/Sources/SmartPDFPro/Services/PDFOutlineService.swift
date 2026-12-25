@@ -22,7 +22,7 @@ enum PDFOutlineBuilder {
     }
 
     private static func children(of parent: PDFOutline, document: PDFDocument, path: String, depth: Int) -> [PDFBookmark] {
-        guard parent.numberOfChildren > 0 else { return [] }
+        guard depth < 128, parent.numberOfChildren > 0 else { return [] }
         var result: [PDFBookmark] = []
         for index in 0..<parent.numberOfChildren {
             guard let item = parent.child(at: index) else { continue }

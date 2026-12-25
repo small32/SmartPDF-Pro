@@ -80,6 +80,22 @@ struct PDFOutlineTests {
         #expect(PDFOutlineBuilder.adjacent(in: bookmarks, currentPage: 0, direction: -1) == nil)
     }
 
+    @Test func veryDeepOutlineStopsBeforeRecursionExhaustion() {
+        let document = PDFDocument()
+        let root = PDFOutline()
+        var item = root
+        for index in 0..<180 {
+            let child = PDFOutline()
+            child.label = String(index)
+            item.insertChild(child, at: 0)
+            item = child
+        }
+        document.outlineRoot = root
+        let visible = PDFOutlineBuilder.flatten(PDFOutlineBuilder.build(from: document))
+        #expect(visible.count == 128)
+        #expect(visible.last?.depth == 127)
+    }
+
     @Test func activeBookmarkUsesExplicitDepthNotIDLength() throws {
         let bookmarks = PDFOutlineBuilder.build(from: try #require(PDFDocument(data: makeOutlinedPDF())))
         #expect(bookmarks.map(\.depth) == [0, 0, 0])
@@ -136,6 +152,7 @@ struct PDFOutlineTests {
         }
         #expect(titles() == ["新第一章（第 4 页）", "新小节（第 5 页）"],
                 "路径 ID 不变但标题与页面重排时必须清掉旧 wrapper：\(titles())")
+        #expect(table.selectedRow == -1, "当前页在首个书签之前时不能保留旧高亮")
         table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
         #expect(tab.currentPageIndex == 3, "点击刷新后的书签应跳转到新目的地")
     }

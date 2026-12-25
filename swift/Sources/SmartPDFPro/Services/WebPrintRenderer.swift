@@ -109,6 +109,7 @@ final class WebPrintRenderer: NSObject {
         result.reserveCapacity(fileURLs.count)
         for (index, url) in fileURLs.enumerated() {
             if isCancelled() { throw WebPrintRendererError.cancelled }
+            let (loadURL, accessRoot) = try resolvedLoadURLAndRoot(url: url, resourceRoot: resourceRoot)
             let configuration = WKWebViewConfiguration()
             configuration.websiteDataStore = .nonPersistent()
             configuration.defaultWebpagePreferences.allowsContentJavaScript = false
@@ -123,11 +124,10 @@ final class WebPrintRenderer: NSObject {
             )
             let navigation = NavigationProbe()
             webView.navigationDelegate = navigation
-            let root = resourceRoot ?? url.deletingLastPathComponent()
             defer { webView.navigationDelegate = nil }
             try await watch(timeout: options.loadTimeout) { completion in
                 navigation.onDone = completion
-                webView.loadFileURL(url, allowingReadAccessTo: root)
+                webView.loadFileURL(loadURL, allowingReadAccessTo: accessRoot)
             }
             let measured: Double? = try await watch(timeout: options.loadTimeout) { completion in
                 webView.evaluateJavaScript(
@@ -210,14 +210,7 @@ final class WebPrintRenderer: NSObject {
         let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: options.pageWidthPt, height: options.pageHeightPt), configuration: configuration)
         let probe = NavigationProbe()
         webView.navigationDelegate = probe
-        // 统一解析 /var → /private/var 等符号链接，避免目录枚举结果与临时目录根前缀不一致
-        // 导致 WebKit 报 "outside the sandbox"；同时验证文件确实位于授权根内。
-        let loadURL = url.resolvingSymlinksInPath().standardizedFileURL
-        let accessRoot = (resourceRoot ?? url.deletingLastPathComponent()).resolvingSymlinksInPath().standardizedFileURL
-        let rootPrefix = accessRoot.path.hasSuffix("/") ? accessRoot.path : accessRoot.path + "/"
-        guard loadURL.path.hasPrefix(rootPrefix) || loadURL.path == accessRoot.path else {
-            throw WebPrintRendererError.loadFailed("待打印文件不在允许的文档目录内")
-        }
+        let (loadURL, accessRoot) = try resolvedLoadURLAndRoot(url: url, resourceRoot: resourceRoot)
         // WKWebView 的 navigationDelegate 为弱引用；跨 await 必须持有 webView/probe 防止提前释放。
         let keepAlive: [NSObject] = [webView, probe]
         webView.loadFileURL(loadURL, allowingReadAccessTo: accessRoot)
@@ -311,6 +304,18 @@ final class WebPrintRenderer: NSObject {
         return (cgImage, CGSize(width: CGFloat(pixelWidth) / scale, height: CGFloat(pixelHeight) / scale))
     }
 
+    /// 统一解析 /var → /private/var 等符号链接，避免目录枚举结果与临时目录根前缀不一致
+    /// 导致 WebKit 报 "outside the sandbox"；同时验证文件确实位于授权根内。
+    private func resolvedLoadURLAndRoot(url: URL, resourceRoot: URL?) throws -> (URL, URL) {
+        let loadURL = url.resolvingSymlinksInPath().standardizedFileURL
+        let accessRoot = (resourceRoot ?? url.deletingLastPathComponent()).resolvingSymlinksInPath().standardizedFileURL
+        let rootPrefix = accessRoot.path.hasSuffix("/") ? accessRoot.path : accessRoot.path + "/"
+        guard loadURL.path.hasPrefix(rootPrefix) || loadURL.path == accessRoot.path else {
+            throw WebPrintRendererError.loadFailed("待打印文件不在允许的文档目录内")
+        }
+        return (loadURL, accessRoot)
+    }
+
     // MARK: - 超时/取消看门狗
 
     private func watch<T>(timeout: TimeInterval, _ begin: (@escaping (Result<T, Error>) -> Void) -> Void) async throws -> T {
@@ -341,13 +346,26 @@ final class WebPrintRenderer: NSObject {
     [{"trigger":{"url-filter":"^https?://","resource-types":["document","image","style-sheet","script","font","media","fetch","websocket","other"]},"action":{"type":"block"}}]
     """
 
-    private func offlineRuleList() async -> WKContentRuleList? {
-        guard let store = WKContentRuleListStore.default() else { return nil }
-        let identifier = "SmartPDFPro-Offline-v1"
-        if let existing = try? await store.contentRuleList(forIdentifier: identifier) {
-            return existing
+    private static var offlineRuleListTask: Task<WKContentRuleList?, Never>?
+
+    static func sharedOfflineRuleList() async -> WKContentRuleList? {
+        if let task = offlineRuleListTask { return await task.value }
+        let task = Task<WKContentRuleList?, Never> {
+            guard let store = WKContentRuleListStore.default() else { return nil }
+            let identifier = "SmartPDFPro-Offline-v1"
+            if let existing = try? await store.contentRuleList(forIdentifier: identifier) {
+                return existing
+            }
+            return try? await store.compileContentRuleList(forIdentifier: identifier, encodedContentRuleList: offlineRulesJSON)
         }
-        return try? await store.compileContentRuleList(forIdentifier: identifier, encodedContentRuleList: Self.offlineRulesJSON)
+        offlineRuleListTask = task
+        let result = await task.value
+        if result == nil { offlineRuleListTask = nil }
+        return result
+    }
+
+    private func offlineRuleList() async -> WKContentRuleList? {
+        await Self.sharedOfflineRuleList()
     }
 }
 

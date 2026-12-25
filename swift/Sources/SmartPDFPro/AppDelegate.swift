@@ -16,6 +16,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // 只登记待确认；真正的就绪信号由主窗口首帧探针（LaunchConfirmationProbe）发出。
         LaunchConfirmation.shared.arm()
+        // 回收异常退出安装器遗留的已确认备份；安装器仍存活时保留给其完成回滚或清理。
+        UpdateInstaller.recoverInterruptedInstallations()
         scheduleAutomaticUpdateCheck()
         let urls = CommandLine.arguments.dropFirst()
             .map { URL(fileURLWithPath: $0) }
@@ -92,7 +94,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: "放弃并退出").hasDestructiveAction = true
         alert.alertStyle = .warning
         guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
-        store?.tabs.forEach { $0.cleanupTempDirectory() }
         return .terminateNow
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        store?.tabs.forEach { $0.cleanupTempDirectory() }
     }
 }

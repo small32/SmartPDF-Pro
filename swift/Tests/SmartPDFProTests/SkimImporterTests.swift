@@ -362,6 +362,162 @@ struct SkimImporterTests {
         #expect(throws: SkimImportError.self) { try SkimImporter.validate([invalid], for: document) }
     }
 
+    private static func redPixelBounds(_ bytes: [UInt8], bytesPerRow: Int, size: Int) -> (minX: Int, maxX: Int, minY: Int, maxY: Int, count: Int) {
+        var minX = size, maxX = -1, minY = size, maxY = -1, count = 0
+        for y in 0..<size {
+            for x in 0..<size {
+                let i = y * bytesPerRow + x * 4
+                let r = Int(bytes[i]), g = Int(bytes[i + 1]), b = Int(bytes[i + 2])
+                if r > 150 && r > g + 40 && r > b + 40 {
+                    count += 1
+                    minX = min(minX, x); maxX = max(maxX, x)
+                    minY = min(minY, y); maxY = max(maxY, y)
+                }
+            }
+        }
+        return (minX, maxX, minY, maxY, count)
+    }
+
+    private static func assertOverlayMatchesPDFKit(page: PDFPage, item: SkimAnnotation, size: Int) throws {
+        let cropBox = page.bounds(for: .cropBox)
+        let box = PageGeometry.finiteSize(cropBox.size)
+        let rotation = ((Int(page.rotation) % 360) + 360) % 360
+        let displayedWidth = rotation % 180 == 0 ? box.width : box.height
+        let displayedHeight = rotation % 180 == 0 ? box.height : box.width
+        let scale = min((CGFloat(size) - 24) / displayedWidth, (CGFloat(size) - 24) / displayedHeight)
+        let origin = CGPoint(
+            x: (CGFloat(size) - displayedWidth * scale) / 2,
+            y: (CGFloat(size) - displayedHeight * scale) / 2
+        )
+        let pdfContext = try #require(CGContext(
+            data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        pdfContext.setFillColor(CGColor(red: 0.9, green: 0.9, blue: 0.9, alpha: 1))
+        pdfContext.fill(CGRect(x: 0, y: 0, width: size, height: size))
+        pdfContext.translateBy(x: origin.x, y: origin.y)
+        pdfContext.scaleBy(x: scale, y: scale)
+        page.draw(with: .cropBox, to: pdfContext)
+        let pdfRaw = try #require(pdfContext.data).assumingMemoryBound(to: UInt8.self)
+        let expected = redPixelBounds(Array(UnsafeBufferPointer(start: pdfRaw, count: size * size * 4)), bytesPerRow: size * 4, size: size)
+
+        let overlay = SkimOverlayNSView(page: page, annotations: [item])
+        overlay.frame = NSRect(x: 0, y: 0, width: size, height: size)
+        let overlayContext = try #require(CGContext(
+            data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: overlayContext, flipped: false)
+        overlay.draw(overlay.bounds)
+        NSGraphicsContext.restoreGraphicsState()
+        let overlayRaw = try #require(overlayContext.data).assumingMemoryBound(to: UInt8.self)
+        let actual = redPixelBounds(Array(UnsafeBufferPointer(start: overlayRaw, count: size * size * 4)), bytesPerRow: size * 4, size: size)
+        #expect(expected.count > 20 && actual.count > 20, "expected=\(expected) actual=\(actual)")
+        #expect(abs(actual.minX - expected.minX) <= 3 && abs(actual.maxX - expected.maxX) <= 3,
+                "叠层预览水平位置与 PDFKit 不一致：overlay=\(actual) pdfkit=\(expected)")
+        #expect(abs(actual.minY - expected.minY) <= 3 && abs(actual.maxY - expected.maxY) <= 3,
+                "叠层预览垂直位置与 PDFKit 不一致：overlay=\(actual) pdfkit=\(expected)")
+    }
+
+    @Test @MainActor func previewModelStartsOnFirstAvailablePage() throws {
+        let notes: [[String: Any]] = [
+            ["type": "/Square", "pageIndex": 1, "bounds": "{{10, 10}, {30, 30}}", "contents": "第二页"],
+            ["type": "/UnderlineText", "pageIndex": 2, "bounds": "{{10, 10}, {30, 30}}", "contents": "跳过"]
+        ]
+        let report = SkimImporter.report(from: try Self.realArchive(notes))
+        let model = SkimImportPreviewModel(report: report)
+        #expect(model.previewPageIndex == 1)
+        #expect(model.availablePages == [1, 2])
+        #expect(model.annotations(on: 1).count == 1)
+        #expect(model.issues(on: 2).count == 1)
+        model.selectedIDs.removeAll()
+        #expect(model.selectedAnnotations.isEmpty)
+
+        let laterNotes: [[String: Any]] = [
+            ["type": "/Square", "pageIndex": 3, "bounds": "{{10, 10}, {30, 30}}", "contents": "第四页"]
+        ]
+        let laterModel = SkimImportPreviewModel(report: SkimImporter.report(from: try Self.realArchive(laterNotes)))
+        #expect(laterModel.previewPageIndex == 3)
+    }
+
+    @Test func validateRejectsInvalidQuadsStrokesAndTinyBounds() throws {
+        let document = try Self.makePDF()
+        let tiny = SkimAnnotation(pageIndex: 0, type: .square, bounds: NSRect(x: 10, y: 10, width: 0.2, height: 0.2), contents: "tiny")
+        let shortQuad = SkimAnnotation(pageIndex: 0, type: .highlight, bounds: NSRect(x: 10, y: 10, width: 40, height: 20), contents: "",
+                                       quads: [[NSPoint(x: 10, y: 10), NSPoint(x: 20, y: 20)]])
+        let nanQuad = SkimAnnotation(pageIndex: 0, type: .highlight, bounds: NSRect(x: 10, y: 10, width: 40, height: 20), contents: "",
+                                     quads: [[NSPoint(x: CGFloat.nan, y: 10), .zero, .zero, .zero]])
+        let shortStroke = SkimAnnotation(pageIndex: 0, type: .ink, bounds: NSRect(x: 10, y: 10, width: 40, height: 20), contents: "",
+                                         strokes: [[NSPoint(x: 10, y: 10)]])
+        for item in [tiny, shortQuad, nanQuad, shortStroke] {
+            #expect(throws: SkimImportError.self) { try SkimImporter.validate([item], for: document) }
+        }
+        AnnotationWriter.importSkim([tiny, shortQuad, nanQuad, shortStroke], into: document)
+        #expect(document.page(at: 0)?.annotations.filter { $0.type != "Popup" }.isEmpty == true)
+    }
+
+    @Test func reportSkipsNotesWithDegenerateBounds() throws {
+        let notes: [[String: Any]] = [
+            ["type": "/Square", "pageIndex": 0, "bounds": "{{10, 10}, {0.2, 0.2}}", "contents": "tiny"],
+            ["type": "/Square", "pageIndex": 0, "bounds": "{{nan, 10}, {30, 30}}", "contents": "nan"],
+            ["type": "/Square", "pageIndex": 0, "bounds": "{{10, 10}, {30, 30}}", "contents": "ok"]
+        ]
+        let report = SkimImporter.report(from: try Self.realArchive(notes))
+        #expect(report.totalNotes == 3)
+        #expect(report.annotations.count == 1)
+        #expect(report.invalidCount == 2)
+        #expect(report.issues.count == 2)
+    }
+
+    @Test func importSkimExpandsInkBoundsToCoverAllStrokePoints() throws {
+        let notes: [[String: Any]] = [[
+            "type": "/Ink", "pageIndex": 0, "bounds": "{{50, 60}, {100, 80}}",
+            "contents": "手写", "color": [0.0, 0.0, 1.0, 1.0] as [Double],
+            "pointLists": [[NSString(string: "{-10, 0}"), NSString(string: "{110, 90}")]]
+        ]]
+        let parsed = SkimImporter.annotations(from: try Self.realArchive(notes))
+        let item = try #require(parsed.first)
+        #expect(item.bounds == NSRect(x: 50, y: 60, width: 100, height: 80))
+        let document = try Self.makePDF(pageCount: 1, width: 400, height: 300)
+        try SkimImporter.validate(parsed, for: document)
+        AnnotationWriter.importSkim(parsed, into: document)
+        let data = try #require(document.dataRepresentation())
+        let saved = try #require(PDFDocument(data: data))
+        let page = try #require(saved.page(at: 0))
+        let ink = try #require(page.annotations.first { $0.type == "Ink" })
+        #expect(ink.bounds == NSRect(x: 40, y: 60, width: 120, height: 90))
+        let rendered = try Self.renderPixels(page, width: 400, height: 300)
+        func isBlue(x: Int, y: Int) -> Bool {
+            let i = (300 - 1 - y) * rendered.bytesPerRow + x * 4
+            return Int(rendered.bytes[i + 2]) > 150 && Int(rendered.bytes[i + 2]) > Int(rendered.bytes[i]) + 60
+        }
+        #expect((36...44).contains { x in (56...64).contains { y in isBlue(x: x, y: y) } }, "起点 (40,60) 未绘制")
+        #expect((156...164).contains { x in (146...154).contains { y in isBlue(x: x, y: y) } }, "终点 (160,150) 未绘制")
+    }
+
+    @Test func overlayPreviewMatchesPDFKitOnRotatedAndCropBoxPages() throws {
+        let rotatedItem = SkimAnnotation(pageIndex: 0, type: .square, bounds: NSRect(x: 50, y: 50, width: 40, height: 30), contents: "", color: .red)
+        for rotation in [90, 180, 270] {
+            let rotatedDoc = try Self.makePDF(pageCount: 1, width: 400, height: 300, rotations: [rotation])
+            AnnotationWriter.importSkim([rotatedItem], into: rotatedDoc)
+            let rotatedData = try #require(rotatedDoc.dataRepresentation())
+            let rotatedReloaded = try #require(PDFDocument(data: rotatedData))
+            let rotatedPage = try #require(rotatedReloaded.page(at: 0))
+            try Self.assertOverlayMatchesPDFKit(page: rotatedPage, item: rotatedItem, size: 800)
+        }
+
+        let croppedDoc = try Self.makePDF(pageCount: 1, width: 400, height: 300)
+        let croppedPage = try #require(croppedDoc.page(at: 0))
+        croppedPage.setBounds(NSRect(x: 50, y: 40, width: 300, height: 200), for: .cropBox)
+        let croppedItem = SkimAnnotation(pageIndex: 0, type: .square, bounds: NSRect(x: 100, y: 100, width: 40, height: 30), contents: "", color: .red)
+        AnnotationWriter.importSkim([croppedItem], into: croppedDoc)
+        let croppedData = try #require(croppedDoc.dataRepresentation())
+        let croppedReloaded = try #require(PDFDocument(data: croppedData))
+        let savedCroppedPage = try #require(croppedReloaded.page(at: 0))
+        try Self.assertOverlayMatchesPDFKit(page: savedCroppedPage, item: croppedItem, size: 400)
+    }
+
     @Test func skipsDegenerateGeometryAndCleansReplyChain() throws {
         let document = try Self.makePDF()
         let page = try #require(document.page(at: 0))

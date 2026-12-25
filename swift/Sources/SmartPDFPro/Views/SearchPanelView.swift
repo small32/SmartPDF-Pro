@@ -9,7 +9,7 @@ final class SearchPanelOptions: ObservableObject {
 
 struct SearchPanelView: View {
     @ObservedObject var tab: DocumentTab
-    @ObservedObject private var options = SearchPanelOptions()
+    @StateObject private var options = SearchPanelOptions()
     private var caseSensitive: Bool { options.caseSensitive }
     private var wholeWords: Bool { options.wholeWords }
 

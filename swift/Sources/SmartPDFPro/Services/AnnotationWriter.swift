@@ -95,18 +95,28 @@ enum AnnotationWriter {
             case .ink:
                 let strokes = item.strokes.filter(isValidPoints)
                 guard !strokes.isEmpty else { continue }
-                guard let ink = makeInkAnnotation(strokes: strokes, bounds: rect, contents: item.contents, color: item.color, on: page) else { continue }
+                let inkBounds = rect.union(bounds(of: strokes.flatMap { $0 }))
+                guard isValidRect(inkBounds) else { continue }
+                guard let ink = makeInkAnnotation(strokes: strokes, bounds: inkBounds, contents: item.contents, color: item.color, on: page) else { continue }
                 page.addAnnotation(ink)
                 continue
             case .square, .text, .highlight, .underline, .strike:
+                if item.type == .highlight || item.type == .underline || item.type == .strike {
+                    let hasValidQuad = item.quads.contains { quad in
+                        quad.count == 4 && quad.allSatisfy({ $0.x.isFinite && $0.y.isFinite })
+                    }
+                    guard hasValidQuad else { continue }
+                }
                 annotation = PDFAnnotation(bounds: rect, forType: item.type.pdfType, withProperties: nil)
                 annotation.color = item.color ?? .systemOrange
                 if !item.quads.isEmpty {
                     // 同一套相对坐标约定：将页面绝对的 Skim 四边形点减去批注 bounds 原点。
-                    let points = item.quads.flatMap { quad in
-                        quad.count == 4 ? quad.map { point in
+                    var points: [NSPoint] = []
+                    for quad in item.quads {
+                        guard quad.count == 4, quad.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { continue }
+                        points.append(contentsOf: quad.map { point in
                             NSPoint(x: point.x - rect.origin.x, y: point.y - rect.origin.y)
-                        } : []
+                        })
                     }
                     if !points.isEmpty { annotation.quadrilateralPoints = points.map(NSValue.init(point:)) }
                 }

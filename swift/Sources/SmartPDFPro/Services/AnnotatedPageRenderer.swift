@@ -7,13 +7,14 @@ import PDFKit
 /// 页面一旦包含批注（含 Square/Text/Highlight/Ink、Skim 导入与 PDFKit 编辑结果），改由 PDFKit
 /// 在主线程把页面与批注外观一起栅格化并缓存为合成图。缓存键包含文档修订号，编辑/撤销/重做后
 /// 自动失效；NSCache 按条数与字节成本淘汰，不改动后台正文层 LRU 的预算语义。
-@MainActor
 final class AnnotatedPageRenderer {
     static let shared = AnnotatedPageRenderer()
 
     private let cache = NSCache<NSString, NSImage>()
+    private let lock = NSLock()
+    private var documentKeys: [String: UUID] = [:]
 
-    private init() {
+    init() {
         cache.countLimit = 8
         cache.totalCostLimit = 96 * 1024 * 1024
     }
@@ -23,6 +24,7 @@ final class AnnotatedPageRenderer {
     }
 
     /// 把 PDFPage（含其批注外观）绘制到指定物理像素尺寸的 RGBA 位图，并按当前文档修订缓存。
+    @MainActor
     func image(documentID: UUID, revision: Int, pageIndex: Int, page: PDFPage, pixelSize: CGSize) -> NSImage? {
         let width = max(1, Int(pixelSize.width.rounded(.up)))
         let height = max(1, Int(pixelSize.height.rounded(.up)))
@@ -47,12 +49,27 @@ final class AnnotatedPageRenderer {
         page.draw(with: .cropBox, to: context)
         guard let cgImage = context.makeImage() else { return nil }
         let image = NSImage(cgImage: cgImage, size: NSSize(width: width, height: height))
+        lock.lock()
+        documentKeys[key] = documentID
         cache.setObject(image, forKey: key as NSString, cost: width * height * 4)
+        lock.unlock()
         return image
     }
 
+    func removeAll(documentID: UUID) {
+        lock.lock()
+        for key in documentKeys where key.value == documentID {
+            documentKeys.removeValue(forKey: key.key)
+            cache.removeObject(forKey: key.key as NSString)
+        }
+        lock.unlock()
+    }
+
     func removeAll() {
+        lock.lock()
+        documentKeys.removeAll()
         cache.removeAllObjects()
+        lock.unlock()
     }
 }
 

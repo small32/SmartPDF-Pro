@@ -584,4 +584,46 @@ struct WindowSmokeTests {
         #expect(relaunched.sidebarWidth == 260)
         #expect(abs(reopened.sidebarWidth - 260) <= 0.5)
     }
+
+    @Test func thumbnailListResetsScrollWhenSwitchingDocuments() async throws {
+        _ = NSApplication.shared
+        let longData = try Self.makeThumbnailTestPDF(pageCount: 30)
+        let shortData = try Self.makeThumbnailTestPDF(pageCount: 10)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("thumb-switch-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let longURL = directory.appendingPathComponent("long.pdf")
+        let shortURL = directory.appendingPathComponent("short.pdf")
+        try longData.write(to: longURL)
+        try shortData.write(to: shortURL)
+        let longTab = DocumentService.shared.makeTab(for: longURL, preferences: isolated.preferences)
+        let shortTab = DocumentService.shared.makeTab(for: shortURL, preferences: isolated.preferences)
+        let store = DocumentStore()
+        store.tabs = [longTab, shortTab]
+        store.activeTabID = longTab.id
+        let host = NSHostingView(rootView: ContentView(preferences: isolated.preferences).environmentObject(store))
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 1200, height: 760),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.order(.below, relativeTo: 0)
+        defer { window.close() }
+        try await waitFor { window.isVisible && descendant(ThumbnailScrollView.self, in: host) != nil }
+        let scroll = try #require(descendant(ThumbnailScrollView.self, in: host))
+        scroll.layoutSubtreeIfNeeded()
+        let longList = try #require(scroll.documentView as? ThumbnailListView)
+        scroll.contentView.scroll(to: CGPoint(x: 0, y: 2000))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        try await waitFor { longList.visibleTiles().contains { $0.index >= 10 } }
+        store.activeTabID = shortTab.id
+        try await waitFor {
+            guard let current = descendant(ThumbnailScrollView.self, in: host),
+                  let list = current.documentView as? ThumbnailListView,
+                  !list.visibleTiles().isEmpty else { return false }
+            return current.contentView.bounds.origin.y <= 0.5
+        }
+        let switched = try #require(descendant(ThumbnailScrollView.self, in: host))
+        let tiles = (switched.documentView as? ThumbnailListView)?.visibleTiles() ?? []
+        #expect(tiles.first?.index == 0)
+    }
 }

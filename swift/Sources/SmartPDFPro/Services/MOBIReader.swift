@@ -56,7 +56,7 @@ enum MOBIReader {
                 out.append(c)
             } else if c <= 8 {
                 let run = Int(c)
-                let available = min(run, input.count - i)
+                let available = min(run, input.count - i, maxOutput - out.count)
                 out.append(contentsOf: input[i..<i + available])
                 i += available
                 if available < run { truncated = true; break }
@@ -73,6 +73,7 @@ enum MOBIReader {
                     out.append(out[out.count - distance])
                 }
             } else {
+                guard out.count + 2 <= maxOutput else { truncated = true; break }
                 out.append(0x20)
                 out.append(c ^ 0x80)
             }

@@ -101,10 +101,26 @@ enum SkimImporter {
             // Skim 存的是 PDF 原始用户坐标（未旋转的 cropBox 空间）；PDFKit 的批注 bounds
             // 同样使用原始坐标并自动随页旋转渲染，因此两者直接比较，不能用显示尺寸校验。
             let rawSize = PageGeometry.finiteSize(bounds.size)
-            guard item.bounds.width.isFinite, item.bounds.height.isFinite,
-                  item.bounds.origin.x.isFinite, item.bounds.origin.y.isFinite,
-                  item.bounds.width > 0, item.bounds.height > 0 else {
+            guard AnnotationWriter.isValidRect(item.bounds) else {
                 throw SkimImportError.invalidGeometry("第 \(item.pageIndex + 1) 页边界非法")
+            }
+            for quad in item.quads {
+                guard quad.count == 4, quad.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else {
+                    throw SkimImportError.invalidGeometry("第 \(item.pageIndex + 1) 页四边形无效")
+                }
+            }
+            for stroke in item.strokes {
+                guard AnnotationWriter.isValidPoints(stroke) else {
+                    throw SkimImportError.invalidGeometry("第 \(item.pageIndex + 1) 页笔画无效")
+                }
+            }
+            if item.type == .ink || item.type == .highlight || item.type == .underline || item.type == .strike {
+                let hasGeometry = item.type == .ink
+                    ? item.strokes.contains(where: AnnotationWriter.isValidPoints)
+                    : item.quads.contains { $0.count == 4 && $0.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) }
+                guard hasGeometry else {
+                    throw SkimImportError.invalidGeometry("第 \(item.pageIndex + 1) 页缺少有效几何")
+                }
             }
             let tolerance = max(2.0, rawSize.width * 0.02)
             if item.bounds.minX < bounds.minX - tolerance || item.bounds.minY < bounds.minY - tolerance
@@ -268,7 +284,8 @@ enum SkimImporter {
 
             guard let page = integer(field(note, "pageIndex")), page >= 0,
                   let boundsString = string(field(note, "bounds")),
-                  let bounds = parseBounds(boundsString) else { return nil }
+                  let bounds = parseBounds(boundsString),
+                  AnnotationWriter.isValidRect(bounds) else { return nil }
 
             let attributed = parseRichText(field(note, "text"))
                 ?? parseRichText(field(note, "RTFData"))
@@ -386,6 +403,7 @@ enum SkimImporter {
         }
 
         private func color(from numbers: [Double]) -> NSColor? {
+            guard numbers.allSatisfy(\.isFinite) else { return nil }
             // 与 Rust 参考一致：1 分量为灰度，2 分量为灰度+透明度，3/4 分量为 RGB(A)。
             if numbers.count == 1 || numbers.count == 2 {
                 let gray = min(max(numbers[0], 0), 1)

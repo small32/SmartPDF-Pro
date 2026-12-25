@@ -124,7 +124,10 @@ struct UpdateView: View {
         .interactiveDismissDisabled(service.isInstalling)
         .alert("下载没有独立签名的更新包？", isPresented: Binding(get: { confirmation.pending != nil }, set: { if !$0 { confirmation.pending = nil } }), presenting: confirmation.pending) { update in
             Button("取消", role: .cancel) {}
-            Button("继续下载") { service.downloadAndVerify(update, confirmChecksumOnly: true) }
+            Button("继续下载") {
+                confirmation.pending = nil
+                service.downloadAndVerify(update, confirmChecksumOnly: true)
+            }
         } message: { update in
             Text("\(update.archive.name) 将与 GitHub 发布记录和校验文件核对 SHA-256。校验和可以检查文件完整性，但不能独立证明发布者身份。仅在信任该发布来源时继续。")
         }

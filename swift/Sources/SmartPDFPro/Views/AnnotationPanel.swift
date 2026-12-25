@@ -13,10 +13,10 @@ struct AnnotationPanel: View {
         let body: String
     }
 
-    private var rows: [Row] {
+    var rows: [Row] {
         var result: [Row] = []
         for index in 0..<tab.pageCount {
-            for annotation in tab.annotations(on: index) {
+            for annotation in tab.annotations(on: index) where annotation.type != "Popup" {
                 let text = annotation.contents ?? ""
                 result.append(Row(
                     id: ObjectIdentifier(annotation),

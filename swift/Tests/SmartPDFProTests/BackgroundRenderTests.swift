@@ -600,4 +600,119 @@ struct BackgroundRenderTests {
         #expect(published <= 16)
         print("[BackgroundRenderTests] 500 页入队耗时 \(String(format: "%.3f", enqueueElapsed))s，后台渲染总耗时 \(String(format: "%.3f", renderElapsed))s，缓存保留 \(published) 条")
     }
+
+    @Test func targetSizesRespectPerPageBudgetForOversizedPages() {
+        for bounds in [CGSize(width: 14_400, height: 14_400), CGSize(width: 100_000, height: 100_000)] {
+            let thumbnail = BackgroundPageRenderer.thumbnailTargetSize(
+                pageBounds: bounds, rotation: 0, displaySize: CGSize(width: 110, height: 150)
+            )
+            #expect(Int(thumbnail.width) * Int(thumbnail.height) <= RenderLayer.thumbnail.perPagePixelLimit)
+            #expect(max(thumbnail.width, thumbnail.height) <= 2048)
+            let content = BackgroundPageRenderer.contentTargetSize(
+                pageBounds: bounds, rotation: 0, maxPixelSize: CGSize(width: 4096, height: 4096)
+            )
+            #expect(Int(content.width) * Int(content.height) <= RenderLayer.document.perPagePixelLimit)
+            #expect(max(content.width, content.height) <= 8192)
+        }
+    }
+
+    @Test func annotatedPixelSizeIsBoundedByDocumentBudget() {
+        let huge = PDFReaderRequestPlanner.annotatedPixelSize(
+            pageBounds: CGSize(width: 100_000, height: 100_000), rotation: 0,
+            displayPixelSize: CGSize(width: 200_000, height: 200_000)
+        )
+        #expect(Int(huge.width) * Int(huge.height) <= RenderLayer.document.perPagePixelLimit)
+        #expect(max(huge.width, huge.height) <= 8192)
+        let normal = PDFReaderRequestPlanner.annotatedPixelSize(
+            pageBounds: CGSize(width: 612, height: 792), rotation: 0,
+            displayPixelSize: CGSize(width: 1504, height: 1946)
+        )
+        #expect(abs(normal.width - 1504) <= 2 && abs(normal.height - 1946) <= 2)
+    }
+
+    @MainActor @Test func clearInvalidatesInFlightGenerationZeroJobs() throws {
+        let data = try makeTestPDF(pageCount: 1)
+        let documentID = UUID()
+        let store = BackgroundPageStore(layer: .thumbnail)
+        store.publishOnMain = false
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let bounds = CGSize(width: 200, height: 100)
+        let size = CGSize(width: 110, height: 150)
+        let key = BackgroundPageStore.cacheKey(
+            layer: .thumbnail, documentID: documentID, pageIndex: 0,
+            pageBounds: bounds, rotation: 0, size: size
+        )
+        defer {
+            BackgroundRenderingCoordinator.shared.renderOverride = nil
+            RenderCache.shared.removeAll(documentID: documentID)
+        }
+        Self.sharedRenderOverrideLock.lock()
+        defer { Self.sharedRenderOverrideLock.unlock() }
+        BackgroundRenderingCoordinator.shared.renderOverride = { targetDocument, job in
+            guard targetDocument == documentID else {
+                return try? BackgroundPageRenderer.renderPage(
+                    data: job.data, pageIndex: job.pageIndex, targetPixelSize: job.targetPixelSize
+                )
+            }
+            started.signal()
+            release.wait()
+            return RenderedImage(image: NSImage(size: NSSize(width: 8, height: 8)), pixelWidth: 8, pixelHeight: 8)
+        }
+
+        store.request(documentID: documentID, data: data, pageIndex: 0, pageBounds: bounds, rotation: 0, size: size)
+        #expect(started.wait(timeout: .now() + 5) == .success)
+        store.clear()
+        release.signal()
+        BackgroundRenderingCoordinator.shared.flush()
+        #expect(RenderCache.shared.image(layer: .thumbnail, key: key) == nil)
+    }
+
+    private func makeURLLinkPDF(url: String) throws -> (PDFDocument, Data) {
+        let data = NSMutableData()
+        let consumer = try #require(CGDataConsumer(data: data))
+        var box = CGRect(x: 0, y: 0, width: 400, height: 300)
+        let pdf = try #require(CGContext(consumer: consumer, mediaBox: &box, nil))
+        pdf.beginPDFPage(nil)
+        pdf.endPDFPage()
+        pdf.closePDF()
+        let document = try #require(PDFDocument(data: data as Data))
+        let link = PDFAnnotation(
+            bounds: NSRect(x: 50, y: 50, width: 80, height: 40), forType: .link, withProperties: nil
+        )
+        link.action = PDFActionURL(url: try #require(URL(string: url)))
+        document.page(at: 0)?.addAnnotation(link)
+        return (document, try #require(document.dataRepresentation()))
+    }
+
+    @MainActor @Test func externalLinkPolicyRejectsUnsafeSchemes() throws {
+        for value in ["https://example.com/a", "http://example.com", "mailto:user@example.com"] {
+            #expect(PDFReaderLinkOverlay.isAllowedExternalURL(try #require(URL(string: value))), "\(value)")
+        }
+        for value in ["file:///etc/passwd", "javascript:alert(1)", "ftp://example.com/a", "custom://payload", "https://", "mailto:"] {
+            #expect(!PDFReaderLinkOverlay.isAllowedExternalURL(try #require(URL(string: value))), "\(value)")
+        }
+
+        let (document, data) = try makeURLLinkPDF(url: "file:///etc/passwd")
+        let tab = DocumentTab(url: URL(fileURLWithPath: "/tmp/unsafe-link.pdf"), kind: .pdf, pdfDocument: document, sourceData: data)
+        tab.viewMode = .single
+        tab.zoomMode = .actualSize
+        let view = BackgroundPDFReaderNSView(frame: CGRect(x: 0, y: 0, width: 800, height: 1000))
+        let coordinator = BackgroundPDFReaderView.Coordinator(tab: tab)
+        coordinator.attach(to: view)
+        defer { coordinator.detach() }
+        view.layoutSubtreeIfNeeded()
+        coordinator.viewDidResize()
+        let page = try #require(tab.page(at: 0))
+        let frame = PDFReaderLayoutEngine.makeLayout(
+            pages: [(page.bounds(for: .cropBox).size, 0)], viewMode: .single, zoomMode: .actualSize,
+            customScale: 1, currentPage: 0, viewport: CGSize(width: 800, height: 1000)
+        ).frames[0]
+        let rect = PDFReaderLinkOverlay.displayRect(
+            for: NSRect(x: 50, y: 50, width: 80, height: 40), page: page, frame: frame
+        )
+        let center = NSPoint(x: rect.midX, y: rect.midY)
+        #expect(PDFReaderLinkOverlay.link(at: center, page: page, frame: frame) == nil)
+        #expect(!coordinator.handleLinkClick(at: center))
+    }
 }

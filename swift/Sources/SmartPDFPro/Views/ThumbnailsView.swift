@@ -53,6 +53,7 @@ struct ThumbnailsView: NSViewRepresentable {
         private var thumbObserver: AnyCancellable?
         private var pendingLayout = false
         private var lastCount = -1
+        private var lastTabID: UUID?
 
         init(tab: DocumentTab, thumbnails: ThumbnailStore) {
             self.tab = tab
@@ -100,6 +101,11 @@ struct ThumbnailsView: NSViewRepresentable {
         @objc private func applyLayout() {
             pendingLayout = false
             guard let documentView, let scrollView else { return }
+            if lastTabID != tab.id {
+                lastTabID = tab.id
+                scrollView.contentView.scroll(to: .zero)
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+            }
             let viewport = scrollView.contentView.bounds
             let count = max(0, tab.pageCount)
             let height = ThumbnailListView.contentHeight(forCount: count, width: max(1, viewport.width), imageLimit: documentView.maximumWidth)

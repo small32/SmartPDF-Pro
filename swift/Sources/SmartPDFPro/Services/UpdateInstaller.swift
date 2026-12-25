@@ -122,12 +122,14 @@ enum ZipInspector {
         let signature = endOfCentralDirectorySignature
         let base = data.startIndex
         guard data.count >= 22 else { return nil }
-        // 注释最长 65535 字节，从尾部有限扫描。
+        // 注释最长 65535 字节，从尾部有限扫描；签名也可能出现在注释正文中，须核对注释长度。
         let lowestStart = max(base, base + data.count - 22 - 65_535)
         var index = base + data.count - 22
         while index >= lowestStart {
             if (0..<4).allSatisfy({ data[index + $0] == signature[$0] }) {
-                return index - base
+                let offset = index - base
+                let commentLength = Int(data[base + offset + 20]) | Int(data[base + offset + 21]) << 8
+                if commentLength == data.count - offset - 22 { return offset }
             }
             index -= 1
         }
@@ -186,11 +188,10 @@ enum UpdateInstaller {
             )
         }
         let identityURL = appURL.appendingPathComponent("Contents/Info.plist")
-        if let plist = readPlist(at: identityURL) {
-            guard plist["CFBundleIdentifier"] as? String == bundleIdentifier,
-                  plist["CFBundleExecutable"] as? String == executableName else {
-                throw UpdateInstallError.cannotLocateTarget("当前应用身份无效，无法原地更新。")
-            }
+        guard let plist = readPlist(at: identityURL),
+              plist["CFBundleIdentifier"] as? String == bundleIdentifier,
+              plist["CFBundleExecutable"] as? String == executableName else {
+            throw UpdateInstallError.cannotLocateTarget("当前应用身份无效，无法原地更新。")
         }
         return appURL.standardizedFileURL
     }
@@ -204,8 +205,10 @@ enum UpdateInstaller {
         var totalUncompressed: Int64 = 0
         for entry in entries {
             let name = entry.trimmedName
-            // 目录条目（ditto/zip 均可能写入）只按名称做结构校验，不计入解压体积。
-            if name.hasPrefix("__MACOSX/") || name.isEmpty || name == appBundleName { continue }
+            let rawName = entry.name
+            guard !name.isEmpty, !rawName.hasPrefix("/") else {
+                throw UpdateInstallError.invalidArchive("安装包路径无效：\(rawName)")
+            }
             guard entry.method == 0 || entry.method == 8 else {
                 throw UpdateInstallError.invalidArchive("安装包包含不支持的压缩方式：\(name)")
             }
@@ -217,12 +220,26 @@ enum UpdateInstaller {
                   !components.contains(where: { $0 == "." || $0 == ".." }) else {
                 throw UpdateInstallError.invalidArchive("安装包路径无效：\(name)")
             }
-            guard components.first == Substring(appBundleName) else {
-                throw UpdateInstallError.invalidArchive("安装包包含应用目录外的文件：\(name)")
+            // ditto 生成的 __MACOSX 元数据同样由 unzip 解压，必须受相同路径与体积约束。
+            let isMetadata = rawName.hasPrefix("__MACOSX/") || name == "__MACOSX"
+            if isMetadata {
+                guard components.first == Substring("__MACOSX") else {
+                    throw UpdateInstallError.invalidArchive("安装包包含应用目录外的文件：\(name)")
+                }
+            } else {
+                guard components.first == Substring(appBundleName) else {
+                    throw UpdateInstallError.invalidArchive("安装包包含应用目录外的文件：\(name)")
+                }
+                guard components.count == 1 || components[1] == "Contents" else {
+                    throw UpdateInstallError.invalidArchive("应用目录结构无效：\(name)")
+                }
+                if components.count == 1 {
+                    guard entry.isDirectory else {
+                        throw UpdateInstallError.invalidArchive("应用目录结构无效：\(name)")
+                    }
+                }
             }
-            guard components.count == 1 || components[1] == "Contents" else {
-                throw UpdateInstallError.invalidArchive("应用目录结构无效：\(name)")
-            }
+            // 目录条目（ditto/zip 均可能写入）只按名称做结构校验，不计入解压体积。
             if !entry.isDirectory {
                 totalUncompressed += entry.uncompressedSize
                 guard totalUncompressed <= maxUncompressedBytes else {
@@ -314,16 +331,16 @@ enum UpdateInstaller {
         }
         guard expectedArchitecture == "arm64" else { throw UpdateInstallError.architectureMismatch }
         let expectedCPU: UInt32 = 0x0100_000C
-        let first = data.withUnsafeBytes { $0.load(fromByteOffset: 0, as: UInt32.self).bigEndian }
+        let first = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self).bigEndian }
         if first == 0xCAFE_BABE || first == 0xCAFE_BABF {
             let is64 = first == 0xCAFE_BABF
             let entrySize = is64 ? 32 : 20
-            let count = data.withUnsafeBytes { $0.load(fromByteOffset: 4, as: UInt32.self).bigEndian }
+            let count = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self).bigEndian }
             guard count > 0, count <= 32,
                   Int(count) * entrySize + 8 <= data.count else { throw UpdateInstallError.architectureMismatch }
             for index in 0..<Int(count) {
                 let offset = 8 + index * entrySize
-                let cpu = data.withUnsafeBytes { $0.load(fromByteOffset: offset, as: UInt32.self).bigEndian }
+                let cpu = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self).bigEndian }
                 if cpu == expectedCPU { return }
             }
             throw UpdateInstallError.architectureMismatch
@@ -388,6 +405,9 @@ enum UpdateInstaller {
     }
 
     static func launchAndConfirm(appURL: URL, version: String, timeout: TimeInterval = launchConfirmationTimeout) throws {
+        guard LaunchConfirmation.isValidVersion(version) else {
+            throw UpdateInstallError.identityMismatch("更新版本号无效")
+        }
         let executable = appURL.appendingPathComponent("Contents/MacOS/\(executableName)")
         guard FileManager.default.fileExists(atPath: executable.path) else {
             throw UpdateInstallError.rolledBack("新版启动失败：缺少可执行文件")
@@ -403,28 +423,54 @@ enum UpdateInstaller {
         do {
             try process.run()
         } catch {
+            pipe.fileHandleForReading.closeFile()
+            pipe.fileHandleForWriting.closeFile()
             throw UpdateInstallError.rolledBack("新版无法启动：\(error.localizedDescription)")
         }
+        // 子进程已继承写端；关闭父进程写端，使后续排空线程能在子进程退出时收到 EOF。
+        pipe.fileHandleForWriting.closeFile()
+        let readHandle = pipe.fileHandleForReading
         let expected = Data("SmartPDF-ready-\(version)\n".utf8)
-        let confirmed = readConfirmation(from: pipe.fileHandleForReading, expected: expected, timeout: timeout)
+        let confirmed = readConfirmation(from: readHandle, expected: expected, timeout: timeout)
         guard confirmed else {
+            readHandle.closeFile()
             if process.isRunning { kill(process.processIdentifier, SIGKILL) }
             process.waitUntilExit()
             throw UpdateInstallError.rolledBack("新版未能在 \(Int(timeout)) 秒内完成启动")
         }
+        // 确认后继续排空 stdout：直接关闭读端会让新版后续写日志时收到 SIGPIPE，不排空则会阻塞。
+        DispatchQueue.global(qos: .utility).async {
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while read(readHandle.fileDescriptor, &buffer, buffer.count) > 0 {}
+            readHandle.closeFile()
+        }
         guard process.isRunning else {
+            process.waitUntilExit()
             throw UpdateInstallError.rolledBack("新版启动后立即退出")
         }
     }
 
-    /// 在超时窗口内等待子进程 stdout 写入期望的确认行。
+    /// 在超时窗口内等待子进程 stdout 出现期望的确认行，允许此前有其他正常日志输出。
     /// 直接对管道文件描述符 poll + read，避免 readabilityHandler 依赖运行循环/队列调度。
     static func readConfirmation(from handle: FileHandle, expected: Data, timeout: TimeInterval) -> Bool {
         let fd = handle.fileDescriptor
         let deadline = Date().addingTimeInterval(max(timeout, 0))
         var buffer = [UInt8](repeating: 0, count: 4096)
         var received = Data()
-        while received.count < expected.count {
+        let maxBytes = max(expected.count * 4, 16_384)
+        let readyPrefix = Data("SmartPDF-ready-".utf8)
+        let expectedLine = expected.dropLast(expected.last == 0x0A ? 1 : 0)
+        func outcome(in data: Data) -> Bool? {
+            var start = data.startIndex
+            while let newline = data[start...].firstIndex(of: 0x0A) {
+                let line = data[start..<newline]
+                if line == expectedLine { return true }
+                if line.starts(with: readyPrefix) { return false }
+                start = data.index(after: newline)
+            }
+            return nil
+        }
+        while received.count < maxBytes {
             let remaining = deadline.timeIntervalSinceNow
             if remaining <= 0 { return false }
             var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
@@ -437,13 +483,14 @@ enum UpdateInstaller {
             let count = read(fd, &buffer, buffer.count)
             if count > 0 {
                 received.append(buffer, count: count)
+                if let outcome = outcome(in: received) { return outcome }
                 continue
             }
             if count == 0 { break }
             if errno == EINTR { continue }
             return false
         }
-        return received == expected
+        return false
     }
 
     /// 交换 → 启动确认；启动失败换回旧版；换回也失败时保留备份并报告路径。
@@ -456,6 +503,7 @@ enum UpdateInstaller {
         do {
             try swap(stagedApp, target)
         } catch {
+            if case UpdateInstallError.rollbackFailed = error { throw error }
             throw UpdateInstallError.installFailed(error.localizedDescription)
         }
         do {
@@ -507,7 +555,8 @@ enum UpdateInstaller {
     }
 
     static func writeTransactionLog(
-        in staging: URL, target: URL, version: String, state: String = "pending"
+        in staging: URL, target: URL, version: String, state: String = "pending",
+        processID: Int32 = getpid()
     ) throws {
         let record = UpdateTransactionRecord(
             version: version,
@@ -515,7 +564,7 @@ enum UpdateInstaller {
             stagedAppRelativePath: appBundleName,
             state: state,
             createdAt: Date(),
-            pid: getpid()
+            pid: processID
         )
         let data = try JSONEncoder().encode(record)
         try data.write(to: transactionLogURL(in: staging), options: .atomic)
@@ -552,9 +601,17 @@ enum UpdateInstaller {
             guard let record = readTransactionLog(in: staging),
                   record.targetPath == currentAppURL.standardizedFileURL.path else { continue }
             if record.version == currentVersion {
-                try? FileManager.default.removeItem(at: staging)
-                AppLogger.record("安装事务 \(record.version) 已由首帧确认，清理暂存目录 \(staging.lastPathComponent)")
-                outcomes.append(.completed)
+                // 原安装器仍存活时，备份还要供其检查新版是否在确认后立即退出或执行回滚；
+                // 由安装器成功后自行清理。安装器异常消失时，这里或下次启动再回收。
+                if record.pid != getpid(), Self.isProcessAlive(record.pid) { continue }
+                do {
+                    try FileManager.default.removeItem(at: staging)
+                    AppLogger.record("安装事务 \(record.version) 已由首帧确认，清理暂存目录 \(staging.lastPathComponent)")
+                    outcomes.append(.completed)
+                } catch {
+                    AppLogger.record("已确认的安装事务暂存目录清理失败，将在下次启动重试：\(error.localizedDescription)")
+                    outcomes.append(.keptForManualRecovery)
+                }
             } else {
                 AppLogger.record("发现未确认的安装事务 \(record.version)（当前 \(currentVersion)），保留备份 \(staging.path)")
                 outcomes.append(.keptForManualRecovery)
@@ -582,6 +639,12 @@ enum UpdateInstaller {
             currentAppURL: currentAppURL,
             currentVersion: version
         )
+    }
+
+    static func isProcessAlive(_ pid: Int32) -> Bool {
+        guard pid > 0 else { return false }
+        if kill(pid, 0) == 0 { return true }
+        return errno == EPERM
     }
 
     static func createStagingDirectory(in parent: URL) throws -> URL {
@@ -650,7 +713,15 @@ enum UpdateInstaller {
             AppLogger.record("解压与校验通过，开始原子替换")
             try transaction(stagedApp: stagedApp, target: target, swap: { from, to in
                 try swapApplications(from, to)
-                try? writeTransactionLog(in: staging, target: target, version: expectedVersion, state: "swapped")
+                do {
+                    try writeTransactionLog(in: staging, target: target, version: expectedVersion, state: "swapped")
+                } catch {
+                    // 已交换但日志未落盘：立即换回，避免把未记录状态的新版留在目标位置。
+                    do { try swapApplications(from, to) } catch {
+                        throw UpdateInstallError.rollbackFailed("事务日志写入失败且无法回滚：\(error.localizedDescription)", backupPath: from.path)
+                    }
+                    throw error
+                }
             }, launch: {
                 if let override = launchConfirmationOverride {
                     try override(target, expectedVersion)
@@ -658,7 +729,11 @@ enum UpdateInstaller {
                     try launchAndConfirm(appURL: target, version: expectedVersion)
                 }
             })
-            try? FileManager.default.removeItem(at: staging)
+            do {
+                try FileManager.default.removeItem(at: staging)
+            } catch {
+                AppLogger.record("安装 \(expectedVersion) 已确认，旧版备份暂存目录清理失败：\(error.localizedDescription)")
+            }
             AppLogger.record("安装 \(expectedVersion) 成功，新版启动已确认")
         } catch {
             if case UpdateInstallError.rollbackFailed = error {

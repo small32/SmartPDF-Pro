@@ -256,8 +256,10 @@ final class RawPDFSource {
 
     private func parseXRefStream(dict: [String: RawPDFValue], decoded: Data) throws {
         let bytes = [UInt8](decoded)
-        guard let widthsArray = try resolvedArray(dict["W"])?.compactMap({ $0.integerValue }),
-              widthsArray.count == 3 else { throw RawPDFError.malformed("交叉引用流缺少 /W") }
+        // 同样不能用 compactMap：丢弃非整数会改变 /W 宽度个数，让非法值凑成 3 个通过校验。
+        let widthValues = try resolvedArray(dict["W"]) ?? []
+        let widthsArray = widthValues.compactMap({ $0.integerValue })
+        guard widthValues.count == 3, widthsArray.count == 3 else { throw RawPDFError.malformed("交叉引用流缺少 /W") }
         // 单字段宽度上限 7：8 字节移位在 Int 内溢出会崩溃，且合法交叉引用流远小于此。
         guard widthsArray.allSatisfy({ (0...7).contains($0) }) else {
             throw RawPDFError.malformed("交叉引用流 /W 宽度越界")
@@ -268,8 +270,16 @@ final class RawPDFSource {
         let size = dict["Size"]?.integerValue ?? 0
         guard size >= 0, size < Self.maxObjectNumber else { throw RawPDFError.malformed("交叉引用流 /Size 越界") }
         let indexPairs: [Int]
-        if let indexArray = dict["Index"]?.arrayValue {
-            indexPairs = indexArray.compactMap(\.integerValue)
+        if let indexValue = dict["Index"] {
+            // /Index 存在但非数组时不能退回默认 [0 /Size]，否则会错位解析交叉引用行。
+            // 解析交叉引用表时对象索引尚未建立，不能解引用间接 /Index；按非数组拒绝。
+            guard let indexArray = indexValue.arrayValue else {
+                throw RawPDFError.malformed("交叉引用流 /Index 非数组")
+            }
+            // 不能用 compactMap：丢弃非整数元素会把奇数长度变成偶数长度，绕过下方的成对校验。
+            let numbers = indexArray.compactMap(\.integerValue)
+            guard numbers.count == indexArray.count else { throw RawPDFError.malformed("交叉引用流 /Index 含非整数") }
+            indexPairs = numbers
         } else {
             indexPairs = [0, size]
         }
@@ -407,7 +417,11 @@ final class RawPDFSource {
     private func decodeStream(dict: [String: RawPDFValue], raw: Data) throws -> Data? {
         let filterNames: [String]
         if let name = dict["Filter"]?.nameValue { filterNames = [name] }
-        else if let array = dict["Filter"]?.arrayValue { filterNames = array.compactMap(\.nameValue) }
+        else if let array = dict["Filter"]?.arrayValue {
+            let names = array.compactMap(\.nameValue)
+            guard names.count == array.count else { throw RawPDFError.unsupported("流过滤器数组含非名称项") }
+            filterNames = names
+        }
         else { return raw }
         guard !filterNames.isEmpty else { return raw }
         var result = raw
@@ -883,7 +897,13 @@ final class RawPDFAssembler {
         var effectiveInherited = inherited
         if dict["Type"]?.nameValue == "Pages" || dict["Kids"] != nil {
             for key in inheritedKeys { if let value = dict[key] { effectiveInherited[key] = value } }
-            guard let kids = dict["Kids"]?.arrayValue else { throw RawPDFError.malformed("Pages 缺少 /Kids") }
+            var kidsValue = dict["Kids"]
+            var seenKids = Set<Int>()
+            while case .reference(let id)? = kidsValue {
+                guard seenKids.insert(id).inserted else { throw RawPDFError.malformed("页树 /Kids 引用循环") }
+                kidsValue = try source.object(id)
+            }
+            guard let kids = kidsValue?.arrayValue else { throw RawPDFError.malformed("Pages 缺少 /Kids") }
             for kid in kids {
                 guard let ref = kid.referenceValue else { throw RawPDFError.malformed("Kids 含非引用项") }
                 try walkPages(source, node: ref, inherited: effectiveInherited, result: &result, seen: &seen, depth: depth + 1)

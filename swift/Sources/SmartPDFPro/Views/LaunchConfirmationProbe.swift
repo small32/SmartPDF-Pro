@@ -29,6 +29,7 @@ struct LaunchConfirmationProbe: NSViewRepresentable {
 final class FirstFrameProbeView: NSView {
     var onFirstFrame: (() -> Void)?
     private var signaled = false
+    private var frameGeneration: UInt64 = 0
     private var occlusionObserver: NSObjectProtocol?
 
     override var isOpaque: Bool { false }
@@ -37,6 +38,8 @@ final class FirstFrameProbeView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         stopObserving()
+        signaled = false
+        frameGeneration += 1
         guard let window else { return }
         occlusionObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
@@ -56,10 +59,12 @@ final class FirstFrameProbeView: NSView {
         guard !signaled, let window, window.isVisible,
               window.occlusionState.contains(.visible) else { return }
         signaled = true
+        frameGeneration += 1
+        let generation = frameGeneration
         // 下一轮主运行循环：此时本轮 Core Animation 事务已提交，首帧已呈现到窗口。
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            guard let window = self.window, window.isVisible,
+        DispatchQueue.main.async { [weak self, weak window] in
+            guard let self, self.frameGeneration == generation else { return }
+            guard let window, self.window === window, window.isVisible,
                   window.occlusionState.contains(.visible) else {
                 self.signaled = false
                 return

@@ -542,6 +542,14 @@ struct MOBIReaderTests {
         let (bytes, truncated) = MOBIReader.decompressPalmDoc(input, maxOutput: 100)
         #expect(truncated)
         #expect(bytes.count == 100)
+
+        // 字面量串与空格对指令也必须受 maxOutput 约束，且不能谎报未截断。
+        let (run, runTruncated) = MOBIReader.decompressPalmDoc([0x03, 0x41, 0x42, 0x43], maxOutput: 2)
+        #expect(runTruncated)
+        #expect(run == [0x41, 0x42])
+        let (spaced, spacedTruncated) = MOBIReader.decompressPalmDoc([0xC1, 0xC2], maxOutput: 3)
+        #expect(spacedTruncated)
+        #expect(spaced == [0x20, 0x41])
     }
 
     @Test func trailingEntrySizeDecoder() throws {

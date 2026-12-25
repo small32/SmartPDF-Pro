@@ -44,6 +44,8 @@ final class FB2HTMLCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageH
     let webView: WKWebView
     private let storageKey: String?
     private var loaded = false
+    private var scrollReporterInstalled = false
+    private(set) var scrollRestoreCount = 0
 
     init(storageKey: String?) {
         self.storageKey = storageKey
@@ -67,21 +69,30 @@ final class FB2HTMLCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageH
     func loadIfNeeded(html: String) {
         guard !loaded else { return }
         loaded = true
+        scrollReporterInstalled = false
+        scrollRestoreCount = 0
         webView.loadHTMLString(html, baseURL: nil)
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard let key = storageKey, let fraction = message.body as? Double else { return }
+        guard message.webView === webView,
+              message.frameInfo.isMainFrame,
+              scrollReporterInstalled,
+              let key = storageKey,
+              let fraction = message.body as? Double else { return }
         UserDefaults.standard.set(min(max(fraction, 0), 1), forKey: "SmartPDFPro.FB2Scroll.\(key)")
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView === self.webView, !scrollReporterInstalled else { return }
+        scrollReporterInstalled = true
         webView.evaluateJavaScript("""
         (function(){var t=null;function send(){var h=document.documentElement;var hgt=Math.max(1,h.scrollHeight-(window.innerHeight||0));window.webkit.messageHandlers.fb2Scroll.postMessage((window.scrollY||h.scrollTop||0)/hgt);}window.addEventListener('scroll',function(){if(t)return;t=setTimeout(function(){t=null;send();},300);});})();
         """, completionHandler: nil)
         guard let key = storageKey else { return }
         let saved = UserDefaults.standard.double(forKey: "SmartPDFPro.FB2Scroll.\(key)")
         guard saved > 0.02 else { return }
+        scrollRestoreCount += 1
         webView.evaluateJavaScript("window.scrollTo(0, Math.max(0, (document.documentElement.scrollHeight - (window.innerHeight || 0)) * \(saved)));", completionHandler: nil)
     }
 

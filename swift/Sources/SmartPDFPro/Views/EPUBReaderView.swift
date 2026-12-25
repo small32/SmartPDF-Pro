@@ -242,16 +242,30 @@ enum EPUBOfflineRules {
 }
 
 final class ChapterWebViewCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
-    static let scrollReporter = """
-    (function(){var t=null;function send(){var h=document.documentElement;var hgt=Math.max(1,h.scrollHeight-(window.innerHeight||0));window.webkit.messageHandlers.epubScroll.postMessage((window.scrollY||h.scrollTop||0)/hgt);}window.addEventListener('scroll',function(){if(t)return;t=setTimeout(function(){t=null;send();},300);});})();
-    """
+    static func scrollReporter(generation: UInt64) -> String {
+        """
+        (function(){
+          var token=\(generation);
+          var t=null;
+          function send(){
+            var h=document.documentElement;
+            var hgt=Math.max(1,h.scrollHeight-(window.innerHeight||0));
+            window.webkit.messageHandlers.epubScroll.postMessage({token:token,fraction:(window.scrollY||h.scrollTop||0)/hgt});
+          }
+          window.addEventListener('scroll',function(){if(t)return;t=setTimeout(function(){t=null;send();},300);});
+        })();
+        """
+    }
 
     let webView: WKWebView
     private let book: EPUBBook
     private let storageKey: String?
     private let contentController = WKUserContentController()
     private var currentChapterIndex = -1
-    private var pendingRestoreFraction: Double = 0
+    private(set) var currentNavigation: WKNavigation?
+    private(set) var scrollGeneration: UInt64 = 0
+    private var scrollReporterInstalled = false
+    private(set) var pendingRestoreFraction: Double = 0
     private var pendingChapterIndex: Int?
     private var ruleListInstalled = false
     /// 离线规则编译失败时禁止加载任何章节，避免以无保护 WebView 访问远程资源。
@@ -312,45 +326,83 @@ final class ChapterWebViewCoordinator: NSObject, WKNavigationDelegate, WKScriptM
     private func loadChapter(_ index: Int) {
         guard book.chapters.indices.contains(index), index != currentChapterIndex else { return }
         currentChapterIndex = index
+        scrollGeneration &+= 1
+        scrollReporterInstalled = false
         let chapter = book.chapters[index]
         pendingRestoreFraction = storageKey
             .map { EPUBReadingPosition.savedScrollFraction(key: $0, chapterIndex: index) } ?? 0
         if let key = storageKey {
             EPUBReadingPosition.saveChapterIndex(index, key: key)
         }
-        webView.loadFileURL(chapter.fileURL, allowingReadAccessTo: book.rootURL)
+        currentNavigation = webView.loadFileURL(chapter.fileURL, allowingReadAccessTo: book.rootURL)
     }
 
     /// 仅为测试暴露当前导航状态：是否已挂载离线规则、是否因规则不可用而拒绝加载。
     @MainActor var isOfflineProtected: Bool { ruleListInstalled }
     @MainActor var isProtectionFailed: Bool { protectionFailed }
 
+    private func isCurrentChapterURL(_ url: URL?) -> Bool {
+        guard let url, book.chapters.indices.contains(currentChapterIndex) else { return false }
+        return url.standardizedFileURL.path == book.chapters[currentChapterIndex].fileURL.standardizedFileURL.path
+    }
+
+    @MainActor
+    func recordScroll(fraction: Double, token: UInt64, frameURL: URL?, isMainFrame: Bool) {
+        guard isMainFrame,
+              token == scrollGeneration,
+              scrollReporterInstalled,
+              isCurrentChapterURL(frameURL),
+              let key = storageKey else { return }
+        EPUBReadingPosition.saveScrollFraction(min(max(fraction, 0), 1), key: key, chapterIndex: currentChapterIndex)
+    }
+
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.webView === webView,
+              let body = message.body as? [String: Any],
+              let fraction = body["fraction"] as? Double,
+              let token = (body["token"] as? NSNumber)?.uint64Value else { return }
         Task { @MainActor in
-            guard let key = storageKey,
-                  let fraction = message.body as? Double,
-                  book.chapters.indices.contains(currentChapterIndex) else { return }
-            EPUBReadingPosition.saveScrollFraction(min(max(fraction, 0), 1), key: key, chapterIndex: currentChapterIndex)
+            self.recordScroll(fraction: fraction, token: token,
+                              frameURL: message.frameInfo.request.url,
+                              isMainFrame: message.frameInfo.isMainFrame)
         }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        webView.evaluateJavaScript(Self.scrollReporter, completionHandler: nil)
-        Task { @MainActor in
-            let fraction = pendingRestoreFraction
-            pendingRestoreFraction = 0
-            guard fraction > 0.02 else { return }
-            let script = "window.scrollTo(0, Math.max(0, (document.documentElement.scrollHeight - (window.innerHeight || 0)) * \(fraction)));"
-            webView.evaluateJavaScript(script, completionHandler: nil)
+        // 仅消费由 loadChapter 发起且仍为当前导航的完成回调；
+        // 旧导航或同 URL 的外部导航不得清掉新章节的 pendingRestoreFraction。
+        guard webView === self.webView,
+              let nav = navigation, nav === currentNavigation,
+              isCurrentChapterURL(webView.url) else { return }
+        if !scrollReporterInstalled {
+            scrollReporterInstalled = true
+            webView.evaluateJavaScript(Self.scrollReporter(generation: scrollGeneration), completionHandler: nil)
         }
+        let fraction = pendingRestoreFraction
+        pendingRestoreFraction = 0
+        guard fraction > 0.02 else { return }
+        let script = "window.scrollTo(0, Math.max(0, (document.documentElement.scrollHeight - (window.innerHeight || 0)) * \(fraction)));"
+        webView.evaluateJavaScript(script, completionHandler: nil)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        if navigation === currentNavigation { currentNavigation = nil }
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        if let scheme = navigationAction.request.url?.scheme?.lowercased(), scheme == "file" {
-            decisionHandler(.allow)
-        } else {
+        guard let url = navigationAction.request.url, url.scheme?.lowercased() == "file" else {
             decisionHandler(.cancel)
+            return
         }
+        if navigationAction.sourceFrame.isMainFrame,
+           let target = book.chapters.firstIndex(where: { $0.fileURL.standardizedFileURL.path == url.standardizedFileURL.path }),
+           target != currentChapterIndex {
+            // 章节内链交给 sync 统一处理，避免页面已换章而阅读器状态仍停留在旧章节。
+            decisionHandler(.cancel)
+            Task { @MainActor in self.sync(to: target) }
+            return
+        }
+        decisionHandler(.allow)
     }
 }
 

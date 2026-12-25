@@ -184,6 +184,55 @@ private func bluePNGData() throws -> Data {
     return data as Data
 }
 
+/// 4×4 PNG：左半红、右半绿，用于检验 ImageBrush Viewbox 裁剪。
+private func halfRedHalfGreenPNGData() throws -> Data {
+    let ctx = CGContext(data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 0,
+                        space: CGColorSpaceCreateDeviceRGB(),
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    ctx.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: 2, height: 4))
+    ctx.setFillColor(CGColor(red: 0, green: 1, blue: 0, alpha: 1))
+    ctx.fill(CGRect(x: 2, y: 0, width: 2, height: 4))
+    let image = try #require(ctx.makeImage())
+    let data = NSMutableData()
+    let dest = try #require(CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil))
+    CGImageDestinationAddImage(dest, image, nil)
+    guard CGImageDestinationFinalize(dest) else { throw NSError(domain: "XPSReaderTests", code: 4) }
+    return data as Data
+}
+
+/// 300×300 像素、300 DPI 的红绿各半 PNG：自然尺寸为 96×96 DIP。
+private func highDPIHalfRedHalfGreenPNGData() throws -> Data {
+    let ctx = try #require(CGContext(data: nil, width: 300, height: 300, bitsPerComponent: 8, bytesPerRow: 0,
+                                     space: CGColorSpaceCreateDeviceRGB(),
+                                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    ctx.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: 150, height: 300))
+    ctx.setFillColor(CGColor(red: 0, green: 1, blue: 0, alpha: 1))
+    ctx.fill(CGRect(x: 150, y: 0, width: 150, height: 300))
+    let image = try #require(ctx.makeImage())
+    let data = NSMutableData()
+    let dest = try #require(CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil))
+    CGImageDestinationAddImage(dest, image, [kCGImagePropertyDPIWidth: 300, kCGImagePropertyDPIHeight: 300] as CFDictionary)
+    guard CGImageDestinationFinalize(dest) else { throw NSError(domain: "XPSReaderTests", code: 5) }
+    return data as Data
+}
+
+/// 4×2 纯蓝 PNG，用于检验 UniformToFill 超出 Viewport 的部分被裁掉。
+private func wideBluePNGData() throws -> Data {
+    let ctx = try #require(CGContext(data: nil, width: 4, height: 2, bitsPerComponent: 8, bytesPerRow: 0,
+                                     space: CGColorSpaceCreateDeviceRGB(),
+                                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    ctx.setFillColor(CGColor(red: 0, green: 0, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: 4, height: 2))
+    let image = try #require(ctx.makeImage())
+    let data = NSMutableData()
+    let dest = try #require(CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil))
+    CGImageDestinationAddImage(dest, image, nil)
+    guard CGImageDestinationFinalize(dest) else { throw NSError(domain: "XPSReaderTests", code: 6) }
+    return data as Data
+}
+
 // MARK: - 测试
 
 @Suite("XPSReader")
@@ -534,6 +583,169 @@ struct XPSReaderTests {
             """).utf8)),
         ]
         return Self.makeZipData(files: files)
+    }
+
+    @Test func xpsMiniLanguageImplicitLineAfterMove() throws {
+        let body = """
+          <Canvas>
+            <Path Fill="#FF0000FF" Data="F0 M 10,10 110,10 110,110 10,110 Z"/>
+          </Canvas>
+        """
+        let root = try makePackage(
+            documents: ["Documents/1/FixedDocument.fdoc": documentXML(["/Pages/1/P.wppage"])],
+            extraFiles: ["Pages/1/P.wppage": Data(pageXML(body: body).utf8)])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (pdfData, warnings) = try convert(root)
+        #expect(warnings.isEmpty)
+        let bitmap = try renderBitmap(try #require(PDFDocument(data: pdfData)), page: 0)
+        #expect(bitmap.isBluish(60, 60))
+        #expect(bitmap.isWhiteish(5, 5))
+    }
+
+    @Test func xpsImageBrushHonorsViewbox() throws {
+        let body = """
+          <Canvas>
+            <Path Data="F0 M 10,10 L 110,10 L 110,110 L 10,110 Z">
+              <Path.Fill>
+                <ImageBrush ImageSource="/Resources/Images/half.png" Viewbox="0,0,0.5,1"
+                            Viewport="0,0,1,1" Stretch="Fill"/>
+              </Path.Fill>
+            </Path>
+          </Canvas>
+        """
+        let root = try makePackage(
+            documents: ["Documents/1/FixedDocument.fdoc": documentXML(["/Pages/1/P.wppage"])],
+            extraFiles: [
+                "Pages/1/P.wppage": Data(pageXML(body: body).utf8),
+                "Resources/Images/half.png": try halfRedHalfGreenPNGData(),
+            ])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (pdfData, warnings) = try convert(root)
+        #expect(warnings.isEmpty)
+        let bitmap = try renderBitmap(try #require(PDFDocument(data: pdfData)), page: 0)
+        #expect(bitmap.isReddish(60, 60))
+        #expect(!bitmap.anyPixel(in: 20, 20, 100, 100) { $1 > 150 && $0 < 130 && $2 < 130 })
+    }
+
+    @Test func xpsImageBrushAbsoluteViewboxConvertsDPI() throws {
+        let body = """
+          <Canvas>
+            <Path Data="F0 M 10,10 L 110,10 L 110,110 L 10,110 Z">
+              <Path.Fill>
+                <ImageBrush ImageSource="/Resources/Images/hires.png" Viewbox="0,0,96,96"
+                            ViewboxUnits="Absolute" Viewport="0,0,1,1" Stretch="Fill"/>
+              </Path.Fill>
+            </Path>
+          </Canvas>
+        """
+        let root = try makePackage(
+            documents: ["Documents/1/FixedDocument.fdoc": documentXML(["/Pages/1/P.wppage"])],
+            extraFiles: [
+                "Pages/1/P.wppage": Data(pageXML(body: body).utf8),
+                "Resources/Images/hires.png": try highDPIHalfRedHalfGreenPNGData(),
+            ])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (pdfData, warnings) = try convert(root)
+        #expect(warnings.isEmpty)
+        let bitmap = try renderBitmap(try #require(PDFDocument(data: pdfData)), page: 0)
+        #expect(bitmap.isReddish(45, 60), "300 DPI 图像的 96 DIP Viewbox 应覆盖整张图左半：\(bitmap.colorAt(45, 60))")
+        let right = bitmap.colorAt(85, 60)
+        #expect(right.g > 180 && right.r < 60, "300 DPI 图像的 96 DIP Viewbox 应覆盖右半绿色：\(right)")
+    }
+
+    @Test func xpsImageBrushClipsOverflowingDestinationToViewport() throws {
+        let body = """
+          <Canvas>
+            <Path Data="F0 M 20,20 L 220,20 L 220,120 L 20,120 Z">
+              <Path.Fill>
+                <ImageBrush ImageSource="/Resources/Images/wide.png" Viewport="20,20,100,100"
+                            ViewportUnits="Absolute" Stretch="UniformToFill"/>
+              </Path.Fill>
+            </Path>
+          </Canvas>
+        """
+        let root = try makePackage(
+            documents: ["Documents/1/FixedDocument.fdoc": documentXML(["/Pages/1/P.wppage"])],
+            extraFiles: [
+                "Pages/1/P.wppage": Data(pageXML(body: body).utf8),
+                "Resources/Images/wide.png": try wideBluePNGData(),
+            ])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (pdfData, warnings) = try convert(root)
+        #expect(warnings.isEmpty)
+        let bitmap = try renderBitmap(try #require(PDFDocument(data: pdfData)), page: 0)
+        #expect(bitmap.isBluish(70, 70), "Viewport 内应显示图像：\(bitmap.colorAt(70, 70))")
+        #expect(bitmap.isWhiteish(150, 70), "UniformToFill 超出 Viewport 的绘制不得溢出到路径其余区域：\(bitmap.colorAt(150, 70))")
+    }
+
+    @Test func xpsPathDataStaticResourceGeometry() throws {
+        let body = """
+          <FixedPage.Resources>
+            <ResourceDictionary>
+              <SolidColorBrush x:Key="red" Color="#FFFF0000"/>
+              <PathGeometry x:Key="square" Figures="F0 M 20,20 L 120,20 L 120,120 L 20,120 Z"/>
+            </ResourceDictionary>
+          </FixedPage.Resources>
+          <Canvas>
+            <Path Fill="{StaticResource red}" Data="{StaticResource square}"/>
+          </Canvas>
+        """
+        let root = try makePackage(
+            documents: ["Documents/1/FixedDocument.fdoc": documentXML(["/Pages/1/P.wppage"])],
+            extraFiles: ["Pages/1/P.wppage": Data(pageXML(body: body).utf8)])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (pdfData, warnings) = try convert(root)
+        #expect(warnings.isEmpty)
+        let bitmap = try renderBitmap(try #require(PDFDocument(data: pdfData)), page: 0)
+        #expect(bitmap.isReddish(70, 70))
+        #expect(bitmap.isWhiteish(200, 200))
+    }
+
+    @Test func xpsBleedAndContentBoxDowngradeWarning() throws {
+        let body = """
+          <Canvas><Path Fill="#FFFF0000" Data="F0 M 20,20 L 100,20 L 100,100 L 20,100 Z"/></Canvas>
+        """
+        let page = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <FixedPage xmlns="\(xpsNS)" Width="816" Height="1056" BleedBox="0,0,816,1056" ContentBox="10,10,796,1036">
+        \(body)
+        </FixedPage>
+        """
+        let root = try makePackage(
+            documents: ["Documents/1/FixedDocument.fdoc": documentXML(["/Pages/1/P.wppage"])],
+            extraFiles: ["Pages/1/P.wppage": Data(page.utf8)])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (pdfData, warnings) = try convert(root)
+        #expect(PDFDocument(data: pdfData)?.pageCount == 1)
+        #expect(warnings.contains { $0.hasPrefix("第 1 页：") && $0.contains("BleedBox") })
+        #expect(XPSReader.structuredIssues(from: warnings).contains { $0.pageIndex == 0 })
+    }
+
+    @Test func xpsFidelityReportViaDocumentService() throws {
+        let page = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <FixedPage xmlns="\(xpsNS)" Width="816" Height="1056" BleedBox="0,0,816,1056" ContentBox="10,10,796,1036">
+          <Canvas><Path Fill="#FFFF0000" Data="F0 M 20,20 L 100,20 L 100,100 L 20,100 Z"/></Canvas>
+        </FixedPage>
+        """
+        let zip = Self.makeZipData(files: [
+            ("[Content_Types].xml", Data(contentTypesXML().utf8)),
+            ("_rels/.rels", Data(relationshipsXML([(id: "rseq", type: relStartType,
+                                                    target: "/\(sequencePartPath)")]).utf8)),
+            (sequencePartPath, Data(sequenceXML(["/Documents/1/FixedDocument.fdoc"]).utf8)),
+            ("Documents/1/FixedDocument.fdoc", Data(documentXML(["/Pages/1/P.wppage"]).utf8)),
+            ("Pages/1/P.wppage", Data(page.utf8)),
+        ])
+        let zipURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("XPSReaderFidelity-\(UUID()).xps")
+        try zip.write(to: zipURL)
+        defer { try? FileManager.default.removeItem(at: zipURL) }
+        let tab = DocumentService.shared.makeTab(for: zipURL)
+        defer { tab.cleanupTempDirectory() }
+        #expect(tab.errorMessage == nil && tab.pageCount == 1)
+        #expect(tab.tempDirectory == nil)
+        #expect(tab.fidelityIssues.contains { $0.pageIndex == 0 && $0.message.contains("BleedBox") })
+        #expect(tab.notice?.contains("保真报告") == true)
     }
 
     @Test func xpsZipIntegrationViaDocumentArchive() throws {

@@ -583,6 +583,56 @@ struct UpdateTransportTests {
         }
     }
 
+    @Test func failedAndCancelledDownloadsLeaveNoTemporaryCopy() async throws {
+        let downloadsDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SmartPDFUpdateDownloads", isDirectory: true)
+        let before = Set((try? FileManager.default.contentsOfDirectory(atPath: downloadsDir.path)) ?? [])
+        let total = 256 * 1024
+        let payload = Data(repeating: 0x41, count: total)
+        let server = try LocalHTTPTestServer { path, client in
+            if path == "/missing" {
+                _ = Self.sendAll(client, Data("HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nBODY".utf8))
+                return
+            }
+            let header = "HTTP/1.1 200 OK\r\nContent-Length: \(total)\r\nConnection: close\r\n\r\n"
+            guard Self.sendAll(client, Data(header.utf8)) else { return }
+            var offset = 0
+            while offset < total {
+                let end = min(offset + 8 * 1024, total)
+                guard Self.sendAll(client, payload.subdata(in: offset..<end)) else { return }
+                offset = end
+                usleep(20_000)
+            }
+        }
+        defer { server.stop() }
+        let service = makeService()
+        service.archiveStartValidator = { _ in true }
+        do {
+            _ = try await service.downloadArchive(
+                asset(URL(string: "http://127.0.0.1:\(server.port)/missing")!, size: 4), limit: 1024
+            )
+            Issue.record("404 响应必须失败")
+        } catch let error as UpdateDownloadError {
+            guard case .badResponse = error else {
+                Issue.record("错误类型不符：\(error)")
+                return
+            }
+        }
+
+        service.signatureFetcher = { _, _ in Data("signature".utf8) }
+        let archive = asset(URL(string: "http://127.0.0.1:\(server.port)/slow")!, size: total)
+        service.downloadAndVerify(installable(archive))
+        let deadline = Date().addingTimeInterval(5)
+        while (service.transferredBytes == 0) && Date() < deadline {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        service.cancelDownload()
+        try await waitUntilIdle(service)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let after = Set((try? FileManager.default.contentsOfDirectory(atPath: downloadsDir.path)) ?? [])
+        #expect(after.subtracting(before).isEmpty, "失败与取消路径不得遗留下载临时文件：\(after.subtracting(before))")
+    }
+
     @Test func githubCheckUses30SecondTimeoutAndRetriesOnlyTransientFailures() async throws {
         let json = Data("""
         [{

@@ -229,6 +229,8 @@ final class UpdateService: ObservableObject {
                 if automatic {
                     isUpdateAvailable = false
                     installable = nil
+                    discardStagedPackage()
+                    installLocationProblem = nil
                     infoMessage = "版本 \(tag) 已被忽略，不再提示。可在设置中恢复提醒。"
                     AppLogger.record("版本 \(tag) 在忽略列表中，跳过提示")
                     return
@@ -412,17 +414,17 @@ final class UpdateService: ObservableObject {
         installPanel = panel
         panel.show()
         AppLogger.record("开始安装 \(version)")
-        installHandle = Task.detached(priority: .utility) { [weak self] in
+        installHandle = Task.detached(priority: .utility) { [self] in
             do {
                 try UpdateInstaller.install(
                     stagedArchive: archiveURL,
                     expectedVersion: version,
                     expectedArchitecture: Self.machineArchitecture
                 )
-                await MainActor.run { self?.finishInstall(success: true, message: nil, version: version) }
+                await MainActor.run { finishInstall(success: true, message: nil, version: version) }
             } catch {
                 let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                await MainActor.run { self?.finishInstall(success: false, message: message, version: version) }
+                await MainActor.run { finishInstall(success: false, message: message, version: version) }
             }
         }
     }
@@ -488,33 +490,46 @@ final class UpdateService: ObservableObject {
         let delegate = ArchiveDownloadDelegate()
         delegate.limit = limit
         delegate.redirectPolicy = redirectValidator
-        // 合并主线程更新：始终读取最新已接收字节，避免主队列拥塞时堆积过期进度任务。
+        // 主线程更新可能被其他任务占满：先保留每次真实进度采样，再由单一主线程任务依次发布，
+        // 既避免堆积过期任务，也避免只看到首尾两个值。
         let progressGate = NSLock()
         var progressScheduled = false
+        var progressFinished = false
+        var pendingSamples: [(written: Int64, expected: Int64?)] = []
         var progressTask: Task<Void, Never>?
         if let progress {
             delegate.onProgress = { [weak delegate] _, _ in
                 guard let delegate else { return }
-                let shouldSchedule = progressGate.withLock {
-                    guard !progressScheduled else { return false }
+                progressGate.withLock {
+                    guard !progressFinished else { return }
+                    let snapshot = delegate.progressSnapshot
+                    if pendingSamples.count >= 128 {
+                        // 主线程长时间无法消费时合并到最后一个待发样本，保留最早进度与最新值。
+                        pendingSamples[pendingSamples.count - 1] = snapshot
+                    } else {
+                        pendingSamples.append(snapshot)
+                    }
+                    guard !progressScheduled else { return }
                     progressScheduled = true
-                    return true
-                }
-                guard shouldSchedule else { return }
-                let task = Task { @MainActor in
-                    while true {
-                        let snapshot = delegate.progressSnapshot
-                        progress(snapshot.written, snapshot.expected)
-                        let isLatest = progressGate.withLock {
-                            let latest = delegate.progressSnapshot
-                            guard latest.written == snapshot.written && latest.expected == snapshot.expected else { return false }
-                            progressScheduled = false
-                            return true
+                    progressTask = Task { @MainActor in
+                        while true {
+                            let batch = progressGate.withLock { () -> [(written: Int64, expected: Int64?)] in
+                                let samples = pendingSamples
+                                pendingSamples.removeAll(keepingCapacity: true)
+                                return samples
+                            }
+                            for sample in batch { progress(sample.written, sample.expected) }
+                            let more = progressGate.withLock { () -> Bool in
+                                if pendingSamples.isEmpty {
+                                    progressScheduled = false
+                                    return false
+                                }
+                                return true
+                            }
+                            if !more { return }
                         }
-                        if isLatest { return }
                     }
                 }
-                progressGate.withLock { progressTask = task }
             }
         }
         delegate.onLimitExceeded = { [weak delegate] in delegate?.markLimitExceeded() }
@@ -523,9 +538,11 @@ final class UpdateService: ObservableObject {
         defer { session.finishTasksAndInvalidate() }
         let location = try await delegate.download(url, session: session)
         // 主线程拥塞时也必须先把已接收字节的进度发布出去，再进入事务收尾清理。
-        if let pending = progressGate.withLock({ progressTask }) {
-            await pending.value
+        let pending = progressGate.withLock { () -> Task<Void, Never>? in
+            progressFinished = true
+            return progressTask
         }
+        await pending?.value
         guard !delegate.exceededLimit else {
             try? FileManager.default.removeItem(at: location)
             throw UpdateDownloadError.sizeMismatch
@@ -734,7 +751,8 @@ final class UpdateService: ObservableObject {
     nonisolated static func isValidStableSwiftTag(_ tag: String) -> Bool {
         guard tag.hasPrefix("swift-v"), !VersionCompare.isPrereleaseTag(tag) else { return false }
         let numbers = tag.dropFirst("swift-v".count).split(separator: ".")
-        guard numbers.count == 3, numbers.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }) else { return false }
+        guard numbers.count == 3,
+              numbers.allSatisfy({ !$0.isEmpty && $0.allSatisfy({ $0.isASCII && $0.isNumber }) }) else { return false }
         return true
     }
 
@@ -788,9 +806,9 @@ enum VersionCompare {
     /// 归一化版本标识：去掉 swift-v / v 等前缀，只保留数字主体。
     static func normalizedVersion(_ text: String) -> String? {
         let stable = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let firstDigit = stable.firstIndex(where: { $0.isNumber }) else { return nil }
+        guard let firstDigit = stable.firstIndex(where: { $0.isASCII && $0.isNumber }) else { return nil }
         let body = String(stable[firstDigit...])
-        guard !body.isEmpty, body.allSatisfy({ $0.isNumber || $0 == "." || $0 == "-" }) else { return nil }
+        guard !body.isEmpty, body.allSatisfy({ ($0.isASCII && $0.isNumber) || $0 == "." || $0 == "-" }) else { return nil }
         return body
     }
 
@@ -816,7 +834,7 @@ enum VersionCompare {
 }
 
 private extension Character {
-    var isHexDigit: Bool { isNumber || ("a"..."f").contains(self) || ("A"..."F").contains(self) }
+    var isHexDigit: Bool { ("0"..."9").contains(self) || ("a"..."f").contains(self) || ("A"..."F").contains(self) }
 }
 
 /// 下载进度、上限取消与重定向策略；所有回调均由显式 `URLSessionDownloadTask` 真实驱动。
@@ -896,9 +914,14 @@ final class ArchiveDownloadDelegate: NSObject, URLSessionDownloadDelegate, URLSe
         guard !completed else { lock.unlock(); return }
         completed = true
         let waiter = continuation
+        let moved = movedFile
         continuation = nil
         task = nil
+        movedFile = nil
         lock.unlock()
+        if case .failure = result, let moved {
+            try? FileManager.default.removeItem(at: moved)
+        }
         waiter?.resume(with: result)
     }
 
@@ -945,7 +968,6 @@ final class ArchiveDownloadDelegate: NSObject, URLSessionDownloadDelegate, URLSe
         let status = _httpStatusCode
         lock.unlock()
         if exceeded {
-            if let moved { try? FileManager.default.removeItem(at: moved) }
             finish(.failure(UpdateDownloadError.sizeMismatch))
             return
         }

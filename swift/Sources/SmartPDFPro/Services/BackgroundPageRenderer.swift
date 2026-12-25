@@ -98,7 +98,7 @@ enum BackgroundPageRenderer {
             maxSide: 2048,
             pixelBudget: RenderLayer.thumbnail.perPagePixelLimit
         )
-        let scale = max(0.05, min(fitScale, zoom))
+        let scale = min(max(0.05, fitScale), zoom)
         return CGSize(
             width: max(1, (bounds.width * scale).rounded()),
             height: max(1, (bounds.height * scale).rounded())
@@ -119,7 +119,7 @@ enum BackgroundPageRenderer {
             maxSide: 8192,
             pixelBudget: RenderLayer.document.perPagePixelLimit
         )
-        let scale = max(0.05, min(fitScale, zoom))
+        let scale = min(max(0.05, fitScale), zoom)
         return CGSize(
             width: max(1, (bounds.width * scale).rounded()),
             height: max(1, (bounds.height * scale).rounded())
@@ -382,7 +382,10 @@ class BackgroundPageStore: ObservableObject {
 
     func clear() {
         lock.lock()
-        generations.removeAll()
+        // 不能直接清空 generations：默认 0 会让清空前提交的 generation 0 任务通过新鲜度检查。
+        for documentID in generations.keys {
+            generations[documentID, default: 0] += 1
+        }
         pendingIDs.removeAll()
         retryStates.removeAll()
         lock.unlock()

@@ -167,6 +167,26 @@ struct InkRollbackTests {
         #expect(tab.canUndo)
     }
 
+    @Test @MainActor func annotationPanelRowsExcludePopupAndEditsPersist() throws {
+        let data = try Self.makeTextPDF()
+        let document = try #require(PDFDocument(data: data))
+        let tab = DocumentTab(url: URL(fileURLWithPath: "/tmp/t.pdf"), pdfDocument: document, sourceData: data)
+        let page = try #require(tab.page(at: 0))
+        AnnotationWriter.addNote(at: NSPoint(x: 20, y: 20), on: page)
+        AnnotationWriter.addSquare(from: NSPoint(x: 100, y: 100), to: NSPoint(x: 140, y: 130), on: page)
+        #expect(page.annotations.contains { $0.type == "Popup" })
+        let panel = AnnotationPanel(tab: tab)
+        #expect(panel.rows.count == 2)
+        #expect(panel.rows.allSatisfy { $0.annotation.type != "Popup" })
+        #expect(panel.rows.map(\.title) == ["便笺", "矩形"])
+
+        let note = try #require(tab.page(at: 0)?.annotations.first { $0.type == "Text" })
+        #expect(tab.mutate { note.contents = "修改后" })
+        let savedData = try #require(tab.renderData)
+        let reloaded = try #require(PDFDocument(data: savedData))
+        #expect(reloaded.page(at: 0)?.annotations.first { $0.type == "Text" }?.contents == "修改后")
+    }
+
     @Test @MainActor func failedSaveRollbackRestoresStateAndKeepsMessage() throws {
         let data = try Self.makeTextPDF()
         let document = try #require(PDFDocument(data: data))

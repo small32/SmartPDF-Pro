@@ -331,6 +331,7 @@ struct ParserRegressionTests {
           <Path Fill="#FF00FF00" Data="10,20"/>
           <Path Fill="#FFFF0000" Data="F0 M 10,10 X 20,20"/>
           <Path Fill="#FF0000FF" Data="F0 M 200,200 L 300,200 300,300 200,300 Z"/>
+          <Path Fill="#FF00FF00" Data="F0 M 10,10 L 50,10 50,50 Z 5,5"/>
         """)
         defer { try? FileManager.default.removeItem(at: root) }
         let (pdfData, warnings) = try XPSReader.convert(root: root)
@@ -339,6 +340,19 @@ struct ParserRegressionTests {
         let pixel = Self.pixelAt(pdfData, dipX: 250, dipY: 250)
         let blueFilled = pixel.map { $0.2 == 255 && $0.0 < 40 } == true
         #expect(blueFilled, "合法路径仍须正常绘制蓝色填充")
+    }
+
+    @Test func extremeXPSArcRadiiDoNotBreakRendering() throws {
+        let root = try Self.makeXPSPackage(body: """
+          <Path Fill="#FF0000FF" Data="F0 M 10,10 A 1e155,1e155 0 1 1 100,100 Z"/>
+          <Path Fill="#FF0000FF" Data="F0 M 200,200 L 300,200 300,300 200,300 Z"/>
+        """)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (pdfData, _) = try XPSReader.convert(root: root)
+        guard let pixel = Self.pixelAt(pdfData, dipX: 250, dipY: 250) else {
+            Issue.record("极端弧半径不应破坏 PDF 输出"); return
+        }
+        #expect(pixel.2 == 255 && pixel.0 < 40)
     }
 
     // MARK: - M12 MOBI 回退

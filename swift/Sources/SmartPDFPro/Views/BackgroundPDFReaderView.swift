@@ -138,6 +138,13 @@ enum PDFReaderRequestPlanner {
         )
     }
 
+    /// 带批注页的主线程合成像素尺寸与正文层共用同一预算上限，避免高倍率缩放分配超大位图。
+    static func annotatedPixelSize(pageBounds: CGSize, rotation: Int, displayPixelSize: CGSize) -> CGSize {
+        BackgroundPageRenderer.contentTargetSize(
+            pageBounds: pageBounds, rotation: rotation, maxPixelSize: displayPixelSize
+        )
+    }
+
     /// 可见页必须请求，上下各一页作为可选预取；按距视口中心页的远近赋优先级（中心页最高）。
     /// 预取总量受正文层像素预算约束：先为全部可见页预留，剩余预算按优先级接纳邻页，避免高倍率
     /// Retina 下单页像素很大时预取把当前页挤出的 LRU 抖动。
@@ -255,11 +262,28 @@ enum PDFReaderLinkOverlay {
         return NSRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
 
+    /// 只向系统浏览器转交安全的 http/https/mailto 链接，拒绝 file/javascript/自定义 scheme。
+    static func isAllowedExternalURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased() else { return false }
+        switch scheme {
+        case "http", "https":
+            guard let host = url.host, !host.isEmpty else { return false }
+            return true
+        case "mailto":
+            return !url.path.isEmpty || url.query != nil
+        default:
+            return false
+        }
+    }
+
     static func link(at point: NSPoint, page: PDFPage, frame: PDFReaderPageFrame) -> PDFAnnotation? {
         guard frame.frame.contains(point) else { return nil }
         for annotation in page.annotations where annotation.type == "Link" {
             let rect = displayRect(for: annotation.bounds, page: page, frame: frame)
-            if rect.contains(point) && (annotation.action is PDFActionURL || annotation.action is PDFActionGoTo) {
+            guard rect.contains(point) else { continue }
+            if let action = annotation.action as? PDFActionURL {
+                if let url = action.url, isAllowedExternalURL(url) { return annotation }
+            } else if annotation.action is PDFActionGoTo {
                 return annotation
             }
         }
@@ -561,7 +585,8 @@ extension BackgroundPDFReaderView {
             guard let tab, let frame = layout.frames.first(where: { $0.frame.contains(point) }),
                   let page = tab.page(at: frame.index),
                   let link = PDFReaderLinkOverlay.link(at: point, page: page, frame: frame) else { return false }
-            if let action = link.action as? PDFActionURL, let url = action.url {
+            if let action = link.action as? PDFActionURL, let url = action.url,
+               PDFReaderLinkOverlay.isAllowedExternalURL(url) {
                 NSWorkspace.shared.open(url)
                 return true
             }
@@ -617,7 +642,11 @@ extension BackgroundPDFReaderView {
                 let image: NSImage?
                 if annotated, let pdfPage {
                     // PDFKit 合成包含批注外观的完整页面；键含修订号，新增/修改/撤销批注后自动重建。
-                    let pixelSize = CGSize(width: rect.width * backing, height: rect.height * backing)
+                    let pixelSize = PDFReaderRequestPlanner.annotatedPixelSize(
+                        pageBounds: pdfPage.bounds(for: .cropBox).size,
+                        rotation: Int(pdfPage.rotation),
+                        displayPixelSize: CGSize(width: rect.width * backing, height: rect.height * backing)
+                    )
                     image = AnnotatedPageRenderer.shared.image(
                         documentID: tab.id, revision: tab.renderRevision, pageIndex: frame.index,
                         page: pdfPage, pixelSize: pixelSize

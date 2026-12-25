@@ -7,6 +7,9 @@ import SwiftUI
 /// 已知限制：CG 渲染不包含 PDF 批注（批注由 PDFKit 维护，CGPDFDocument
 /// 拿不到）；需要批注时请回退 PDFView 单页。
 struct PresentationPageView: View {
+    /// 让 contentTargetSize 在演示全屏下可达正文层 4px/pt 上限（Letter 为 2448×3168）。
+    static let maxPixelSize = CGSize(width: 4096, height: 4096)
+
     @ObservedObject var tab: DocumentTab
     @ObservedObject private var contentStore = ContentPageStore.shared
 
@@ -20,7 +23,7 @@ struct PresentationPageView: View {
                 pageIndex: tab.currentPageIndex,
                 pageBounds: page.bounds(for: .cropBox).size,
                 rotation: Int(page.rotation),
-                size: CGSize(width: 2048, height: 2048)
+                size: Self.maxPixelSize
                ) {
                 Image(nsImage: image)
                     .resizable()

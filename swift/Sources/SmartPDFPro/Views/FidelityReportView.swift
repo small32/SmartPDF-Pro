@@ -19,8 +19,8 @@ struct FidelityReportView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Image(systemName: "exclamationmark.triangle")
-                    .foregroundColor(.orange)
+                Image(systemName: tab.fidelityIssues.isEmpty ? "checkmark.seal" : "exclamationmark.triangle")
+                    .foregroundColor(tab.fidelityIssues.isEmpty ? .green : .orange)
                 Text("保真报告").font(.headline)
                 Spacer()
                 Text("\(tab.fidelityIssues.count) 条")

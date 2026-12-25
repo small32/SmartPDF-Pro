@@ -80,7 +80,8 @@ enum XPSReader {
         for docRel in documents {
             let dir = XPSPackage.dirname(docRel)
             let base = (docRel as NSString).lastPathComponent
-            if !dir.isEmpty, let relsNode = pkg.parseXML("\(dir)/_rels/\(base).rels") {
+            let relsDir = dir.isEmpty ? "_rels" : "\(dir)/_rels"
+            if let relsNode = pkg.parseXML("\(relsDir)/\(base).rels") {
                 for node in relsNode.allDescendants where node.name == "PageContent" {
                     try Self.collectPage(node, seen: &seenPages, pkg: pkg, baseDir: dir, into: &pages, warnings: &warnings)
                 }
@@ -125,6 +126,9 @@ enum XPSReader {
                     }
                     if node.attr("FlowDirection")?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "righttoleft" {
                         pageWarnings.append("页面 FlowDirection 为 RightToLeft，当前按从左到右渲染。")
+                    }
+                    if node.attr("BleedBox") != nil || node.attr("ContentBox") != nil {
+                        pageWarnings.append("页面包含 BleedBox/ContentBox，当前仅按 Width/Height 输出，未应用出血或内容框裁切。")
                     }
                 }
             }
@@ -582,7 +586,7 @@ private final class XPSPageRenderer {
     var warnings: [String] = []
 
     private var fontCache: [String: CTFontDescriptor?] = [:]
-    private var imageCache: [String: CGImage?] = [:]
+    private var imageCache: [String: XPSDecodedImage?] = [:]
     private var warnedMessages = Set<String>()
     private var depth = 0
 
@@ -658,10 +662,14 @@ private final class XPSPageRenderer {
         if let dataTag = node.children.first(where: { $0.name == "Path.Data" })?.children.first {
             (geometry, fillRule) = parseGeometryObject(dataTag, dict: dict)
         } else if let dataAttr = node.attr("Data")?.trimmingCharacters(in: .whitespacesAndNewlines), !dataAttr.isEmpty {
-            let parsed = XPSMiniLanguage.parse(dataAttr)
-            geometry = parsed.path
-            fillRule = parsed.fillRule
-            if parsed.hasError { warnOnce("minilang", "路径数据存在无法解析的内容，已按可用部分绘制。") }
+            if let name = XPSResourceDictionary.resourceName(dataAttr), let entry = dict?.lookup(name) {
+                (geometry, fillRule) = parseGeometryObject(entry.node, dict: dict)
+            } else {
+                let parsed = XPSMiniLanguage.parse(dataAttr)
+                geometry = parsed.path
+                fillRule = parsed.fillRule
+                if parsed.hasError { warnOnce("minilang", "路径数据存在无法解析的内容，已按可用部分绘制。") }
+            }
         }
         guard let path = geometry else { return }
 
@@ -929,13 +937,17 @@ private final class XPSPageRenderer {
     private func parseImageBrush(_ node: XPSNode) -> XPSPagePaint? {
         guard let source = node.attr("ImageSource")?.trimmingCharacters(in: .whitespacesAndNewlines),
               !source.isEmpty,
-              let image = image(for: source) else {
+              let decoded = image(for: source) else {
             warnOnce("imagebrush", "ImageBrush 缺少有效 ImageSource 或图像无法解码，已跳过该填充。")
             return nil
         }
         let viewport = XPSNumbers.rect(node.attr("Viewport")) ?? CGRect(x: 0, y: 0, width: 1, height: 1)
         let viewportAbsolute = node.attr("ViewportUnits")?.lowercased() == "absolute"
-        return .image(XPSImageBrushSpec(image: image, viewport: viewport, viewportAbsolute: viewportAbsolute,
+        let viewbox = XPSNumbers.rect(node.attr("Viewbox")) ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+        let viewboxAbsolute = node.attr("ViewboxUnits")?.lowercased() == "absolute"
+        return .image(XPSImageBrushSpec(image: decoded.image, dpiX: decoded.dpiX, dpiY: decoded.dpiY,
+                                        viewport: viewport, viewportAbsolute: viewportAbsolute,
+                                        viewbox: viewbox, viewboxAbsolute: viewboxAbsolute,
                                         stretch: node.attr("Stretch") ?? "None",
                                         tileMode: node.attr("TileMode")))
     }
@@ -951,22 +963,43 @@ private final class XPSPageRenderer {
             height: spec.viewport.height * boundingBox.height)
         let pixels = CGFloat(spec.image.width), rows = CGFloat(spec.image.height)
         guard pixels > 0, rows > 0 else { return }
+        // Absolute Viewbox 以 1/96 英寸为单位，需按图像 DPI 换算回像素；相对值则按图像宽高比例。
+        let pixelsPerDipX = spec.dpiX / 96, pixelsPerDipY = spec.dpiY / 96
+        let rawSource = spec.viewboxAbsolute ? CGRect(
+            x: spec.viewbox.minX * pixelsPerDipX, y: spec.viewbox.minY * pixelsPerDipY,
+            width: spec.viewbox.width * pixelsPerDipX, height: spec.viewbox.height * pixelsPerDipY) : CGRect(
+            x: spec.viewbox.minX * pixels, y: spec.viewbox.minY * rows,
+            width: spec.viewbox.width * pixels, height: spec.viewbox.height * rows)
+        let source = rawSource.intersection(CGRect(x: 0, y: 0, width: pixels, height: rows))
+        guard source.width > 0, source.height > 0 else { return }
         let destination: CGRect
         switch spec.stretch.lowercased() {
         case "fill":
             destination = viewport
         case "uniform":
-            let scale = min(viewport.width / pixels, viewport.height / rows)
-            destination = CGRect(x: viewport.midX - pixels * scale / 2, y: viewport.midY - rows * scale / 2,
-                                 width: pixels * scale, height: rows * scale)
+            let scale = min(viewport.width / source.width, viewport.height / source.height)
+            destination = CGRect(x: viewport.midX - source.width * scale / 2,
+                                 y: viewport.midY - source.height * scale / 2,
+                                 width: source.width * scale, height: source.height * scale)
         case "uniformtofill":
-            let scale = max(viewport.width / pixels, viewport.height / rows)
-            destination = CGRect(x: viewport.midX - pixels * scale / 2, y: viewport.midY - rows * scale / 2,
-                                 width: pixels * scale, height: rows * scale)
-        default: // None：1 像素 = 1 设备无关单位
-            destination = CGRect(x: viewport.minX, y: viewport.minY, width: pixels, height: rows)
+            let scale = max(viewport.width / source.width, viewport.height / source.height)
+            destination = CGRect(x: viewport.midX - source.width * scale / 2,
+                                 y: viewport.midY - source.height * scale / 2,
+                                 width: source.width * scale, height: source.height * scale)
+        default: // None：保持图像自然尺寸（像素按 DPI 换算为 1/96 英寸单位）。
+            destination = CGRect(x: viewport.minX, y: viewport.minY,
+                                 width: source.width / pixelsPerDipX, height: source.height / pixelsPerDipY)
         }
-        ctx.draw(spec.image, in: destination)
+        let scaleX = destination.width / source.width
+        let scaleY = destination.height / source.height
+        let fullImageRect = CGRect(x: destination.minX - source.minX * scaleX,
+                                   y: destination.minY - source.minY * scaleY,
+                                   width: pixels * scaleX, height: rows * scaleY)
+        ctx.saveGState()
+        // Stretch 的绘制可超出 Viewport（UniformToFill/None），必须裁到 Viewport 边缘。
+        ctx.clip(to: viewport)
+        ctx.draw(spec.image, in: fullImageRect)
+        ctx.restoreGState()
     }
 
     private func parseLinearBrush(_ node: XPSNode) -> XPSPagePaint? {
@@ -1047,7 +1080,7 @@ private final class XPSPageRenderer {
         warnOnce("spread-\(value)", "渐变扩展方式（\(value)）暂不支持，已按 Pad 处理。")
     }
 
-    private func image(for uri: String) -> CGImage? {
+    private func image(for uri: String) -> XPSDecodedImage? {
         guard let rel = pkg.resolveTarget(baseDir: baseDir, target: uri) else {
             warnOnce("image-uri-\(uri)", "图像路径「\(uri)」越出包范围或为空，已拒绝。")
             return nil
@@ -1056,11 +1089,18 @@ private final class XPSPageRenderer {
             if cached == nil { warnOnce("image-\(rel)", "图像「\(uri)」缺失或无法解码，已跳过。") }
             return cached
         }
-        var image: CGImage?
+        var image: XPSDecodedImage?
         if let data = pkg.readData(rel),
            let source = CGImageSourceCreateWithData(data as CFData, nil),
            let decoded = CGImageSourceCreateImageAtIndex(source, 0, nil) {
-            image = decoded
+            var dpiX: CGFloat = 96, dpiY: CGFloat = 96
+            if let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+                if let value = properties[kCGImagePropertyDPIWidth] as? NSNumber,
+                   value.doubleValue.isFinite, value.doubleValue > 0 { dpiX = CGFloat(value.doubleValue) }
+                if let value = properties[kCGImagePropertyDPIHeight] as? NSNumber,
+                   value.doubleValue.isFinite, value.doubleValue > 0 { dpiY = CGFloat(value.doubleValue) }
+            }
+            image = XPSDecodedImage(image: decoded, dpiX: dpiX, dpiY: dpiY)
         }
         imageCache[rel] = image
         if image == nil { warnOnce("image-\(rel)", "图像「\(uri)」缺失或无法解码，已跳过。") }
@@ -1234,10 +1274,20 @@ private final class XPSPageRenderer {
 
 // MARK: - 画刷类型
 
+struct XPSDecodedImage {
+    let image: CGImage
+    let dpiX: CGFloat
+    let dpiY: CGFloat
+}
+
 struct XPSImageBrushSpec {
     let image: CGImage
+    let dpiX: CGFloat
+    let dpiY: CGFloat
     let viewport: CGRect
     let viewportAbsolute: Bool
+    let viewbox: CGRect
+    let viewboxAbsolute: Bool
     let stretch: String
     let tileMode: String?
 }
@@ -1323,7 +1373,7 @@ private enum XPSMiniLanguage {
                 command = String(token.first ?? " ")
                 cursor += 1
             }
-            guard Self.validCommands.contains(command) else {
+            guard !command.isEmpty, Self.validCommands.contains(command) else {
                 // 非法命令或没有起始命令的数字：立刻终止本条路径，避免原位死循环。
                 return Result(path: path, fillRule: fillRule, hasError: true)
             }
@@ -1438,7 +1488,8 @@ private enum XPSMiniLanguage {
             default:
                 return failed()
             }
-            lastCommand = command
+            // M/m 后的连续坐标对按隐式 L/l 处理；Z 后不接受孤立数字，以免再次落入 Z 分支不消耗 token。
+            lastCommand = command == "M" ? "L" : (command == "m" ? "l" : (command == "Z" || command == "z" ? "" : command))
         }
         return Result(path: path, fillRule: fillRule, hasError: hasError)
     }
@@ -1451,7 +1502,9 @@ private enum XPSArc {
     static func add(to path: CGMutablePath, from current: CGPoint, to end: CGPoint,
                     rx: Double, ry: Double, rotation: Double, largeArc: Bool, clockwise: Bool) {
         var rx = abs(rx), ry = abs(ry)
-        guard rx > 0.001, ry > 0.001, current != end else {
+        guard rx.isFinite, ry.isFinite, rotation.isFinite,
+              current.x.isFinite, current.y.isFinite, end.x.isFinite, end.y.isFinite,
+              rx > 0.001, ry > 0.001, current != end else {
             path.addLine(to: end)
             return
         }
@@ -1469,10 +1522,14 @@ private enum XPSArc {
             rx *= scale
             ry *= scale
         }
+        guard rx.isFinite, ry.isFinite else {
+            path.addLine(to: end)
+            return
+        }
         // F.6.5.2：中心（椭圆坐标系）。
         let numerator = rx * rx * ry * ry - rx * rx * y1t * y1t - ry * ry * x1t * x1t
         let denominator = rx * rx * y1t * y1t + ry * ry * x1t * x1t
-        guard denominator > 0 else {
+        guard denominator > 0, denominator.isFinite, numerator.isFinite else {
             path.addLine(to: end)
             return
         }
@@ -1502,6 +1559,10 @@ private enum XPSArc {
         var dTheta = angleBetween(ux, uy, vx, vy)
         if clockwise, dTheta < 0 { dTheta += 2 * .pi }
         if !clockwise, dTheta > 0 { dTheta -= 2 * .pi }
+        guard [cxt, cyt, cx, cy, ux, uy, vx, vy, theta1, dTheta].allSatisfy(\.isFinite) else {
+            path.addLine(to: end)
+            return
+        }
         // 单位圆 → 用户坐标：先缩放、再旋转、后平移（concatenating 按调用顺序作用）。
         let transform = CGAffineTransform(scaleX: CGFloat(rx), y: CGFloat(ry))
             .concatenating(CGAffineTransform(rotationAngle: angle))

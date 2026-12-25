@@ -115,6 +115,18 @@ struct ZipInspectorTests {
             _ = try ZipInspector.centralDirectory(data: Data("not a zip at all".utf8))
         }
     }
+
+    @Test func ignoresFalseEndOfDirectorySignatureInsideComment() throws {
+        let fakeEOCD: [UInt8] = [0x50, 0x4B, 0x05, 0x06]
+            + Array(repeating: 0, count: 16) + [100, 0]
+        let bytes = makeZipBytes(
+            entries: [(name: "a.txt", data: Data("x".utf8), mode: 0o100644)],
+            comment: Data(fakeEOCD)
+        )
+        let entries = try ZipInspector.centralDirectory(data: bytes)
+        #expect(entries.count == 1)
+        #expect(entries[0].name == "a.txt")
+    }
 }
 
 // MARK: - 条目预检
@@ -188,6 +200,29 @@ struct ZipValidationTests {
         let bigDirectory = zipEntry("SmartPDF Pro.app/Contents/Big/", size: 400_000_000, mode: 0o40755)
         try UpdateInstaller.validateEntries(requiredFileEntries() + [bigDirectory])
     }
+
+    @Test func metadataEntriesCannotBypassValidation() {
+        for name in ["__MACOSX/../evil.txt", "__MACOSX/./evil.txt", "__MACOSX/Contents/a:b"] {
+            #expect(throws: UpdateInstallError.self, "元数据路径无效：\(name)") {
+                try UpdateInstaller.validateEntries(requiredFileEntries() + [zipEntry(name)])
+            }
+        }
+        #expect(throws: UpdateInstallError.self) {
+            try UpdateInstaller.validateEntries(
+                requiredFileEntries() + [zipEntry("__MACOSX/._fat", method: 99)]
+            )
+        }
+        #expect(throws: UpdateInstallError.self) {
+            try UpdateInstaller.validateEntries(
+                requiredFileEntries() + [zipEntry("__MACOSX/._bomb", size: UpdateInstaller.maxUncompressedBytes)]
+            )
+        }
+        #expect(throws: UpdateInstallError.self) {
+            try UpdateInstaller.validateEntries(
+                requiredFileEntries() + [zipEntry("SmartPDF Pro.app", mode: 0o100644)]
+            )
+        }
+    }
 }
 
 // MARK: - 符号链接边界
@@ -250,6 +285,17 @@ struct AppTargetTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let translocated = root.appendingPathComponent("AppTranslocation/ABC123/d/mnt")
         let app = try fakeAppBundle(at: translocated)
+        let executable = app.appendingPathComponent("Contents/MacOS/SmartPDFPro")
+        #expect(throws: UpdateInstallError.self) {
+            _ = try UpdateInstaller.appTarget(executableURL: executable)
+        }
+    }
+
+    @Test func rejectsMissingBundleIdentityPlist() throws {
+        let root = try installerTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let app = try fakeAppBundle(at: root)
+        try FileManager.default.removeItem(at: app.appendingPathComponent("Contents/Info.plist"))
         let executable = app.appendingPathComponent("Contents/MacOS/SmartPDFPro")
         #expect(throws: UpdateInstallError.self) {
             _ = try UpdateInstaller.appTarget(executableURL: executable)
@@ -464,6 +510,59 @@ struct LaunchConfirmationTests {
         }
         #expect(UpdateInstaller.readConfirmation(from: pipe.fileHandleForReading, expected: expected, timeout: 5))
     }
+
+    @Test func acceptsReadyLineWithSurroundingStdout() throws {
+        let (app, rootPath) = try scriptApp(
+            version: "1.2.3",
+            script: "#!/bin/sh\nprintf 'launch notice\\nSmartPDF-ready-1.2.3\\nextra line\\n'\nsleep 1\n"
+        )
+        defer { try? FileManager.default.removeItem(atPath: rootPath) }
+        try UpdateInstaller.launchAndConfirm(appURL: app, version: "1.2.3", timeout: 5)
+    }
+
+    @Test func confirmedVersionCanKeepWritingStdout() throws {
+        let root = try installerTempDir()
+        let (app, scriptRoot) = try scriptApp(
+            version: "1.2.3",
+            script: """
+            #!/bin/sh
+            printf 'SmartPDF-ready-1.2.3\\n'
+            sleep 0.2
+            printf 'post-handshake log line\\n' || exit 1
+            printf 'alive' > '\(root.appendingPathComponent("still-alive").path)'
+            sleep 1
+            """
+        )
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(atPath: scriptRoot)
+        }
+        let marker = root.appendingPathComponent("still-alive")
+        try UpdateInstaller.launchAndConfirm(appURL: app, version: "1.2.3", timeout: 5)
+        let deadline = Date().addingTimeInterval(3)
+        while !FileManager.default.fileExists(atPath: marker.path) && Date() < deadline {
+            usleep(20_000)
+        }
+        #expect(FileManager.default.fileExists(atPath: marker.path),
+                "确认后新版继续写 stdout 时不应因 SIGPIPE 退出")
+    }
+
+    @Test func rejectsConflictingReadyLineWithoutWaitingForTimeout() throws {
+        let pipe = Pipe()
+        let expected = Data("SmartPDF-ready-1.0\n".utf8)
+        try pipe.fileHandleForWriting.write(contentsOf: Data("SmartPDF-ready-9.9\n".utf8))
+        let start = Date()
+        #expect(!UpdateInstaller.readConfirmation(from: pipe.fileHandleForReading, expected: expected, timeout: 10))
+        #expect(Date().timeIntervalSince(start) < 2)
+    }
+
+    @Test func rejectsInjectedConfirmationVersion() throws {
+        let (app, rootPath) = try scriptApp(version: "1.2.3", script: "#!/bin/sh\nexit 0\n")
+        defer { try? FileManager.default.removeItem(atPath: rootPath) }
+        #expect(throws: UpdateInstallError.self) {
+            try UpdateInstaller.launchAndConfirm(appURL: app, version: "1.2.3\nSmartPDF-ready-9.9.9", timeout: 1)
+        }
+    }
 }
 @Suite("安装事务中断恢复")
 struct UpdateTransactionRecoveryTests {
@@ -507,6 +606,37 @@ struct UpdateTransactionRecoveryTests {
         #expect(UpdateInstaller.readTransactionLog(in: loose) == nil)
         #expect(UpdateInstaller.recoverInterruptedInstallations(parent: parent, currentAppURL: target, currentVersion: "0.6.2").isEmpty)
         #expect(FileManager.default.fileExists(atPath: loose.path))
+    }
+
+    @Test func liveInstallerKeepsBackupUntilExitThenRecoveryCleans() throws {
+        let parent = try tempParent()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let target = try fakeAppBundle(at: parent, version: "0.6.2")
+        let staging = try UpdateInstaller.createStagingDirectory(in: parent)
+        _ = try fakeAppBundle(at: staging, version: "0.6.1")
+        let installer = Process()
+        installer.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        installer.arguments = ["30"]
+        try installer.run()
+        defer { if installer.isRunning { installer.terminate(); installer.waitUntilExit() } }
+        try UpdateInstaller.writeTransactionLog(
+            in: staging, target: target, version: "0.6.2", state: "swapped",
+            processID: installer.processIdentifier
+        )
+        // 新版首帧确认时安装器还在等待：不能删掉它回滚所需的旧版备份。
+        let whileLive = UpdateInstaller.recoverInterruptedInstallations(
+            parent: parent, currentAppURL: target, currentVersion: "0.6.2"
+        )
+        #expect(whileLive.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: staging.path))
+        installer.terminate()
+        installer.waitUntilExit()
+        let afterExit = UpdateInstaller.recoverInterruptedInstallations(
+            parent: parent, currentAppURL: target, currentVersion: "0.6.2"
+        )
+        #expect(afterExit == [.completed])
+        #expect(!FileManager.default.fileExists(atPath: staging.path))
+        #expect(FileManager.default.fileExists(atPath: target.path))
     }
 
     @Test func transactionLogValidationRejectsMalformedOrPathTraversalRecords() throws {

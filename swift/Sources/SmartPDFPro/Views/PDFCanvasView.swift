@@ -23,6 +23,7 @@ struct PDFCanvasView: NSViewRepresentable {
 
     func updateNSView(_ view: AnnotatablePDFView, context: Context) {
         view.tab = tab
+        context.coordinator.tab = tab
         context.coordinator.view = view
         if view.document !== tab.pdfDocument {
             view.document = tab.pdfDocument
@@ -57,7 +58,7 @@ struct PDFCanvasView: NSViewRepresentable {
 
 extension PDFCanvasView {
     final class Coordinator {
-        private weak var tab: DocumentTab?
+        weak var tab: DocumentTab?
         weak var view: AnnotatablePDFView?
         private var observers: [NSObjectProtocol] = []
         private var lastSearchKey: String?

@@ -96,6 +96,7 @@ enum OFDParser {
             children(node, "PageArea").flatMap { children($0, "PhysicalBox") }.first.flatMap { box($0.text) }
         }
         let defaultCS = attr(commonData, "DefaultCS")
+            ?? children(commonData, "DefaultCS").first?.text.trimmingCharacters(in: .whitespacesAndNewlines)
 
         var resLocs: [String] = []
         if let commonData {
@@ -139,13 +140,15 @@ enum OFDParser {
             var merged = resources
             for resLoc in page.pageRes {
                 loadResources(into: &merged, base: contentURL.deletingLastPathComponent(),
-                              loc: resLoc, packageRoot: packageRoot, warnings: &warnings,
+                              loc: resLoc, fallbackBase: base,
+                              packageRoot: packageRoot, warnings: &warnings,
                               pageNumber: pageNumber)
             }
 
-            // 模板页引用：按 ZOrder 分为背景与前景。
+            // 模板页引用：按 ZOrder 分为背景与前景，同时按引用顺序记录模板显式区域。
             var bg: [OFDPageObject] = []
             var fg: [OFDPageObject] = []
+            var templateAreas: [OFDBox] = []
             for ref in page.templates {
                 guard let def = templateDefs.first(where: { $0.id == ref.templateID }) else {
                     addWarning(&warnings, "页「\(attr(pageRef, "ID") ?? "?")」引用的模板 \(ref.templateID) 未定义，已跳过。")
@@ -157,11 +160,12 @@ enum OFDParser {
                     continue
                 }
                 let tpl = parsePageObject(tplNode, pageNumber: pageNumber, warnings: &warnings)
+                if let area = tpl.area { templateAreas.append(area) }
                 let zOrder = ref.zOrder ?? def.zOrder
                 if zOrder?.lowercased() == "foreground" { fg.append(tpl) } else { bg.append(tpl) }
             }
 
-            let rawArea = page.area ?? defaultArea
+            let rawArea = page.area ?? templateAreas.first ?? defaultArea
             pages.append(OFDParsedPage(area: validatedArea(rawArea, warnings: &warnings),
                                        page: page, backgroundTemplates: bg, foregroundTemplates: fg,
                                        resources: merged))
@@ -218,6 +222,7 @@ enum OFDParser {
         }
         var result: [OFDPageBlock] = []
         for node in nodes {
+            if bool(attr(node, "Visible")) == false { continue }
             switch node.name {
             case "TextObject": result.append(.text(parseTextObject(node, pageNumber: pageNumber, warnings: &warnings, depth: depth)))
             case "PathObject": result.append(.path(parsePathObject(node, pageNumber: pageNumber, warnings: &warnings, depth: depth)))
@@ -331,6 +336,11 @@ enum OFDParser {
                                         warnings: inout [String], depth: Int = 0) -> OFDTextObject {
         reportUnconsumedChildren(of: node, consumed: ["TextCode", "CGTransform", "FillColor", "StrokeColor", "Clips"],
                                  pageNumber: pageNumber, warnings: &warnings)
+        if let readDirection = attr(node, "ReadDirection"),
+           double(readDirection) != 0 {
+            addFeatureWarning(&warnings, pageNumber: pageNumber,
+                              "文字阅读方向 ReadDirection=\(readDirection.trimmingCharacters(in: .whitespacesAndNewlines)) 暂不支持，已按水平方向近似。")
+        }
         let cgNodes = children(node, "CGTransform")
         let transforms: [OFDCGTransform] = cgNodes.map { cg in
             let glyphText = children(cg, "Glyphs").first?.text ?? ""
@@ -405,8 +415,8 @@ enum OFDParser {
 
     private static func parseCompositeObject(_ node: OFDXMLNode, pageNumber: Int?,
                                                warnings: inout [String]) -> OFDCompositeObject {
-        // 组合图元本体由 ResourceID 引用的 CompositeGraphicUnit 提供；内联/蒙版等子节点当前未消费，必须审计告警。
-        reportUnconsumedChildren(of: node, consumed: [], pageNumber: pageNumber, warnings: &warnings)
+        // 组合图元本体由 ResourceID 引用的 CompositeGraphicUnit 提供；Clips 已接入真实裁剪，其余子节点仍告警。
+        reportUnconsumedChildren(of: node, consumed: ["Clips"], pageNumber: pageNumber, warnings: &warnings)
         let res = attr(node, "ResourceID") ?? ""
         let boxValue = box(attr(node, "Boundary") ?? attr(node, "BoundBox")) ?? .init(x: 0, y: 0, width: 0, height: 0)
         if res.isEmpty {
@@ -416,7 +426,8 @@ enum OFDParser {
         }
         return OFDCompositeObject(resourceID: res, boundary: boxValue,
                                   ctm: array(attr(node, "CTM")), alpha: double(attr(node, "Alpha")),
-                                  drawParam: attr(node, "DrawParam"))
+                                  drawParam: attr(node, "DrawParam"),
+                                  clips: parseClips(node, objectKind: "CompositeObject", pageNumber: pageNumber, warnings: &warnings))
     }
 
     private static func parseImageObject(_ node: OFDXMLNode, pageNumber: Int?,
@@ -497,7 +508,8 @@ enum OFDParser {
                                    allowComplex: Bool = true) -> OFDColor {
         let alpha = double(node.attributes["Alpha"])
         let base = OFDColor(values: array(node.attributes["Value"]) ?? [],
-                            colorSpace: node.attributes["ColorSpace"], alpha: alpha)
+                            colorSpace: node.attributes["ColorSpace"], alpha: alpha,
+                            index: int(node.attributes["Index"]))
         guard allowComplex else { return base }
         if let gNode = node.children.first(where: { $0.name == "AxialShd" || $0.name == "RadialShd" }) {
             return OFDColor(values: [], colorSpace: node.attributes["ColorSpace"], alpha: alpha,
@@ -544,8 +556,14 @@ enum OFDParser {
             guard let colorNode = children(segment, "Color").first else { continue }
             let color = parseColor(colorNode, pageNumber: pageNumber, warnings: &warnings, depth: depth, allowComplex: false)
             let fallback = segmentNodes.count > 1 ? Double(index) / Double(segmentNodes.count - 1) : 0
-            let position = rawPositions[index] ?? fallback
-            stops.append(.init(position: max(0, min(1, position)), color: color))
+            // 规范：Position 超出 [0,1] 时按未设置处理，而非钳位到端点。
+            let position: Double
+            if let raw = rawPositions[index], raw.isFinite, (0...1).contains(raw) {
+                position = raw
+            } else {
+                position = fallback
+            }
+            stops.append(.init(position: position, color: color))
         }
         stops.sort { $0.position < $1.position }
         let extend = Int(attr(node, "Extend") ?? "0") ?? 0
@@ -641,10 +659,18 @@ enum OFDParser {
     // MARK: 资源文件
 
     private static func loadResources(into resources: inout OFDResources, base: URL, loc: String,
+                                      fallbackBase: URL? = nil,
                                       packageRoot: URL, warnings: inout [String],
                                       pageNumber: Int? = nil) {
         guard !loc.isEmpty else { return }
-        guard let resURL = resolveLoc(packageRoot.path, base, loc) else {
+        var resURL = resolveLoc(packageRoot.path, base, loc)
+        if let fallbackBase,
+           (resURL == nil || !FileManager.default.fileExists(atPath: resURL!.path)),
+           let alternate = resolveLoc(packageRoot.path, fallbackBase, loc),
+           FileManager.default.fileExists(atPath: alternate.path) {
+            resURL = alternate
+        }
+        guard let resURL else {
             addFeatureWarning(&warnings, pageNumber: pageNumber,
                               "资源文件路径「\(loc)」无效或越出包目录，已跳过，依赖的资源将无法正确渲染。")
             return
@@ -741,8 +767,14 @@ enum OFDParser {
                     addFeatureWarning(&warnings, pageNumber: pageNumber,
                                       "颜色空间 \(id) 的类型 \(csType) 暂不支持，已按 RGB 近似。")
                 }
+                if let profile = attr(cs, "Profile"), !profile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    addFeatureWarning(&warnings, pageNumber: pageNumber,
+                                      "颜色空间 \(id) 指定了 ICC 配置文件「\(profile)」，当前未做色彩管理转换。")
+                }
+                let palette = children(children(cs, "Palette").first, "CV").compactMap { array($0.text) }
                 resources.colorSpaces[id] = OFDColorSpace(csType: csType,
-                                                          bits: max(1, min(16, int(attr(cs, "BitsPerComponent")) ?? 8)))
+                                                          bits: max(1, min(16, int(attr(cs, "BitsPerComponent")) ?? 8)),
+                                                          palette: palette)
             }
         }
         for group in res.children where group.name == "CompositeGraphicUnits" {

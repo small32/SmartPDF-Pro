@@ -1,6 +1,30 @@
 import AppKit
 import Foundation
+import ImageIO
 import PDFKit
+
+private enum CBZImageBudget {
+    static let maxPages = 4096
+    static let maxSide = 8192
+    static let maxPixels = 16_000_000
+
+    enum LoadResult {
+        case image(NSImage)
+        case tooLarge
+        case unreadable
+    }
+
+    static func load(_ url: URL) -> LoadResult {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0 else { return .unreadable }
+        guard width <= maxSide, height <= maxSide, width <= maxPixels / height else { return .tooLarge }
+        guard let image = NSImage(contentsOf: url) else { return .unreadable }
+        return .image(image)
+    }
+}
 
 final class DocumentService {
     static let shared = DocumentService()
@@ -50,11 +74,23 @@ final class DocumentService {
                 let files = try FileManager.default.subpathsOfDirectory(atPath: root.path)
                     .filter { !$0.hasPrefix("__MACOSX/") && extensions.contains(($0 as NSString).pathExtension.lowercased()) }
                     .sorted(by: NaturalSort.compare)
+                guard files.count <= CBZImageBudget.maxPages else {
+                    tab.errorMessage = "CBZ 图片数量超过上限（\(CBZImageBudget.maxPages) 页）。"
+                    return tab
+                }
                 let document = PDFDocument()
                 for name in files {
-                    autoreleasepool {
-                        guard let image = NSImage(contentsOf: root.appendingPathComponent(name)), let page = PDFPage(image: image) else { return }
-                        document.insert(page, at: document.pageCount)
+                    switch CBZImageBudget.load(root.appendingPathComponent(name)) {
+                    case .image(let image):
+                        autoreleasepool {
+                            guard let page = PDFPage(image: image) else { return }
+                            document.insert(page, at: document.pageCount)
+                        }
+                    case .tooLarge:
+                        tab.errorMessage = "CBZ 中包含超出像素上限的图片「\(name)」，已拒绝打开。"
+                        return tab
+                    case .unreadable:
+                        continue
                     }
                 }
                 guard document.pageCount > 0 else {
