@@ -52,6 +52,7 @@ final class FB2HTMLCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageH
     let webView: WKWebView
     private let storageKey: String?
     private var loaded = false
+    private var didFinishLoad = false
     private var scrollReporterInstalled = false
     private(set) var scrollRestoreCount = 0
     private var lastNavigationNonce = -1
@@ -79,6 +80,7 @@ final class FB2HTMLCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageH
     func loadIfNeeded(html: String) {
         guard !loaded else { return }
         loaded = true
+        didFinishLoad = false
         scrollReporterInstalled = false
         scrollRestoreCount = 0
         webView.loadHTMLString(html, baseURL: nil)
@@ -96,6 +98,7 @@ final class FB2HTMLCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageH
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard webView === self.webView, !scrollReporterInstalled else { return }
         scrollReporterInstalled = true
+        didFinishLoad = true
         webView.evaluateJavaScript("""
         (function(){var t=null;function send(){var h=document.documentElement;var hgt=Math.max(1,h.scrollHeight-(window.innerHeight||0));window.webkit.messageHandlers.fb2Scroll.postMessage((window.scrollY||h.scrollTop||0)/hgt);}window.addEventListener('scroll',function(){if(t)return;t=setTimeout(function(){t=null;send();},300);});})();
         """, completionHandler: nil)
@@ -115,7 +118,7 @@ final class FB2HTMLCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageH
     func sync(to fragment: String?, nonce: Int) {
         guard nonce != lastNavigationNonce else { return }
         lastNavigationNonce = nonce
-        guard loaded, !webView.isLoading else {
+        guard didFinishLoad else {
             pendingFragment = fragment
             return
         }
@@ -131,7 +134,7 @@ final class FB2HTMLCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageH
         (function(){
           var id = \(literal);
           var el = document.getElementById(id) || document.getElementsByName(id)[0];
-          if (el) { el.scrollIntoView({block: 'start'}); }
+          if (el) { window.scrollTo(0, Math.max(0, el.getBoundingClientRect().top + (window.scrollY || 0))); }
         })();
         """
         webView.evaluateJavaScript(script, completionHandler: nil)

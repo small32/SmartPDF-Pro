@@ -54,6 +54,13 @@ struct WindowSmokeTests {
         }
     }
 
+    private func descendants<T: NSView>(_ type: T.Type, in view: NSView) -> [T] {
+        var result: [T] = []
+        if let match = view as? T { result.append(match) }
+        for child in view.subviews { result.append(contentsOf: descendants(type, in: child)) }
+        return result
+    }
+
     private func splitViews(_ view: NSView) -> [NSSplitView] {
         (view as? NSSplitView).map { [$0] } ?? view.subviews.flatMap(splitViews)
     }
@@ -262,6 +269,127 @@ struct WindowSmokeTests {
             }
         }
         #expect(scrolledTiles.count >= 2, "滚动后应有多个可见缩略图行")
+    }
+
+    @Test func clickingThumbnailSwitchesMainPage() async throws {
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("thumb-click-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("six.pdf")
+        try Self.makeThumbnailTestPDF(pageCount: 6).write(to: url)
+        let tab = DocumentService.shared.makeTab(for: url, preferences: isolated.preferences)
+        defer { tab.cleanupTempDirectory() }
+        let store = DocumentStore()
+        store.tabs = [tab]
+        store.activeTabID = tab.id
+        let host = NSHostingView(rootView: ContentView(preferences: isolated.preferences).environmentObject(store))
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 1200, height: 760),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.order(.below, relativeTo: 0)
+        defer { window.close() }
+        try await waitFor {
+            window.isVisible && descendants(ThumbnailTile.self, in: host).contains { $0.index == 3 }
+                && descendant(BackgroundPDFReaderNSView.self, in: host) != nil
+        }
+        let tile = try #require(descendants(ThumbnailTile.self, in: host).first { $0.index == 3 })
+        let reader = try #require(descendant(BackgroundPDFReaderNSView.self, in: host))
+        #expect(tab.currentPageIndex == 0)
+        let initialOriginY = reader.scrollView.contentView.bounds.origin.y
+        let localPoint = NSPoint(x: tile.bounds.midX, y: tile.bounds.midY)
+        #expect(tile.hitTest(localPoint) === tile, "点击缩略图任意位置应命中整块 tile")
+        #expect(tile.acceptsFirstMouse(for: nil))
+        let event = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: tile.convert(localPoint, to: nil), modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        ))
+        tile.mouseDown(with: event)
+        #expect(tab.currentPageIndex == 3)
+        try await waitFor { reader.scrollView.contentView.bounds.origin.y > initialOriginY + 100 }
+
+        tab.viewMode = .single
+        try await waitFor { reader.coordinator?.layout.frames.count == 1 && reader.coordinator?.layout.frames.first?.index == 3 }
+        let singleTile = try #require(descendants(ThumbnailTile.self, in: host).first { $0.index == 4 })
+        let singleLocal = NSPoint(x: singleTile.bounds.midX, y: singleTile.bounds.midY)
+        let singleEvent = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: singleTile.convert(singleLocal, to: nil),
+            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            eventNumber: 0, clickCount: 1, pressure: 1
+        ))
+        singleTile.mouseDown(with: singleEvent)
+        #expect(tab.currentPageIndex == 4)
+        try await waitFor { reader.coordinator?.layout.frames.first?.index == 4 }
+        #expect(reader.coordinator?.layout.frames.first?.index == 4,
+                "单页模式下点击缩略图必须重建主阅读区为被点击的页")
+    }
+
+    @Test func thumbnailSidebarFollowsReaderScroll() async throws {
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("thumb-follow-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("many.pdf")
+        try Self.makeThumbnailTestPDF(pageCount: 24).write(to: url)
+        let tab = DocumentService.shared.makeTab(for: url, preferences: isolated.preferences)
+        defer { tab.cleanupTempDirectory() }
+        let store = DocumentStore()
+        store.tabs = [tab]
+        store.activeTabID = tab.id
+        let host = NSHostingView(rootView: ContentView(preferences: isolated.preferences).environmentObject(store))
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 1200, height: 760),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.order(.below, relativeTo: 0)
+        defer { window.close() }
+        try await waitFor {
+            window.isVisible && descendant(BackgroundPDFReaderNSView.self, in: host) != nil
+                && descendants(ThumbnailTile.self, in: host).count >= 2
+        }
+        let reader = try #require(descendant(BackgroundPDFReaderNSView.self, in: host))
+        let thumbScroll = try #require(descendant(ThumbnailScrollView.self, in: host))
+        let layout = try #require(reader.coordinator?.layout)
+        let frame = try #require(layout.frames.first { $0.index == 15 })
+        let viewportHeight = reader.scrollView.contentSize.height
+        let targetY = min(max(frame.frame.midY - viewportHeight / 2, 0),
+                          max(0, layout.documentSize.height - viewportHeight))
+        reader.scrollView.contentView.scroll(to: CGPoint(x: 0, y: targetY))
+        reader.scrollView.reflectScrolledClipView(reader.scrollView.contentView)
+        try await waitFor { tab.currentPageIndex == 15 }
+        try await waitFor { descendants(ThumbnailTile.self, in: host).contains { $0.index == 15 } }
+        #expect(thumbScroll.contentView.bounds.origin.y > 100, "主阅读区滚到第 16 页时缩略图栏应跟随滚动")
+
+        // 当前页未变时，用户手动滚动缩略图栏不应被强行拉回。
+        thumbScroll.contentView.scroll(to: .zero)
+        thumbScroll.reflectScrolledClipView(thumbScroll.contentView)
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(thumbScroll.contentView.bounds.origin.y <= 1)
+
+        // 手动滚动清掉跟随标记后，离开再回到同一页仍应重新居中。
+        tab.currentPageIndex = 0
+        try await waitFor { tab.currentPageIndex == 0 && reader.scrollView.contentView.bounds.origin.y < 100 }
+        tab.currentPageIndex = 15
+        let followDeadline = ContinuousClock.now + .seconds(5)
+        while thumbScroll.contentView.bounds.origin.y <= 100, ContinuousClock.now < followDeadline {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        #expect(thumbScroll.contentView.bounds.origin.y > 100,
+                "current=\(tab.currentPageIndex) thumbOrigin=\(thumbScroll.contentView.bounds.origin.y) visibleTiles=\(descendants(ThumbnailTile.self, in: host).map(\.index))")
+
+        // 切换标签后页码观察器必须重绑，新文档的滚动也应带动缩略图栏。
+        let secondTab = DocumentService.shared.makeTab(for: url, preferences: isolated.preferences)
+        defer { secondTab.cleanupTempDirectory() }
+        store.tabs.append(secondTab)
+        store.activeTabID = secondTab.id
+        try await Task.sleep(for: .milliseconds(120))
+        try await waitFor { descendant(BackgroundPDFReaderNSView.self, in: host) != nil }
+        // 切换标签后页码观察器必须重绑，新文档的翻页也应带动缩略图栏。
+        let secondThumbScroll = try #require(descendant(ThumbnailScrollView.self, in: host))
+        secondTab.currentPageIndex = 8
+        try await waitFor { descendants(ThumbnailTile.self, in: host).contains { $0.index == 8 } }
+        #expect(secondThumbScroll.contentView.bounds.origin.y > 100)
     }
 
     @Test func thumbnailSizeFollowsSidebarWidth() async throws {

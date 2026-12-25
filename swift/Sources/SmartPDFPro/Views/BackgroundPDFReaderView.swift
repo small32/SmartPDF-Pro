@@ -409,7 +409,7 @@ extension BackgroundPDFReaderView {
         private weak var tab: DocumentTab?
         private weak var readerView: BackgroundPDFReaderNSView?
         private let store = ContentPageStore.shared
-        private var layout = PDFReaderLayout.empty
+        private(set) var layout = PDFReaderLayout.empty
         private var observers: [NSObjectProtocol] = []
 
         private var lastTabID: UUID?
@@ -466,8 +466,10 @@ extension BackgroundPDFReaderView {
             let documentChanged = tab.id != lastTabID
             let revisionChanged = tab.renderRevision != lastRevision
             let pageChangedExternally = tab.currentPageIndex != lastObservedPage
+            // 单页模式只布局当前页：外部跳页必须重建布局，否则主页面仍显示旧页。
             let layoutChanged = documentChanged || lastViewport != viewport || lastBackingScale != backing
                 || lastViewMode != tab.viewMode || lastZoomMode != tab.zoomMode
+                || (tab.viewMode == .single && pageChangedExternally)
                 || abs(lastCustomScale - tab.scale) > 0.0001
 
             if documentChanged {

@@ -35,6 +35,7 @@ struct ThumbnailsView: NSViewRepresentable {
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.tab = tab
+        context.coordinator.bindTab(tab)
         context.coordinator.thumbnails = thumbnails
         if let document = scrollView.documentView as? ThumbnailListView {
             document.maximumWidth = maxWidth
@@ -54,19 +55,41 @@ struct ThumbnailsView: NSViewRepresentable {
         private var pendingLayout = false
         private var lastCount = -1
         private var lastTabID: UUID?
+        private var lastObservedPage = -1
+        private var shouldFollowPage = false
+        private var observedTabID: UUID?
+        private var isProgrammaticThumbnailScroll = false
+        private var lastClipOriginY: CGFloat?
 
         init(tab: DocumentTab, thumbnails: ThumbnailStore) {
             self.tab = tab
             self.thumbnails = thumbnails
             super.init()
-            pageObserver = tab.objectWillChange.sink { [weak self] in
-                DispatchQueue.main.async { self?.reloadLayout(immediately: false) }
-            }
+            bindTab(tab)
             thumbObserver = thumbnails.objectWillChange.sink { [weak self] in
                 // 存储在主线程通知，立即取图以免下一批渲染结果先淘汰可见页。
                 self?.reloadVisibleTiles()
             }
         }
+
+        /// 协调器在切换标签时可能被复用：页码观察器必须跟着新 tab 重绑。
+        func bindTab(_ tab: DocumentTab) {
+            guard observedTabID != tab.id else { return }
+            observedTabID = tab.id
+            pageObserver = tab.objectWillChange.sink { [weak self] in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    // 立即记录页码变化，避免 30ms 防抖把 A→B→A 合并成“页码未变”而漏掉跟随。
+                    if self.tab.currentPageIndex != self.lastObservedPage {
+                        self.lastObservedPage = self.tab.currentPageIndex
+                        self.shouldFollowPage = true
+                    }
+                    self.reloadLayout(immediately: false)
+                }
+            }
+        }
+
+        func invalidateTrackedPage() { shouldFollowPage = false }
 
         func startObserving() {
             NotificationCenter.default.addObserver(
@@ -94,8 +117,24 @@ struct ThumbnailsView: NSViewRepresentable {
         }
 
         @objc private func viewportDidChange(_ note: Notification) {
-            if note.name == NSView.frameDidChangeNotification { reloadLayout(immediately: false) }
+            if note.name == NSView.frameDidChangeNotification {
+                reloadLayout(immediately: false)
+            } else if let clip = scrollView?.contentView {
+                // 只有滚动位置变化才视作用户主动浏览；窗口缩放只改 bounds.size，不能取消跟随。
+                let originY = clip.bounds.origin.y
+                let originChanged = lastClipOriginY.map { abs($0 - originY) > 0.5 } ?? false
+                lastClipOriginY = originY
+                if originChanged && !isProgrammaticThumbnailScroll { invalidateTrackedPage() }
+            }
             reloadVisibleTiles()
+        }
+
+        private func programmaticScroll(_ clip: NSClipView, to point: CGPoint, in scrollView: NSScrollView) {
+            isProgrammaticThumbnailScroll = true
+            defer { isProgrammaticThumbnailScroll = false }
+            clip.scroll(to: point)
+            scrollView.reflectScrolledClipView(clip)
+            lastClipOriginY = clip.bounds.origin.y
         }
 
         @objc private func applyLayout() {
@@ -103,8 +142,9 @@ struct ThumbnailsView: NSViewRepresentable {
             guard let documentView, let scrollView else { return }
             if lastTabID != tab.id {
                 lastTabID = tab.id
-                scrollView.contentView.scroll(to: .zero)
-                scrollView.reflectScrolledClipView(scrollView.contentView)
+                lastObservedPage = -1
+                shouldFollowPage = true
+                programmaticScroll(scrollView.contentView, to: .zero, in: scrollView)
             }
             let viewport = scrollView.contentView.bounds
             let count = max(0, tab.pageCount)
@@ -114,9 +154,38 @@ struct ThumbnailsView: NSViewRepresentable {
                 lastCount = count
                 documentView.frame = NSRect(x: 0, y: 0, width: max(1, viewport.width), height: height)
             }
+            if tab.currentPageIndex != lastObservedPage {
+                lastObservedPage = tab.currentPageIndex
+                shouldFollowPage = true
+            }
             documentView.tab = tab
             documentView.thumbnails = thumbnails
             documentView.currentPage = tab.currentPageIndex
+            documentView.layoutTiles()
+            ensureCurrentPageVisible(scrollView: scrollView, documentView: documentView)
+        }
+
+        /// 主阅读区滚动改变当前页后，把当前页缩略图滚入视野；当前页未变时不打断用户手动浏览缩略图。
+        private func ensureCurrentPageVisible(scrollView: NSScrollView, documentView: ThumbnailListView) {
+            let index = tab.currentPageIndex
+            let clip = scrollView.contentView
+            let visible = clip.bounds
+            // 零尺寸阶段不能消费 shouldFollowPage，否则窗口取得真实尺寸后同一页不再跟随。
+            guard shouldFollowPage, index >= 0, index < tab.pageCount,
+                  visible.height > 0, visible.width > 0 else { return }
+            shouldFollowPage = false
+            let rowHeight = ThumbnailListView.geometry(
+                width: max(1, visible.width), imageLimit: documentView.maximumWidth
+            ).rowHeight
+            let pageTop = ThumbnailListView.margin + CGFloat(index) * rowHeight
+            let pageBottom = pageTop + rowHeight
+            let safeInset: CGFloat = 8
+            if pageTop >= visible.minY + safeInset, pageBottom <= visible.maxY - safeInset { return }
+            let centered = pageTop + rowHeight / 2 - visible.height / 2
+            let maxY = max(0, documentView.frame.height - visible.height)
+            let target = min(max(centered, 0), maxY)
+            guard abs(target - visible.minY) > 0.5 else { return }
+            programmaticScroll(clip, to: CGPoint(x: visible.minX, y: target), in: scrollView)
             documentView.layoutTiles()
         }
 
@@ -167,7 +236,7 @@ final class ThumbnailListView: NSView {
         dirtyRect.fill()
     }
 
-    private static func geometry(width: CGFloat, imageLimit: CGFloat? = nil) -> (image: CGSize, rowHeight: CGFloat) {
+    static func geometry(width: CGFloat, imageLimit: CGFloat? = nil) -> (image: CGSize, rowHeight: CGFloat) {
         let wrappedWidth = max(width, Self.minimumWidth)
         let cap = max(1, imageLimit ?? maximumWidth)
         let imageWidth = min(cap, wrappedWidth - Self.horizontalMargin * 2)
@@ -208,6 +277,7 @@ final class ThumbnailListView: NSView {
 
     func layoutTiles() {
         guard let tab, let thumbnails else { return }
+        currentPage = tab.currentPageIndex
         let total = max(0, tab.pageCount)
         let width = max(bounds.width, Self.minimumWidth)
         let imageSize = Self.geometry(width: width, imageLimit: maximumWidth).image
@@ -224,6 +294,7 @@ final class ThumbnailListView: NSView {
                                width: imageSize.width, height: rowHeight)
             let tile = tiles[index] ?? ThumbnailTile(tab: tab, index: index)
             if tiles[index] == nil {
+                tile.owner = self
                 addSubview(tile)
                 tiles[index] = tile
             }
@@ -248,6 +319,8 @@ final class ThumbnailListView: NSView {
 @MainActor
 final class ThumbnailTile: NSView {
     let index: Int
+    weak var owner: ThumbnailListView?
+    weak var tab: DocumentTab?
     private let imageView = NSImageView()
     private let placeholder = NSView()
     private let pageLabel = NSTextField(labelWithString: "")
@@ -282,6 +355,19 @@ final class ThumbnailTile: NSView {
 
     override var isFlipped: Bool { true }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        bounds.contains(point) ? self : nil
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        super.mouseDown(with: event)
+        guard let tab else { return }
+        tab.goToPage(index)
+        owner?.layoutTiles()
+    }
+
     override func layout() {
         imageView.frame = CGRect(x: 0, y: 0, width: imageWidth, height: imageHeight)
         placeholder.frame = imageView.frame
@@ -289,6 +375,7 @@ final class ThumbnailTile: NSView {
     }
 
     func update(tab: DocumentTab, thumbnails: ThumbnailStore, isCurrent: Bool, imageSize: CGSize) {
+        self.tab = tab
         let size = CGSize(width: max(1, imageSize.width), height: max(1, imageSize.height))
         if abs(imageWidth - size.width) > 0.5 || abs(imageHeight - size.height) > 0.5 {
             imageWidth = size.width
