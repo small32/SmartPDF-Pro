@@ -390,8 +390,15 @@ final class UpdateService: ObservableObject {
     }
 
     func cancelDownload() {
+        // 哈希计算与 ssh-keygen 在 detached 任务中无法即时响应取消：立即递增代次并复位状态，
+        // 让运行中的任务在提交暂存前因代次不匹配而退出，避免重试被旧状态卡死。
+        downloadGeneration += 1
         downloadHandle?.cancel()
+        downloadHandle = nil
         discardStagedPackage()
+        isDownloading = false
+        infoMessage = "已取消下载。"
+        downloadProgress = nil
         transferredBytes = 0
         bytesPerSecond = 0
     }
@@ -422,6 +429,7 @@ final class UpdateService: ObservableObject {
         let version = staged.version
         let archiveURL = staged.archiveURL
         setWindowsEnabled(false, keeping: nil)
+        beginInstallInputGuard()
         let panel = InstallProgressDialog()
         installPanel = panel
         panel.show()
@@ -446,6 +454,7 @@ final class UpdateService: ObservableObject {
         installPanel?.close()
         installPanel = nil
         setWindowsEnabled(true, keeping: nil)
+        endInstallInputGuard()
         isInstalling = false
         guard success else {
             if let message {
@@ -469,8 +478,45 @@ final class UpdateService: ObservableObject {
 
     /// 安装事务期间禁用所有窗口，防止用户在启动确认前继续编辑。
     private func setWindowsEnabled(_ enabled: Bool, keeping panel: NSWindow?) {
-        for window in NSApp.windows where window !== panel && window.isVisible {
-            window.ignoresMouseEvents = !enabled
+        // 恢复时必须遍历所有窗口：安装期间被隐藏或移走的窗口若仍保持 ignoresMouseEvents，
+        // 安装失败后就永久无法点击。
+        for window in NSApp.windows where window !== panel {
+            if enabled {
+                window.ignoresMouseEvents = false
+            } else if window.isVisible {
+                window.ignoresMouseEvents = true
+            }
+        }
+    }
+
+    private var installInputMonitor: Any?
+
+    private func beginInstallInputGuard() {
+        guard installInputMonitor == nil else { return }
+        installInputMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
+        ) { [weak self] event in
+            guard let self, self.isInstalling else { return event }
+            return nil
+        }
+    }
+
+    private func endInstallInputGuard() {
+        guard let monitor = installInputMonitor else { return }
+        NSEvent.removeMonitor(monitor)
+        installInputMonitor = nil
+    }
+
+    /// 启动清理上次崩溃遗留的暂存 ZIP（最多 256MB/个），仅清理一小时前的旧副本。
+    static func cleanStaleStagedArchives(now: Date = Date(), olderThan: TimeInterval = 3600) {
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory())
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return }
+        for name in names where name.hasPrefix("smartpdf-update-") && name.hasSuffix(".zip") {
+            let url = folder.appendingPathComponent(name)
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let modified = attrs[.modificationDate] as? Date,
+                  now.timeIntervalSince(modified) > olderThan else { continue }
+            try? FileManager.default.removeItem(at: url)
         }
     }
 

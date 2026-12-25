@@ -876,3 +876,79 @@ final class MOBIBookParser {
         return result
     }
 }
+
+/// 从 MOBI 生成的 HTML 标题中提取目录，并为缺少 id 的标题补上稳定锚点。
+enum MOBIHTMLTOC {
+    static func extractAndAnnotate(_ html: String, fallbackTitle: String) -> (html: String, toc: [EPUBTOCEntry]) {
+        let ns = html as NSString
+        var existingIDs: Set<String> = []
+        if let idRegex = try? NSRegularExpression(pattern: "\\bid\\s*=\\s*[\"']([^\"']+)[\"']", options: [.caseInsensitive]) {
+            for match in idRegex.matches(in: html, range: NSRange(location: 0, length: ns.length)) where match.numberOfRanges >= 2 {
+                existingIDs.insert(ns.substring(with: match.range(at: 1)))
+            }
+        }
+        let headingRegex = try? NSRegularExpression(pattern: "<h([1-6])([^>]*)>([\\s\\S]*?)</h\\1>", options: [.caseInsensitive])
+        // 仅收录正文区标题，排除封面元数据里的书名 h1。
+        let contentStart = html.range(of: "<div class=\"mobi-content\">")?.upperBound.utf16Offset(in: html) ?? 0
+        let contentEnd = html.range(of: "<div class=\"mobi-notice\">")?.lowerBound.utf16Offset(in: html)
+            ?? html.range(of: "</body>", options: [.caseInsensitive])?.lowerBound.utf16Offset(in: html)
+            ?? ns.length
+        let searchRange = NSRange(location: min(contentStart, ns.length), length: max(0, contentEnd - min(contentStart, ns.length)))
+        var replacements: [(NSRange, String)] = []
+        var links: [(level: Int, title: String, fragment: String)] = []
+        var counter = 0
+        for match in headingRegex?.matches(in: html, range: searchRange) ?? [] {
+            guard match.numberOfRanges >= 4 else { continue }
+            let level = Int(ns.substring(with: match.range(at: 1))) ?? 1
+            let attrs = ns.substring(with: match.range(at: 2))
+            let inner = ns.substring(with: match.range(at: 3))
+            let stripped = inner.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+            let title = EPUBTitleScanner.decodeEntities(stripped)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            guard !title.isEmpty else { continue }
+            let existingID = idRegexFirst(attrs)
+            let fragment: String
+            var generatedID: String?
+            if let existingID, !existingID.isEmpty {
+                fragment = existingID
+            } else {
+                var candidate = ""
+                repeat {
+                    counter += 1
+                    candidate = "smartpdf-sec-\(counter)"
+                } while existingIDs.contains(candidate)
+                generatedID = candidate
+                fragment = candidate
+            }
+            existingIDs.insert(fragment)
+            let idAttribute = generatedID != nil ? " id=\"\(fragment)\"" : ""
+            replacements.append((match.range, "<h\(level)\(idAttribute)\(attrs)>\(inner)</h\(level)>"))
+            links.append((level, title, fragment))
+        }
+        var output = ns
+        for (range, replacement) in replacements.reversed() {
+            output = output.replacingCharacters(in: range, with: replacement) as NSString
+        }
+        return (output as String, buildTree(links: links, fallbackTitle: fallbackTitle))
+    }
+
+    private static func idRegexFirst(_ attrs: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: "\\bid\\s*=\\s*[\"']([^\"']+)[\"']", options: [.caseInsensitive]),
+              let match = regex.firstMatch(in: attrs, range: NSRange(location: 0, length: (attrs as NSString).length)),
+              match.numberOfRanges >= 2 else { return nil }
+        return (attrs as NSString).substring(with: match.range(at: 1))
+    }
+
+    private static func buildTree(links: [(level: Int, title: String, fragment: String)],
+                                  fallbackTitle: String) -> [EPUBTOCEntry] {
+        guard !links.isEmpty else {
+            return [EPUBTOCEntry(id: "mobi-body", title: fallbackTitle, chapterIndex: 0, fragment: nil, children: [])]
+        }
+        let baseLevel = links.map(\.level).min() ?? 1
+        return BookTOCBuilder.build(links.enumerated().map { index, link in
+            BookTOCBuilder.Link(id: "mobi-toc-\(index)", title: link.title,
+                                chapterIndex: 0, fragment: link.fragment, depth: link.level - baseLevel)
+        })
+    }
+}

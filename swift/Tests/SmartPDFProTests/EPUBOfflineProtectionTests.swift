@@ -35,7 +35,7 @@ struct EPUBOfflineProtectionTests {
 
     private func makeBook(files: [String: String]) throws -> EPUBBook {
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("EPUBOffline-\\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("EPUBOffline-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         for (relative, content) in files {
             let url = root.appendingPathComponent(relative)
@@ -243,5 +243,73 @@ struct EPUBOfflineProtectionTests {
                                  frameURL: book.chapters[1].fileURL, isMainFrame: true)
         #expect(abs(EPUBReadingPosition.savedScrollFraction(key: key, chapterIndex: 1) - 0.25) < 0.001)
         #expect(abs(EPUBReadingPosition.savedScrollFraction(key: key, chapterIndex: 0) - 0.8) < 0.001)
+    }
+
+    @Test(.enabled(if: Self.webTestsEnabled, "需要 PRINT_WEB_TESTS=1（WebKit 实测）"))
+    func tocAnchorScrollsToTargetWithoutReloadingChapter() async throws {
+        let body = "<div style=\"height:1600px\"></div><h2 id=\"sec2\">目标小节</h2><div style=\"height:600px\"></div>"
+        let book = try makeBook(files: [
+            "META-INF/container.xml": """
+            <container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>
+            """,
+            "OEBPS/content.opf": """
+            <package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>t</dc:title></metadata><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>
+            """,
+            "OEBPS/ch1.xhtml": "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body>\(body)</body></html>"
+        ])
+        defer { try? FileManager.default.removeItem(at: book.rootURL) }
+        let coordinator = ChapterWebViewCoordinator(book: book, storageKey: nil)
+        coordinator.compileOfflineRules = { await compileRealOfflineRules() }
+        await coordinator.installOfflineProtection()
+        coordinator.sync(to: 0, fragment: "sec2", nonce: 1)
+        let deadline = Date().addingTimeInterval(5)
+        while coordinator.webView.isLoading && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        #expect(coordinator.webView.url != nil)
+        // 锚点脚本在 didFinish 中执行，等待一次主线程排空后读取滚动位置。
+        var scrollY = 0.0
+        let scrollDeadline = Date().addingTimeInterval(3)
+        while Date() < scrollDeadline {
+            scrollY = (try await coordinator.webView.evaluateJavaScript("window.scrollY") as? Double) ?? 0
+            if scrollY > 1000 { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(scrollY > 1000, "目录锚点应滚动到目标小节，实际 scrollY=\(scrollY)")
+        let firstNavigation = coordinator.currentNavigation
+        coordinator.sync(to: 0, fragment: "sec2", nonce: 2)
+        #expect(coordinator.currentNavigation === firstNavigation, "同章节锚点跳转不应重新加载页面")
+    }
+
+    @Test(.enabled(if: Self.webTestsEnabled, "需要 PRINT_WEB_TESTS=1（WebKit 实测）"))
+    func tocAnchorChosenDuringOfflineRuleInstallationIsPreserved() async throws {
+        let body = "<div style=\"height:1600px\"></div><h2 id=\"sec2\">目标小节</h2><div style=\"height:600px\"></div>"
+        let book = try makeBook(files: [
+            "META-INF/container.xml": """
+            <container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>
+            """,
+            "OEBPS/content.opf": """
+            <package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>t</dc:title></metadata><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>
+            """,
+            "OEBPS/ch1.xhtml": "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body>\(body)</body></html>"
+        ])
+        defer { try? FileManager.default.removeItem(at: book.rootURL) }
+        let coordinator = ChapterWebViewCoordinator(book: book, storageKey: nil)
+        coordinator.compileOfflineRules = { await compileRealOfflineRules() }
+        // 规则尚未安装时点击目录锚点，先进入待处理状态。
+        coordinator.sync(to: 0, fragment: "sec2", nonce: 1)
+        await coordinator.installOfflineProtection()
+        let deadline = Date().addingTimeInterval(5)
+        while coordinator.webView.isLoading && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        var scrollY = 0.0
+        let scrollDeadline = Date().addingTimeInterval(3)
+        while Date() < scrollDeadline {
+            scrollY = (try await coordinator.webView.evaluateJavaScript("window.scrollY") as? Double) ?? 0
+            if scrollY > 1000 { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(scrollY > 1000, "离线规则安装完成后不得抹掉待跳转锚点，实际 scrollY=\(scrollY)")
     }
 }

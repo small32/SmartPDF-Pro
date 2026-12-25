@@ -72,100 +72,61 @@ enum EPUBReadingPosition {
     }
 }
 
-final class EPUBReaderModel: ObservableObject {
-    @Published var chapterIndex: Int
-    @Published var showWarnings = false
-
-    private let chapterCount: Int
-    private let book: EPUBBook
-
-    init(book: EPUBBook, storageKey: String?) {
-        self.book = book
-        chapterCount = book.chapters.count
-        let saved = storageKey.flatMap { EPUBReadingPosition.savedChapterIndex(key: $0) } ?? 0
-        chapterIndex = min(max(saved, 0), max(chapterCount - 1, 0))
-    }
-
-    var canGoPrevious: Bool { chapterIndex > 0 }
-    var canGoNext: Bool { chapterIndex < chapterCount - 1 }
-
-    func title(at index: Int) -> String {
-        guard book.chapters.indices.contains(index) else { return "目录" }
-        return book.chapters[index].title
-    }
-
-    func goTo(_ index: Int) {
-        chapterIndex = min(max(index, 0), max(chapterCount - 1, 0))
-    }
-}
-
 struct EPUBReaderView: View {
+    @ObservedObject var tab: DocumentTab
     let book: EPUBBook
-    var storageKey: String? = nil
+    private final class WarningState: ObservableObject { @Published var show = false }
+    @StateObject private var warningState = WarningState()
 
-    @StateObject private var model: EPUBReaderModel
-
-    init(book: EPUBBook, storageKey: String? = nil) {
-        self.book = book
-        self.storageKey = storageKey
-        _model = StateObject(wrappedValue: EPUBReaderModel(book: book, storageKey: storageKey))
-    }
+    private var storageKey: String { tab.url.absoluteString }
+    private var chapterIndex: Int { tab.bookChapterIndex }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Button {
-                    model.goTo(model.chapterIndex - 1)
+                    tab.selectBookChapter(chapterIndex - 1)
                 } label: {
                     Image(systemName: "chevron.left")
                 }
-                .disabled(!model.canGoPrevious)
+                .disabled(chapterIndex <= 0)
                 .help("上一章")
 
-                Menu {
-                    ForEach(Array(book.chapters.enumerated()), id: \.offset) { index, chapter in
-                        Button {
-                            model.goTo(index)
-                        } label: {
-                            if index == model.chapterIndex {
-                                Label(chapter.title, systemImage: "checkmark")
-                            } else {
-                                Text(chapter.title)
-                            }
-                        }
-                    }
+                Button {
+                    tab.isSidebarPresented = true
                 } label: {
                     HStack(spacing: 4) {
-                        Text(model.title(at: model.chapterIndex))
+                        Text(book.chapters.indices.contains(chapterIndex) ? book.chapters[chapterIndex].title : "目录")
                             .lineLimit(1)
                         Image(systemName: "list.bullet")
                     }
+                    .frame(maxWidth: 320)
                 }
-                .menuStyle(.borderlessButton)
-                .frame(maxWidth: 320)
+                .buttonStyle(.plain)
+                .help("打开左侧目录")
 
                 Button {
-                    model.goTo(model.chapterIndex + 1)
+                    tab.selectBookChapter(chapterIndex + 1)
                 } label: {
                     Image(systemName: "chevron.right")
                 }
-                .disabled(!model.canGoNext)
+                .disabled(chapterIndex >= book.chapters.count - 1)
                 .help("下一章")
 
-                Text("第 \(model.chapterIndex + 1) / \(book.chapters.count) 章")
+                Text("第 \(chapterIndex + 1) / \(book.chapters.count) 章")
                     .fixedSize()
 
                 Spacer()
 
                 if !book.warnings.isEmpty {
                     Button {
-                        model.showWarnings.toggle()
+                        warningState.show.toggle()
                     } label: {
                         Image(systemName: "exclamationmark.triangle")
                             .foregroundColor(.orange)
                     }
                     .help("解析警告 \(book.warnings.count) 条")
-                    .popover(isPresented: $model.showWarnings) {
+                    .popover(isPresented: $warningState.show) {
                         ScrollView {
                             VStack(alignment: .leading, spacing: 6) {
                                 ForEach(book.warnings, id: \.self) { warning in
@@ -184,18 +145,24 @@ struct EPUBReaderView: View {
             Divider()
 
             ChapterWebView(
+                tab: tab,
                 book: book,
-                chapterIndex: model.chapterIndex,
-                storageKey: storageKey
+                chapterIndex: chapterIndex,
+                storageKey: storageKey,
+                targetFragment: tab.bookAnchorFragment,
+                navigationNonce: tab.bookNavigationNonce
             )
         }
     }
 }
 
 private struct ChapterWebView: NSViewRepresentable {
+    @ObservedObject var tab: DocumentTab
     let book: EPUBBook
     let chapterIndex: Int
     let storageKey: String?
+    var targetFragment: String? = nil
+    var navigationNonce: Int = 0
 
     func makeNSView(context: Context) -> WKWebView {
         // 先异步安装解析前离线规则，安装完成后 coordinator 才加载最新待处理章节。
@@ -208,8 +175,17 @@ private struct ChapterWebView: NSViewRepresentable {
 
     func updateNSView(_ webView: WKWebView, context: Context) {
         let coordinator = context.coordinator
+        let observedTab = self.tab
+        coordinator.onChapterNavigation = { [weak observedTab] target, fragment in
+            // 章节内链由 WebView 自己处理，同步标签的目录高亮与跳转代次。
+            guard let observedTab else { return 0 }
+            observedTab.bookChapterIndex = target
+            observedTab.bookAnchorFragment = fragment
+            observedTab.bookNavigationNonce &+= 1
+            return observedTab.bookNavigationNonce
+        }
         Task { @MainActor in
-            coordinator.sync(to: chapterIndex)
+            coordinator.sync(to: chapterIndex, fragment: targetFragment, nonce: navigationNonce)
         }
     }
 
@@ -267,6 +243,10 @@ final class ChapterWebViewCoordinator: NSObject, WKNavigationDelegate, WKScriptM
     private var scrollReporterInstalled = false
     private(set) var pendingRestoreFraction: Double = 0
     private var pendingChapterIndex: Int?
+    private var pendingFragment: String?
+    private var pendingNonce = 0
+    private(set) var lastNavigationNonce = -1
+    var onChapterNavigation: ((Int, String?) -> Int)?
     private var ruleListInstalled = false
     /// 离线规则编译失败时禁止加载任何章节，避免以无保护 WebView 访问远程资源。
     private(set) var protectionFailed = false
@@ -303,7 +283,12 @@ final class ChapterWebViewCoordinator: NSObject, WKNavigationDelegate, WKScriptM
             ruleListInstalled = true
             if let target = pendingChapterIndex {
                 pendingChapterIndex = nil
-                sync(to: target)
+                let fragment = pendingFragment
+                let nonce = pendingNonce
+                pendingFragment = nil
+                // sync→loadChapter 会把 fragment 写回 pendingFragment 供 didFinish 滚动，
+                // 因此必须在调用前清空，不能在调用后抹掉它。
+                sync(to: target, fragment: fragment, nonce: nonce)
             }
         } else {
             ruleListInstalled = false
@@ -313,19 +298,31 @@ final class ChapterWebViewCoordinator: NSObject, WKNavigationDelegate, WKScriptM
     }
 
     @MainActor
-    func sync(to index: Int) {
-        guard book.chapters.indices.contains(index), index != currentChapterIndex else { return }
+    func sync(to index: Int, fragment: String? = nil, nonce: Int = 0) {
+        guard book.chapters.indices.contains(index) else { return }
         guard ruleListInstalled else {
             pendingChapterIndex = index
+            pendingFragment = fragment
+            pendingNonce = nonce
             return
         }
-        loadChapter(index)
+        if index == currentChapterIndex {
+            guard nonce != lastNavigationNonce else { return }
+            lastNavigationNonce = nonce
+            pendingFragment = fragment
+            if let fragment { scrollToFragment(fragment) }
+            else { webView.evaluateJavaScript("window.scrollTo(0, 0);", completionHandler: nil) }
+            return
+        }
+        lastNavigationNonce = nonce
+        loadChapter(index, fragment: fragment)
     }
 
     @MainActor
-    private func loadChapter(_ index: Int) {
+    private func loadChapter(_ index: Int, fragment: String? = nil) {
         guard book.chapters.indices.contains(index), index != currentChapterIndex else { return }
         currentChapterIndex = index
+        pendingFragment = fragment
         scrollGeneration &+= 1
         scrollReporterInstalled = false
         let chapter = book.chapters[index]
@@ -378,10 +375,30 @@ final class ChapterWebViewCoordinator: NSObject, WKNavigationDelegate, WKScriptM
             scrollReporterInstalled = true
             webView.evaluateJavaScript(Self.scrollReporter(generation: scrollGeneration), completionHandler: nil)
         }
+        if let fragment = pendingFragment {
+            pendingFragment = nil
+            pendingRestoreFraction = 0
+            scrollToFragment(fragment)
+            return
+        }
         let fraction = pendingRestoreFraction
         pendingRestoreFraction = 0
         guard fraction > 0.02 else { return }
         let script = "window.scrollTo(0, Math.max(0, (document.documentElement.scrollHeight - (window.innerHeight || 0)) * \(fraction)));"
+        webView.evaluateJavaScript(script, completionHandler: nil)
+    }
+
+    @MainActor
+    private func scrollToFragment(_ fragment: String) {
+        let data = (try? JSONEncoder().encode(fragment)) ?? Data("\"\"".utf8)
+        let literal = String(data: data, encoding: .utf8) ?? "\"\""
+        let script = """
+        (function(){
+          var id = \(literal);
+          var el = document.getElementById(id) || document.getElementsByName(id)[0];
+          if (el) { el.scrollIntoView({block: 'start'}); }
+        })();
+        """
         webView.evaluateJavaScript(script, completionHandler: nil)
     }
 
@@ -394,12 +411,23 @@ final class ChapterWebViewCoordinator: NSObject, WKNavigationDelegate, WKScriptM
             decisionHandler(.cancel)
             return
         }
-        if navigationAction.sourceFrame.isMainFrame,
-           let target = book.chapters.firstIndex(where: { $0.fileURL.standardizedFileURL.path == url.standardizedFileURL.path }),
-           target != currentChapterIndex {
-            // 章节内链交给 sync 统一处理，避免页面已换章而阅读器状态仍停留在旧章节。
+        guard navigationAction.sourceFrame.isMainFrame,
+              let target = book.chapters.firstIndex(where: { $0.fileURL.standardizedFileURL.path == url.standardizedFileURL.path }) else {
+            decisionHandler(.allow)
+            return
+        }
+        let fragment = url.fragment.map { $0.removingPercentEncoding ?? $0 }
+        if target != currentChapterIndex {
+            // 章节内链交给 sync 统一处理，保留 #锚点并同步目录高亮。
             decisionHandler(.cancel)
-            Task { @MainActor in self.sync(to: target) }
+            let nonce = onChapterNavigation?(target, fragment) ?? (lastNavigationNonce + 1)
+            Task { @MainActor in self.sync(to: target, fragment: fragment, nonce: nonce) }
+            return
+        }
+        if let fragment {
+            decisionHandler(.cancel)
+            _ = onChapterNavigation?(target, fragment)
+            Task { @MainActor in self.scrollToFragment(fragment) }
             return
         }
         decisionHandler(.allow)

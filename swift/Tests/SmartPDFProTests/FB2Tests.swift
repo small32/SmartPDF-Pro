@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import WebKit
 import Testing
 @testable import SmartPDFPro
 
@@ -31,6 +32,75 @@ struct FB2Tests {
         #expect(html.contains("<em>强调</em>"))
         #expect(!html.contains("<script>alert(1)</script>"))
         #expect(html.contains("&lt;script&gt;"))
+    }
+
+    @Test func exportHTMLWithTOCBuildsNestedAnchors() throws {
+        let xml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">
+          <description><title-info><book-title>目录测试</book-title></title-info></description>
+          <body>
+            <section><title>第一章</title><p>正文</p>
+              <section><title>第一节</title><p>小节</p></section>
+            </section>
+            <section><title>第二章</title><p>正文二</p></section>
+          </body>
+        </FictionBook>
+        """
+        let book = try FB2Parser.parse(data: Data(xml.utf8))
+        let exported = book.exportHTMLWithTOC()
+        #expect(exported.toc.map(\.title) == ["第一章", "第二章"])
+        let first = try #require(exported.toc.first)
+        #expect(first.children.map(\.title) == ["第一节"])
+        let firstID = try #require(first.fragment)
+        let childID = try #require(first.children.first?.fragment)
+        #expect(exported.html.contains("id=\"\(firstID)\""))
+        #expect(exported.html.contains("id=\"\(childID)\""))
+    }
+
+    @MainActor @Test func readerHTMLUsesSameAnchorsAsTOC() throws {
+        let xml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">
+          <description><title-info><book-title>锚点一致</book-title></title-info></description>
+          <body><section><title>第一章</title><p>正文</p></section></body>
+        </FictionBook>
+        """
+        let book = try FB2Parser.parse(data: Data(xml.utf8))
+        let exported = book.exportHTMLWithTOC()
+        let fragment = try #require(exported.toc.first?.fragment)
+        #expect(FB2HTMLCache(book: book).html.contains("id=\"\(fragment)\""))
+    }
+
+    @MainActor @Test(.enabled(if: ProcessInfo.processInfo.environment["PRINT_WEB_TESTS"] == "1", "需要 PRINT_WEB_TESTS=1（WebKit 实测）"))
+    func tocAnchorSelectedWhileLoadingIsAppliedAfterFinish() async throws {
+        let paragraphs = String(repeating: "<p>测试段落内容</p>\n", count: 140)
+        let xml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">
+          <description><title-info><book-title>滚动测试</book-title></title-info></description>
+          <body><section><title>第一章</title><p>\(paragraphs)</p></section>
+          <section><title>目标章节</title><p>目标</p></section></body>
+        </FictionBook>
+        """
+        let book = try FB2Parser.parse(data: Data(xml.utf8))
+        let toc = book.exportHTMLWithTOC().toc
+        let target = try #require(toc.last?.fragment)
+        let coordinator = FB2HTMLCoordinator(storageKey: nil)
+        coordinator.loadIfNeeded(html: FB2HTMLCache(book: book).html)
+        coordinator.sync(to: target, nonce: 1)
+        let deadline = Date().addingTimeInterval(5)
+        while coordinator.webView.isLoading && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        var scrollY = 0.0
+        let scrollDeadline = Date().addingTimeInterval(3)
+        while Date() < scrollDeadline {
+            scrollY = (try await coordinator.webView.evaluateJavaScript("window.scrollY") as? Double) ?? 0
+            if scrollY > 100 { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(scrollY > 100, "加载中点击的目录锚点应在 didFinish 后生效，实际 scrollY=\(scrollY) target=\(target)")
     }
 
     private static func onePixelPNG() throws -> Data {

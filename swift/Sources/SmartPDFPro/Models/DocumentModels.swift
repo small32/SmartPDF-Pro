@@ -162,6 +162,12 @@ final class DocumentTab: ObservableObject, Identifiable {
     var isBookmarkPanelPresented: Bool { isSidebarPresented && sidebarTab == .bookmarks }
     @Published var isSidebarPresented = true
     @Published var sidebarTab: SidebarTab = .thumbnails
+    /// 所有支持格式的左侧目录条目；PDF 使用书签/缩略图侧栏，电子书与 HTML 书籍复用目录侧栏。
+    @Published var tocEntries: [EPUBTOCEntry] = []
+    /// 目录当前章节与锚点；由目录侧栏和阅读器共享，避免重复状态。
+    @Published var bookChapterIndex = 0
+    @Published var bookAnchorFragment: String?
+    @Published var bookNavigationNonce = 0
     @Published var sidebarWidth: CGFloat = Preferences.defaultSidebarWidth
     /// 侧栏宽度只在首次套用偏好时初始化；切换标签不得覆盖已打开文档各自的宽度。
     var didInitializeSidebarWidth = false
@@ -178,6 +184,18 @@ final class DocumentTab: ObservableObject, Identifiable {
 
     func toggleSidebar() {
         isSidebarPresented.toggle()
+    }
+
+    func selectBookChapter(_ index: Int, fragment: String? = nil) {
+        let limit = epub?.chapters.count ?? 1
+        let clamped = min(max(index, 0), max(limit - 1, 0))
+        bookChapterIndex = clamped
+        bookAnchorFragment = fragment
+        bookNavigationNonce &+= 1
+    }
+
+    func selectTOCEntry(_ entry: EPUBTOCEntry) {
+        selectBookChapter(entry.chapterIndex ?? 0, fragment: entry.fragment)
     }
 
     func selectSidebarTab(_ tab: SidebarTab) {

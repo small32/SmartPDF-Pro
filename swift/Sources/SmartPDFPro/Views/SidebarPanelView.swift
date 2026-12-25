@@ -42,33 +42,135 @@ struct SidebarPanelView: View {
     }
 }
 
-/// 侧栏收起时保留两个标签入口，与原先“书签”按钮功能一致，也可直接打开缩略图。
+/// 电子书/HTML 书籍左侧目录：直接复用 PDF 侧栏的 NSSplitView 宽度、拖动保存与折叠策略。
+struct DocumentTOCView: View {
+    @ObservedObject var tab: DocumentTab
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("目录").font(.headline)
+                Spacer()
+                Button { tab.toggleSidebar() } label: {
+                    Image(systemName: "sidebar.left")
+                }
+                .buttonStyle(.plain)
+                .help("隐藏目录侧栏")
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 8)
+            Divider()
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(tab.tocEntries) { entry in
+                        EPUBTOCEntryRow(tab: tab, entry: entry, depth: 0)
+                    }
+                }
+                .padding(8)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(Color(NSColor.controlBackgroundColor))
+        .clipped()
+    }
+}
+
+private struct EPUBTOCEntryRow: View {
+    @ObservedObject var tab: DocumentTab
+    let entry: EPUBTOCEntry
+    let depth: Int
+    private final class ExpansionState: ObservableObject { @Published var value = true }
+    @StateObject private var expansion = ExpansionState()
+
+    private var isActive: Bool {
+        guard let index = entry.chapterIndex, index == tab.bookChapterIndex else { return false }
+        if let fragment = entry.fragment { return tab.bookAnchorFragment == fragment }
+        return tab.bookAnchorFragment == nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 4) {
+                if entry.children.isEmpty {
+                    Spacer().frame(width: 16)
+                } else {
+                    Button { expansion.value.toggle() } label: {
+                        Image(systemName: expansion.value ? "chevron.down" : "chevron.right")
+                            .frame(width: 16)
+                    }
+                    .buttonStyle(.plain)
+                    .help(expansion.value ? "折叠子目录" : "展开子目录")
+                }
+                Button {
+                    if let index = entry.chapterIndex {
+                        tab.selectTOCEntry(entry)
+                    }
+                } label: {
+                    Text(entry.title)
+                        .font(isActive ? .callout.bold() : .callout)
+                        .foregroundColor(isActive ? .accentColor : .primary)
+                        .lineLimit(3)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.plain)
+                .help(entry.title)
+            }
+            .padding(.leading, CGFloat(depth) * 12)
+            .padding(.vertical, 3)
+            .padding(.horizontal, 4)
+            .background(isActive ? Color.accentColor.opacity(0.12) : Color.clear)
+            .cornerRadius(4)
+            if expansion.value && !entry.children.isEmpty {
+                ForEach(entry.children) { child in
+                    EPUBTOCEntryRow(tab: tab, entry: child, depth: depth + 1)
+                }
+            }
+        }
+    }
+}
+
+/// 侧栏收起时保留入口，与原先“书签”按钮功能一致，也可直接打开缩略图或 EPUB 目录。
 struct SidebarCollapsedStrip: View {
     @ObservedObject var tab: DocumentTab
 
     var body: some View {
         VStack(spacing: 10) {
             Spacer(minLength: 8)
-            Button {
-                tab.selectSidebarTab(.bookmarks)
-            } label: {
-                VStack(spacing: 5) {
-                    Image(systemName: "bookmark")
-                    Text("书签").font(.caption)
+            if tab.pdfDocument == nil && !tab.tocEntries.isEmpty {
+                Button {
+                    tab.toggleSidebar()
+                } label: {
+                    VStack(spacing: 5) {
+                        Image(systemName: "list.bullet")
+                        Text("目录").font(.caption)
+                    }
+                    .frame(maxWidth: .infinity)
                 }
-                .frame(maxWidth: .infinity)
-            }
-            .help("打开书签标签页")
-            Button {
-                tab.selectSidebarTab(.thumbnails)
-            } label: {
-                VStack(spacing: 5) {
-                    Image(systemName: "square.grid.2x2")
-                    Text("缩略图").font(.caption)
+                .help("打开目录侧栏")
+            } else {
+                Button {
+                    tab.selectSidebarTab(.bookmarks)
+                } label: {
+                    VStack(spacing: 5) {
+                        Image(systemName: "bookmark")
+                        Text("书签").font(.caption)
+                    }
+                    .frame(maxWidth: .infinity)
                 }
-                .frame(maxWidth: .infinity)
+                .help("打开书签标签页")
+                Button {
+                    tab.selectSidebarTab(.thumbnails)
+                } label: {
+                    VStack(spacing: 5) {
+                        Image(systemName: "square.grid.2x2")
+                        Text("缩略图").font(.caption)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .help("打开缩略图标签页")
             }
-            .help("打开缩略图标签页")
             Spacer()
         }
         .buttonStyle(.plain)

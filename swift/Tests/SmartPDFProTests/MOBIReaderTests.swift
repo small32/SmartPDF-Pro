@@ -210,6 +210,20 @@ enum MobiFixture {
 struct MOBIReaderTests {
     // MARK: - 基本解析
 
+    @Test func headingTOCBuildsHierarchyWithStableAnchors() throws {
+        let body = "<html><body><h1>第一章</h1><h2>第一节</h2><h2>第二节</h2><h1>第二章</h1></body></html>"
+        let (html, warnings) = try MOBIReader.parse(data: Data(MobiFixture.mobiBook(.init(textChunks: [body], title: "目录书"))))
+        #expect(warnings.isEmpty)
+        let annotated = MOBIHTMLTOC.extractAndAnnotate(html, fallbackTitle: "目录书")
+        #expect(annotated.toc.map(\.title) == ["第一章", "第二章"])
+        let first = try #require(annotated.toc.first)
+        #expect(first.children.map(\.title) == ["第一节", "第二节"])
+        let firstID = try #require(first.fragment)
+        let childID = try #require(first.children.first?.fragment)
+        #expect(annotated.html.contains("id=\"\(firstID)\""))
+        #expect(annotated.html.contains("id=\"\(childID)\""))
+    }
+
     @Test func parsesMOBI7BookToSafeOfflineHTML() throws {
         let body = "<html><head></head><body><h1>第一章</h1><p>中文内容测试。</p></body></html>"
         let data = MobiFixture.mobiBook(.init(

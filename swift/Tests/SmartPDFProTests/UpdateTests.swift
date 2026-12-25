@@ -262,6 +262,53 @@ struct UpdateDownloadLifecycleTests {
         #expect(!service.isDownloading)
     }
 
+    @Test func cancelDuringSlowVerificationImmediatelyUnblocksRetry() async throws {
+        let service = makeService()
+        let entered = NSLock()
+        let release = NSLock()
+        var verifierEntered = false
+        var allowVerification = false
+        service.signatureFetcher = { _, _ in Data("signature".utf8) }
+        service.archiveFetcher = { _, _ in
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("verify-cancel-\(UUID().uuidString).zip")
+            try Data("archive".utf8).write(to: url)
+            return url
+        }
+        service.archiveVerifier = { _, _, _ in
+            entered.withLock { verifierEntered = true }
+            while !release.withLock({ allowVerification }) {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+        }
+        service.downloadAndVerify(makeUpdate())
+        for _ in 0..<100 where !entered.withLock({ verifierEntered }) {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(entered.withLock { verifierEntered })
+        service.cancelDownload()
+        #expect(!service.isDownloading, "即使校验线程尚未响应取消，界面也必须立即恢复可重试")
+        release.withLock { allowVerification = true }
+        try await Task.sleep(nanoseconds: 120_000_000)
+        #expect(service.stagedPackage == nil, "取消后的旧任务不得再提交暂存包")
+        service.archiveVerifier = { _, _, _ in }
+        service.downloadAndVerify(makeUpdate())
+        try await waitUntilIdle(service)
+        #expect(service.stagedPackage != nil)
+    }
+
+    @Test func cleansOnlyStaleStagedArchives() throws {
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory())
+        let old = folder.appendingPathComponent("smartpdf-update-\(UUID().uuidString).zip")
+        let fresh = folder.appendingPathComponent("smartpdf-update-\(UUID().uuidString).zip")
+        try Data("old".utf8).write(to: old)
+        try Data("fresh".utf8).write(to: fresh)
+        defer { try? FileManager.default.removeItem(at: old); try? FileManager.default.removeItem(at: fresh) }
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-7200)], ofItemAtPath: old.path)
+        UpdateService.cleanStaleStagedArchives()
+        #expect(!FileManager.default.fileExists(atPath: old.path))
+        #expect(FileManager.default.fileExists(atPath: fresh.path))
+    }
+
     @Test func successfulDownloadResetsBusyAndExposesStagedPackage() async throws {
         let service = makeService()
         service.signatureFetcher = { _, _ in Data("signature".utf8) }

@@ -103,6 +103,9 @@ final class DocumentService {
                 tab.tempDirectory = root
                 let book = try EPUBLibrary.load(rootURL: root)
                 tab.epub = book
+                tab.tocEntries = book.toc
+                let saved = EPUBReadingPosition.savedChapterIndex(key: url.absoluteString) ?? 0
+                tab.bookChapterIndex = min(max(saved, 0), max(book.chapters.count - 1, 0))
                 tab.printURLs = book.chapters.map(\.fileURL)
                 tab.webPageURL = tab.printURLs.first
             case .fb2:
@@ -123,8 +126,10 @@ final class DocumentService {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
                 tab.tempDirectory = folder
                 let html = folder.appendingPathComponent("book.html")
-                try book.exportHTML(to: html)
+                let exported = book.exportHTMLWithTOC()
+                try exported.html.write(to: html, atomically: true, encoding: .utf8)
                 tab.fb2 = book
+                tab.tocEntries = exported.toc
                 tab.printURLs = [html]
                 tab.webPageURL = html
             case .mobi:
@@ -132,9 +137,11 @@ final class DocumentService {
                 let folder = FileManager.default.temporaryDirectory.appendingPathComponent("SmartPDFPro-\(UUID())")
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
                 tab.tempDirectory = folder
+                let annotated = MOBIHTMLTOC.extractAndAnnotate(book.html, fallbackTitle: tab.title)
                 let html = folder.appendingPathComponent("book.html")
-                try book.html.write(to: html, atomically: true, encoding: .utf8)
-                tab.mobiHTML = book.html
+                try annotated.html.write(to: html, atomically: true, encoding: .utf8)
+                tab.mobiHTML = annotated.html
+                tab.tocEntries = annotated.toc
                 tab.webPageURL = html
                 tab.printURLs = [html]
                 if !book.warnings.isEmpty { tab.notice = book.warnings.joined(separator: "；") }

@@ -135,11 +135,19 @@ struct ContentView: View {
                 SidebarSplitView(
                     tab: tab,
                     preferences: preferences,
-                    hasSidebar: tab.pdfDocument != nil,
+                    hasSidebar: tab.pdfDocument != nil || !tab.tocEntries.isEmpty,
                     sidebar: AnyView(Group {
                         if tab.pdfDocument != nil {
                             if tab.isSidebarPresented {
                                 SidebarPanelView(tab: tab, maxWidth: maxSidebarWidth)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            } else {
+                                SidebarCollapsedStrip(tab: tab)
+                                    .frame(width: SidebarPanelView.collapsedWidth)
+                            }
+                        } else if !tab.tocEntries.isEmpty {
+                            if tab.isSidebarPresented {
+                                DocumentTOCView(tab: tab)
                                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                             } else {
                                 SidebarCollapsedStrip(tab: tab)
@@ -242,7 +250,7 @@ struct ContentView: View {
                 Button(tab.isSidebarPresented ? "隐藏侧栏" : "侧栏") {
                     tab.toggleSidebar()
                 }
-                .help("显示或隐藏左侧书签/缩略图侧栏")
+                .help("显示或隐藏左侧书签/缩略图/目录侧栏")
                 Button("搜索") { tab.isSearchPanelPresented = true }
                     .help("在文档内查找文字（⌘F）")
                 if !tab.fidelityIssues.isEmpty {
@@ -269,6 +277,12 @@ struct ContentView: View {
             } else if let tab = store.activeTab {
                 Text(tab.kind.displayName)
                 if let book = tab.epub { Text("共 \(book.chapters.count) 章") }
+                if !tab.tocEntries.isEmpty {
+                    Button(tab.isSidebarPresented ? "隐藏目录" : "目录") {
+                        tab.toggleSidebar()
+                    }
+                    .help("显示或隐藏左侧目录")
+                }
                 if let book = tab.fb2 { Text(book.title) }
                 if !PrintingService.printableWebURLs(for: tab).isEmpty {
                     Button("打印预检") { tab.isPrintPreflightPresented = true }

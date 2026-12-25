@@ -3,6 +3,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @ObservedObject private var preferences = Preferences.shared
+    @ObservedObject private var updates = UpdateService.shared
 
     private final class Presentation: ObservableObject {
         @Published var showingUpdate = false
@@ -20,6 +21,7 @@ struct SettingsView: View {
                             presentation.showingUpdate = true
                             Task { await UpdateService.shared.check() }
                         }
+                        .disabled(updates.isInstalling)
                     }
                     .sheet(isPresented: $presentation.showingUpdate) { UpdateView(service: .shared) }
                     Toggle("启动时检查更新", isOn: $preferences.checksForUpdatesAtLaunch)

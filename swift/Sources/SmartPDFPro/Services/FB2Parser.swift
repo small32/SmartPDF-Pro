@@ -40,6 +40,45 @@ struct FB2Book {
         FB2HTMLRenderer().render(book: self)
     }
 
+    /// 导出带章节锚点的 HTML，并返回与锚点一一对应的分层目录。
+    func exportHTMLWithTOC() -> (html: String, toc: [EPUBTOCEntry]) {
+        var links: [BookTOCBuilder.Link] = []
+        var idsByPath: [String: String] = [:]
+        var counter = 0
+        func walk(_ sections: [FB2Section], path: [Int]) {
+            for (index, section) in sections.enumerated() {
+                let currentPath = path + [index]
+                let key = currentPath.map(String.init).joined(separator: ".")
+                var anchor: String?
+                if let title = section.title, !title.isEmpty {
+                    counter += 1
+                    let id = "fb2-sec-\(counter)"
+                    idsByPath[key] = id
+                    links.append(BookTOCBuilder.Link(id: "fb2-\(key)", title: title,
+                                                     chapterIndex: 0, fragment: id, depth: path.count))
+                    anchor = id
+                }
+                if let subtitle = section.subtitle, !subtitle.isEmpty {
+                    counter += 1
+                    let id = "fb2-sec-\(counter)"
+                    idsByPath[key + "-sub"] = id
+                    links.append(BookTOCBuilder.Link(id: "fb2-\(key)-sub", title: subtitle,
+                                                     chapterIndex: 0, fragment: id,
+                                                     depth: path.count + (anchor == nil ? 0 : 1)))
+                }
+                walk(section.children, path: currentPath)
+            }
+        }
+        walk(sections, path: [])
+        let renderer = FB2HTMLRenderer()
+        renderer.sectionIDResolver = { idsByPath[$0.map(String.init).joined(separator: ".")] }
+        renderer.subtitleIDResolver = { idsByPath[$0.map(String.init).joined(separator: ".") + "-sub"] }
+        let html = renderer.render(book: self)
+        let toc = BookTOCBuilder.build(links)
+        return (html, toc.isEmpty ? [EPUBTOCEntry(id: "fb2-body", title: title,
+                                                  chapterIndex: 0, fragment: nil, children: [])] : toc)
+    }
+
     func exportHTML(to url: URL) throws {
         try exportHTML().data(using: .utf8)?.write(to: url, options: .atomic)
     }
@@ -562,6 +601,8 @@ private final class FB2XMLBuilder: NSObject, XMLParserDelegate {
 }
 
 private final class FB2HTMLRenderer {
+    var sectionIDResolver: (([Int]) -> String?)?
+    var subtitleIDResolver: (([Int]) -> String?)?
     private static let safeTags: Set<String> = [
         "em", "strong", "span", "sub", "sup", "s", "code", "cite", "b", "i", "u", "big", "small", "a"
     ]
@@ -605,8 +646,8 @@ private final class FB2HTMLRenderer {
             html += "<p class=\"fb2-authors\">\(escapeHTML(book.authors.joined(separator: "、")))}</p>\n"
         }
         html += "</header>\n"
-        for section in book.sections {
-            html += renderSection(section, depth: 1)
+        for (index, section) in book.sections.enumerated() {
+            html += renderSection(section, depth: 1, path: [index])
         }
         html += """
         </body>
@@ -615,20 +656,22 @@ private final class FB2HTMLRenderer {
         return html
     }
 
-    private func renderSection(_ section: FB2Section, depth: Int) -> String {
+    private func renderSection(_ section: FB2Section, depth: Int, path: [Int]) -> String {
         var html = "<section>\n"
         let level = min(depth + 1, 6)
         if let title = section.title, !title.isEmpty {
-            html += "<h\(level)>\(escapeHTML(title))</h\(level)>\n"
+            let idAttr = sectionIDResolver?(path).map { " id=\"\(escapeAttr($0))\"" } ?? ""
+            html += "<h\(level)\(idAttr)>\(escapeHTML(title))</h\(level)>\n"
         }
         if let subtitle = section.subtitle, !subtitle.isEmpty {
-            html += "<h\(min(level + 1, 6))>\(escapeHTML(subtitle))</h\(min(level + 1, 6))>\n"
+            let idAttr = subtitleIDResolver?(path).map { " id=\"\(escapeAttr($0))\"" } ?? ""
+            html += "<h\(min(level + 1, 6))\(idAttr)>\(escapeHTML(subtitle))</h\(min(level + 1, 6))>\n"
         }
         for block in section.blocks {
             html += renderBlock(block)
         }
-        for child in section.children {
-            html += renderSection(child, depth: depth + 1)
+        for (index, child) in section.children.enumerated() {
+            html += renderSection(child, depth: depth + 1, path: path + [index])
         }
         html += "</section>\n"
         return html

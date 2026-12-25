@@ -16,8 +16,12 @@ final class LaunchConfirmation {
     /// 首帧就绪后执行的事务恢复回调；默认清理/登记崩溃遗留的更新事务。
     var onFirstFrame: (() -> Void)? = {
         UpdateInstaller.recoverInterruptedInstallations()
-        UpdateInstaller.scheduleLingeringParentCleanup()
+        LaunchConfirmation.shared.scheduleParentCleanupOnce()
     }
+    /// 仅在首帧确认后清理滞留父进程；首帧未到时旧安装器需要按 45 秒超时自行回滚，
+    /// 提前结束旧安装器会破坏原子替换与备份恢复。
+    var parentCleanupAction: () -> Void = { UpdateInstaller.scheduleLingeringParentCleanup() }
+    private var didScheduleParentCleanup = false
 
     var isArmed: Bool { pendingVersion != nil && !didSignal }
 
@@ -31,6 +35,12 @@ final class LaunchConfirmation {
         guard !didSignal, pendingVersion == nil,
               let version, Self.isValidVersion(version) else { return }
         pendingVersion = version
+    }
+
+    func scheduleParentCleanupOnce() {
+        guard didSignal, !didScheduleParentCleanup else { return }
+        didScheduleParentCleanup = true
+        parentCleanupAction()
     }
 
     /// 由主窗口的首帧探针调用。未登记版本、尚未绘制或已发送时均为无害空操作。

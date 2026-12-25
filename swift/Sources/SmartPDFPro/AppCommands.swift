@@ -77,9 +77,16 @@ struct AppCommands: Commands {
             Button("上一页") { store.activeTab?.movePage(by: -1) }
                 .keyboardShortcut(.upArrow, modifiers: [])
             Divider()
-            Button("显示/隐藏书签侧栏") { store.activeTab?.toggleBookmarkSidebar() }
+            Button(store.activeTab?.pdfDocument == nil && !(store.activeTab?.tocEntries.isEmpty ?? true)
+                   ? "显示/隐藏目录侧栏" : "显示/隐藏书签侧栏") {
+                if let tab = store.activeTab, tab.pdfDocument == nil, !tab.tocEntries.isEmpty {
+                    tab.toggleSidebar()
+                } else {
+                    store.activeTab?.toggleBookmarkSidebar()
+                }
+            }
                 .keyboardShortcut("b", modifiers: [.command, .option])
-                .disabled(store.activeTab?.pdfDocument == nil)
+                .disabled(store.activeTab?.pdfDocument == nil && (store.activeTab?.tocEntries.isEmpty ?? true))
             Button("下一书签") { store.activeTab?.moveBookmark(by: 1) }
                 .keyboardShortcut("]", modifiers: [.command, .option])
                 .disabled(store.activeTab?.bookmarks.isEmpty ?? true)

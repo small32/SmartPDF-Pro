@@ -452,6 +452,18 @@ struct StagingCleanupTests {
         #expect(FileManager.default.fileExists(atPath: noMarker.path))
         #expect(FileManager.default.fileExists(atPath: unrelated.path))
     }
+
+    @Test func neverDeletesStagingWithTransactionLogEvenIfMarkerRemains() throws {
+        let parent = try installerTempDir()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let staging = try UpdateInstaller.createStagingDirectory(in: parent)
+        try UpdateInstaller.writeStagingMarker(in: staging)
+        let target = parent.appendingPathComponent("SmartPDF Pro.app")
+        try UpdateInstaller.writeTransactionLog(in: staging, target: target, version: "0.6.7", state: "swapped")
+        UpdateInstaller.cleanInterruptedStaging(in: parent)
+        #expect(FileManager.default.fileExists(atPath: staging.path),
+                "事务日志存在说明暂存目录保存着旧版备份，即使解压标记未删除也必须保留")
+    }
 }
 
 // MARK: - 启动确认
@@ -467,6 +479,21 @@ struct LaunchConfirmationTests {
         try Data(script.utf8).write(to: executable)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
         return (app, root.path)
+    }
+
+    @MainActor @Test func parentCleanupWaitsForFirstFrameSoInstallerCanRollBack() {
+        let confirmation = LaunchConfirmation()
+        var cleanupCalls = 0
+        var outputs: [String] = []
+        confirmation.output = { outputs.append($0) }
+        confirmation.parentCleanupAction = { cleanupCalls += 1 }
+        confirmation.arm(version: "0.6.7")
+        confirmation.scheduleParentCleanupOnce()
+        #expect(cleanupCalls == 0, "首帧未到时不得结束旧安装器，否则其来不及回滚")
+        confirmation.firstFramePresented()
+        #expect(outputs == ["SmartPDF-ready-0.6.7\n"])
+        confirmation.scheduleParentCleanupOnce()
+        #expect(cleanupCalls == 1, "首帧确认后只清理一次滞留父进程")
     }
 
     @Test func acceptsReadyLineFromNewVersion() throws {

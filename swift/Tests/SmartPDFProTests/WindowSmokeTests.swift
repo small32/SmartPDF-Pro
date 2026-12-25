@@ -492,6 +492,212 @@ struct WindowSmokeTests {
         #expect(resolved == 1, "新 NSHostingView 内 @EnvironmentObject 必须可解析")
     }
 
+    private static func makeTOCEPUBData() throws -> Data {
+        let container = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0">
+          <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+        </container>
+        """
+        let opf = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bid">
+          <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <dc:identifier id="bid">toc-test</dc:identifier><dc:title>目录测试书</dc:title><dc:language>zh</dc:language>
+          </metadata>
+          <manifest>
+            <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+            <item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+            <item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+            <item id="c3" href="ch3.xhtml" media-type="application/xhtml+xml"/>
+          </manifest>
+          <spine><itemref idref="c1"/><itemref idref="c2"/><itemref idref="c3"/></spine>
+        </package>
+        """
+        let nav = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+          <body><nav epub:type="toc"><ol>
+            <li><a href="ch1.xhtml">第一章</a><ol><li><a href="ch1.xhtml#s1">第一节</a></li></ol></li>
+            <li><a href="ch2.xhtml">第二章</a></li>
+            <li><a href="ch3.xhtml">第三章</a></li>
+          </ol></nav></body>
+        </html>
+        """
+        func chapter(_ title: String) -> String {
+            "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>\(title)</title></head><body><h1>\(title)</h1><p>正文</p></body></html>"
+        }
+        return XPSReaderTests.makeZipData(files: [
+            ("META-INF/container.xml", Data(container.utf8)),
+            ("OEBPS/content.opf", Data(opf.utf8)),
+            ("OEBPS/nav.xhtml", Data(nav.utf8)),
+            ("OEBPS/ch1.xhtml", Data(chapter("第一章").utf8)),
+            ("OEBPS/ch2.xhtml", Data(chapter("第二章").utf8)),
+            ("OEBPS/ch3.xhtml", Data(chapter("第三章").utf8)),
+        ])
+    }
+
+    @Test func epubTOCSidebarSharesPDFWidthStrategyAndPersists() async throws {
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("epub-toc-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let epubURL = directory.appendingPathComponent("toc.epub")
+        try Self.makeTOCEPUBData().write(to: epubURL)
+        let tabA = DocumentService.shared.makeTab(for: epubURL, preferences: isolated.preferences)
+        defer { tabA.cleanupTempDirectory() }
+        let book = try #require(tabA.epub)
+        #expect(book.toc.count == 3, "EPUB 应解析出三层 spine 目录")
+        #expect(book.toc.first?.children.first?.title == "第一节")
+        let store = DocumentStore()
+        store.tabs = [tabA]
+        store.activeTabID = tabA.id
+        let host = NSHostingView(rootView: ContentView(preferences: isolated.preferences).environmentObject(store))
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 1200, height: 760),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.order(.below, relativeTo: 0)
+        defer { window.close() }
+        try await waitFor { window.isVisible && descendant(WKWebView.self, in: host) != nil }
+        let split = try #require(splitViews(host).first { $0.arrangedSubviews.count == 2 })
+        host.layoutSubtreeIfNeeded()
+        #expect(abs(split.arrangedSubviews[0].frame.width - isolated.preferences.sidebarWidth) <= 1)
+
+        split.setPosition(320, ofDividerAt: 0)
+        host.layoutSubtreeIfNeeded()
+        try await waitFor { abs(tabA.sidebarWidth - 320) <= 0.5 }
+        #expect(abs(isolated.preferences.sidebarWidth - 320) <= 0.5)
+
+        tabA.toggleSidebar()
+        try await waitFor { abs(split.arrangedSubviews[0].frame.width - SidebarPanelView.collapsedWidth) <= 1 }
+        tabA.toggleSidebar()
+        try await waitFor { abs(split.arrangedSubviews[0].frame.width - 320) <= 1 }
+        #expect(abs(tabA.sidebarWidth - 320) <= 0.5, "收起再展开不得污染 EPUB 侧栏宽度")
+
+        let tabB = DocumentService.shared.makeTab(for: epubURL, preferences: isolated.preferences)
+        defer { tabB.cleanupTempDirectory() }
+        #expect(abs(tabB.sidebarWidth - 320) <= 0.5)
+        store.tabs.append(tabB)
+        store.activeTabID = tabB.id
+        try await Task.sleep(for: .milliseconds(120))
+        host.layoutSubtreeIfNeeded()
+        try await waitFor { abs(split.arrangedSubviews[0].frame.width - 320) <= 1 }
+        split.setPosition(260, ofDividerAt: 0)
+        host.layoutSubtreeIfNeeded()
+        try await waitFor { abs(tabB.sidebarWidth - 260) <= 0.5 }
+        #expect(abs(tabA.sidebarWidth - 320) <= 0.5, "切换文档拖动不得覆盖另一标签的侧栏宽度")
+        store.activeTabID = tabA.id
+        try await Task.sleep(for: .milliseconds(120))
+        host.layoutSubtreeIfNeeded()
+        try await waitFor { abs(split.arrangedSubviews[0].frame.width - 320) <= 1 }
+        let relaunched = Preferences(defaults: isolated.defaults)
+        #expect(abs(relaunched.sidebarWidth - 260) <= 0.5, "EPUB 拖动后的宽度应持久化供重启与新文档使用")
+    }
+
+    @Test func fb2AndMOBIShareLeftTOCSidebarWidthStrategy() async throws {
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("book-toc-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fb2URL = directory.appendingPathComponent("book.fb2")
+        let fb2XML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">
+          <description><title-info><book-title>FB2 目录</book-title></title-info></description>
+          <body><section><title>第一章</title><p>正文</p></section></body>
+        </FictionBook>
+        """
+        try fb2XML.write(to: fb2URL, atomically: true, encoding: .utf8)
+        let mobiURL = directory.appendingPathComponent("book.mobi")
+        try Data(MobiFixture.mobiBook(.init(
+            textChunks: ["<html><body><h1>第一章</h1><h2>第一节</h2></body></html>"],
+            title: "MOBI 目录"
+        ))).write(to: mobiURL)
+
+        let fb2Tab = DocumentService.shared.makeTab(for: fb2URL, preferences: isolated.preferences)
+        defer { fb2Tab.cleanupTempDirectory() }
+        #expect(fb2Tab.pdfDocument == nil && !fb2Tab.tocEntries.isEmpty)
+        let store = DocumentStore()
+        store.tabs = [fb2Tab]
+        store.activeTabID = fb2Tab.id
+        let host = NSHostingView(rootView: ContentView(preferences: isolated.preferences).environmentObject(store))
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 1200, height: 760),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.order(.below, relativeTo: 0)
+        defer { window.close() }
+        try await waitFor { window.isVisible && descendant(WKWebView.self, in: host) != nil }
+        let split = try #require(splitViews(host).first { $0.arrangedSubviews.count == 2 })
+        host.layoutSubtreeIfNeeded()
+        #expect(abs(split.arrangedSubviews[0].frame.width - isolated.preferences.sidebarWidth) <= 1)
+        split.setPosition(300, ofDividerAt: 0)
+        host.layoutSubtreeIfNeeded()
+        try await waitFor { abs(fb2Tab.sidebarWidth - 300) <= 0.5 }
+        #expect(abs(isolated.preferences.sidebarWidth - 300) <= 0.5)
+
+        let mobiTab = DocumentService.shared.makeTab(for: mobiURL, preferences: isolated.preferences)
+        defer { mobiTab.cleanupTempDirectory() }
+        #expect(mobiTab.pdfDocument == nil && !mobiTab.tocEntries.isEmpty)
+        store.tabs.append(mobiTab)
+        store.activeTabID = mobiTab.id
+        try await Task.sleep(for: .milliseconds(120))
+        host.layoutSubtreeIfNeeded()
+        try await waitFor { abs(split.arrangedSubviews[0].frame.width - 300) <= 1 }
+        split.setPosition(240, ofDividerAt: 0)
+        host.layoutSubtreeIfNeeded()
+        try await waitFor { abs(mobiTab.sidebarWidth - 240) <= 0.5 }
+        #expect(abs(fb2Tab.sidebarWidth - 300) <= 0.5)
+        #expect(abs(isolated.preferences.sidebarWidth - 240) <= 0.5)
+
+        let entry = try #require(mobiTab.tocEntries.first?.children.first)
+        let nonce = mobiTab.bookNavigationNonce
+        mobiTab.selectTOCEntry(entry)
+        #expect(mobiTab.bookAnchorFragment == entry.fragment)
+        #expect(mobiTab.bookNavigationNonce == nonce + 1)
+    }
+
+    @Test func pdfBackedFormatsUseSharedSidebar() async throws {
+        _ = NSApplication.shared
+        let samples = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("samples")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("format-sidebar-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let svgURL = directory.appendingPathComponent("vector.svg")
+        try "<svg xmlns='http://www.w3.org/2000/svg' width='90' height='60'><rect width='90' height='60' fill='red'/></svg>"
+            .write(to: svgURL, atomically: true, encoding: .utf8)
+        let xpsURL = directory.appendingPathComponent("page.xps")
+        try XPSReaderTests.clippedPageFixture().write(to: xpsURL)
+        let urls = [
+            samples.appendingPathComponent("demo.cbz"),
+            samples.appendingPathComponent("sample.ofd"),
+            samples.appendingPathComponent("out-cbz-p0.png"),
+            svgURL, xpsURL
+        ]
+        for url in urls {
+            let tab = DocumentService.shared.makeTab(for: url, preferences: isolated.preferences)
+            defer { tab.cleanupTempDirectory() }
+            #expect(tab.errorMessage == nil && tab.pdfDocument != nil, "\(url.lastPathComponent) 应成功转换为 PDF 阅读")
+            let store = DocumentStore()
+            store.tabs = [tab]
+            store.activeTabID = tab.id
+            let host = NSHostingView(rootView: ContentView(preferences: isolated.preferences).environmentObject(store))
+            let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 1100, height: 720),
+                                  styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.order(.below, relativeTo: 0)
+            defer { window.close() }
+            try await waitFor { window.isVisible && splitViews(host).contains { $0.arrangedSubviews.count == 2 } }
+            let split = try #require(splitViews(host).first { $0.arrangedSubviews.count == 2 })
+            host.layoutSubtreeIfNeeded()
+            #expect(abs(split.arrangedSubviews[0].frame.width - isolated.preferences.sidebarWidth) <= 1,
+                    "\(url.lastPathComponent) 应复用 PDF 侧栏宽度")
+        }
+    }
+
     @Test func sidebarDragPersistsToNewWindowAndSurvivesRelaunch() async throws {
         _ = NSApplication.shared
         let defaults = isolated.defaults

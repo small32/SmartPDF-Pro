@@ -367,8 +367,10 @@ enum UpdateInstaller {
             options: []
         ) {
             for case let item as URL in enumerator {
-                let values = try? item.resourceValues(forKeys: [.isSymbolicLinkKey])
-                guard values?.isSymbolicLink == true else { continue }
+                let values: URLResourceValues
+                do { values = try item.resourceValues(forKeys: [.isSymbolicLinkKey]) }
+                catch { throw UpdateInstallError.invalidArchive("无法读取安装包文件属性：\(error.localizedDescription)") }
+                guard values.isSymbolicLink == true else { continue }
                 guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: item.path),
                       target.count <= maxSymlinkTargetLength else {
                     throw UpdateInstallError.invalidArchive("安装包包含无效链接")
@@ -727,6 +729,8 @@ enum UpdateInstaller {
         guard let items = try? FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil) else { return }
         for item in items where item.lastPathComponent.hasPrefix(stagingPrefix) {
             guard isSafeStagingDirectory(item) else { continue }
+            // 已写入事务日志的目录保存着旧版备份，即使解压标记残留也绝不能清理。
+            guard !FileManager.default.fileExists(atPath: item.appendingPathComponent(transactionLogName).path) else { continue }
             let marker = item.appendingPathComponent(stagingMarkerName)
             guard let contents = try? String(contentsOf: marker, encoding: .utf8),
                   contents == stagingMarkerContents else { continue }
@@ -761,7 +765,8 @@ enum UpdateInstaller {
                 expectedArchitecture: expectedArchitecture
             )
             // 交换前移除解压标记并写入事务日志；日志在首帧确认成功（或明确回滚）后随暂存目录删除。
-            try? FileManager.default.removeItem(at: staging.appendingPathComponent(stagingMarkerName))
+            // 标记删除失败会让崩溃恢复误删保存旧版备份的暂存目录，必须 fail-closed。
+            try FileManager.default.removeItem(at: staging.appendingPathComponent(stagingMarkerName))
             try writeTransactionLog(in: staging, target: target, version: expectedVersion, state: "pending")
             AppLogger.record("解压与校验通过，开始原子替换")
             try transaction(stagedApp: stagedApp, target: target, swap: { from, to in

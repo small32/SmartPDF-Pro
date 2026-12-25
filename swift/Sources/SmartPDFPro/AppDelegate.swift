@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         LaunchConfirmation.shared.arm()
         // 回收异常退出安装器遗留的已确认备份；安装器仍存活时保留给其完成回滚或清理。
         UpdateInstaller.recoverInterruptedInstallations()
+        UpdateService.cleanStaleStagedArchives()
         scheduleAutomaticUpdateCheck()
         let urls = CommandLine.arguments.dropFirst()
             .map { URL(fileURLWithPath: $0) }
@@ -55,6 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func scheduleAutomaticUpdateCheck() {
+        guard Preferences.shared.checksForUpdatesAtLaunch else { return }
         Task { @MainActor [weak self] in
             let service = UpdateService.shared
             service.onAutomaticUpdateFound = { [weak self] in
@@ -69,7 +71,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.store?.tabs.contains(where: \.isDirty) ?? false
             }
             service.isPrintingBusy = { PrintingService.shared.isBusy }
-            guard Preferences.shared.checksForUpdatesAtLaunch else { return }
             await service.check(automatic: true)
         }
     }

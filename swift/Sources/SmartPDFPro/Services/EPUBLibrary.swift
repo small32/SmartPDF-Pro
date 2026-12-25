@@ -8,11 +8,66 @@ struct EPUBChapter: Equatable {
     let isLinear: Bool
 }
 
+struct EPUBTOCEntry: Identifiable, Hashable {
+    let id: String
+    let title: String
+    /// 对应 chapters 中的下标；同一章节可因锚点出现多个目录项。
+    let chapterIndex: Int?
+    let fragment: String?
+    var children: [EPUBTOCEntry]
+}
+
+/// 把按文档顺序排列的扁平目录链接还原为层级树，EPUB/FB2/MOBI 共用同一套逻辑。
+enum BookTOCBuilder {
+    struct Link {
+        let id: String
+        let title: String
+        let chapterIndex: Int?
+        let fragment: String?
+        let depth: Int
+    }
+
+    static func build(_ links: [Link]) -> [EPUBTOCEntry] {
+        var roots: [EPUBTOCEntry] = []
+        var stack: [(depth: Int, entry: EPUBTOCEntry)] = []
+        for link in links {
+            let entry = EPUBTOCEntry(id: link.id, title: link.title,
+                                     chapterIndex: link.chapterIndex, fragment: link.fragment, children: [])
+            let normalizedDepth = max(0, link.depth)
+            while let last = stack.last, last.depth >= normalizedDepth { stack.removeLast() }
+            let actualDepth = min(normalizedDepth, stack.count)
+            if actualDepth == 0 {
+                roots.append(entry)
+                stack.append((0, entry))
+            } else {
+                let parentIndex = stack.count - 1
+                var parent = stack[parentIndex].entry
+                parent.children.append(entry)
+                stack[parentIndex].entry = parent
+                // 值语义逐层写回祖先，最后同步当前根。
+                var updated = parent
+                for level in stride(from: parentIndex - 1, through: 0, by: -1) {
+                    var ancestor = stack[level].entry
+                    if let childIndex = ancestor.children.lastIndex(where: { $0.id == updated.id }) {
+                        ancestor.children[childIndex] = updated
+                        stack[level].entry = ancestor
+                        updated = ancestor
+                    }
+                }
+                if !roots.isEmpty { roots[roots.count - 1] = updated }
+                stack.append((actualDepth, entry))
+            }
+        }
+        return roots
+    }
+}
+
 struct EPUBBook {
     let rootURL: URL
     let bookTitle: String
     let language: String?
     let chapters: [EPUBChapter]
+    let toc: [EPUBTOCEntry]
     let warnings: [String]
 
     var readingChapters: [EPUBChapter] {
@@ -83,6 +138,7 @@ enum EPUBLibrary {
         }
 
         var tocTitles: [String: String] = [:]
+        var tocSources: [(parser: TOCParser, base: URL)] = []
         for tocSourceID in packageInfo.navItemIDs + packageInfo.ncxItemIDs {
             guard let item = packageInfo.manifest.first(where: { $0.id == tocSourceID }),
                   let tocURL = resolvePath(item.href, relativeTo: opfDir, root: root),
@@ -90,7 +146,9 @@ enum EPUBLibrary {
             let tocDelegate = TOCParser()
             tocParser.delegate = tocDelegate
             if tocParser.parse() {
-                for entry in tocDelegate.preferredEntries(relativeTo: tocURL.deletingLastPathComponent(), root: root) {
+                let base = tocURL.deletingLastPathComponent()
+                tocSources.append((tocDelegate, base))
+                for entry in tocDelegate.preferredEntries(relativeTo: base, root: root) {
                     if tocTitles[entry.key] == nil {
                         tocTitles[entry.key] = entry.value
                     }
@@ -123,14 +181,43 @@ enum EPUBLibrary {
             throw EPUBParseError.emptyPackage
         }
 
+        var toc: [EPUBTOCEntry] = []
+        for source in tocSources {
+            toc = buildTOC(links: source.parser.preferredLinks(relativeTo: source.base, root: root), chapters: chapters)
+            if !toc.isEmpty { break }
+        }
+        if toc.isEmpty {
+            toc = chapters.enumerated().map { index, chapter in
+                EPUBTOCEntry(id: "chapter-\(index)", title: chapter.title,
+                             chapterIndex: index, fragment: nil, children: [])
+            }
+        }
+
         let fallbackTitle = rootURL.deletingPathExtension().lastPathComponent
         return EPUBBook(
             rootURL: root,
             bookTitle: packageInfo.title.isEmpty ? fallbackTitle : packageInfo.title,
             language: packageInfo.language,
             chapters: chapters,
+            toc: toc,
             warnings: warnings
         )
+    }
+
+    /// 把 TOC 链接按深度还原为层级树，并映射到 spine 章节与锚点。
+    private static func buildTOC(links: [TOCParser.Link], chapters: [EPUBChapter]) -> [EPUBTOCEntry] {
+        var indexByPath: [String: Int] = [:]
+        for (index, chapter) in chapters.enumerated() {
+            indexByPath[chapter.fileURL.standardizedFileURL.path] = index
+        }
+        let ordered = links.enumerated().compactMap { order, link -> BookTOCBuilder.Link? in
+            guard let chapterIndex = indexByPath[link.path] else { return nil }
+            let title = link.title.isEmpty ? chapters[chapterIndex].title : link.title
+            return BookTOCBuilder.Link(id: "toc-\(order)-\(chapterIndex)-\(link.fragment ?? "")",
+                                       title: title, chapterIndex: chapterIndex,
+                                       fragment: link.fragment, depth: link.depth)
+        }
+        return BookTOCBuilder.build(ordered)
     }
 
     static func resolvePath(_ href: String, relativeTo baseDir: URL, root: URL) -> URL? {
@@ -274,20 +361,32 @@ private final class OPFParser: NSObject, XMLParserDelegate {
 }
 
 private final class TOCParser: NSObject, XMLParserDelegate {
-    struct Entry {
-        let key: String
-        let value: String
+    struct Link {
+        let path: String
+        let fragment: String?
+        let title: String
+        let depth: Int
         let isToc: Bool
     }
 
-    private var entries: [Entry] = []
-    private var navDepth = 0
+    private struct NavPoint {
+        let depth: Int
+        var label: String?
+        var inNavLabel = false
+    }
+
+    private var entries: [Link] = []
+    private var navStack: [Bool] = []
     private var navIsToc = false
-    private var navStack: [(isToc: Bool, saved: Bool)] = []
-    private var captureLabel = false
-    private var labelBuffer = ""
-    private var inNavPoint = false
-    private var navPointLabel: String?
+    private var navDepth = 0
+    private var listDepth = 0
+    private var navPointStack: [NavPoint] = []
+    private var pendingHref: String?
+    private var pendingTitle = ""
+    private var pendingDepth = 0
+    private var pendingIsToc = false
+    private var capturingNavPointText = false
+    private var navPointText = ""
 
     private func localName(_ name: String) -> String {
         // NCX 使用 navPoint/navLabel 等驼峰写法，统一小写后再匹配。
@@ -295,92 +394,102 @@ private final class TOCParser: NSObject, XMLParserDelegate {
     }
 
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
-        let name = localName(elementName)
-        switch name {
+        switch localName(elementName) {
         case "nav":
-            navStack.append((isToc: navIsToc, saved: navDepth > 0))
+            navStack.append(navIsToc)
             navDepth += 1
             let type = (attributeDict["epub:type"] ?? attributeDict["type"] ?? "").lowercased()
             navIsToc = type.contains("toc")
-        case "navpoint":
-            inNavPoint = true
-            navPointLabel = nil
-        case "navlabel":
-            captureLabel = true
-            labelBuffer = ""
-        case "content":
-            if inNavPoint, let src = attributeDict["src"], !src.isEmpty {
-                entries.append(Entry(key: src, value: navPointLabel ?? "", isToc: true))
-                inNavPoint = false
-                navPointLabel = nil
-            }
+        case "ol", "ul":
+            if navDepth > 0 { listDepth += 1 }
         case "a":
-            if navDepth > 0, let href = attributeDict["href"], !href.isEmpty {
-                captureLabel = true
-                labelBuffer = ""
-                pendingHref = href
-                pendingIsToc = currentNavIsToc
-            } else if navDepth == 0 {
-                pendingHref = nil
+            guard navDepth > 0, let href = attributeDict["href"], !href.isEmpty else { return }
+            pendingHref = href
+            pendingTitle = ""
+            pendingDepth = max(0, listDepth - 1)
+            pendingIsToc = navIsToc
+        case "navpoint":
+            navPointStack.append(NavPoint(depth: navPointStack.count))
+        case "navlabel":
+            if !navPointStack.isEmpty {
+                navPointStack[navPointStack.count - 1].inNavLabel = true
             }
+        case "text":
+            if navPointStack.last?.inNavLabel == true {
+                capturingNavPointText = true
+                navPointText = ""
+            }
+        case "content":
+            guard !navPointStack.isEmpty, let src = attributeDict["src"], !src.isEmpty else { return }
+            let point = navPointStack[navPointStack.count - 1]
+            entries.append(Link(path: src, fragment: nil, title: point.label ?? "",
+                                depth: point.depth, isToc: true))
         default:
             break
         }
     }
 
-    private var pendingHref: String?
-    private var pendingIsToc = false
-
     func parser(_ parser: XMLParser, foundCharacters string: String) {
-        if captureLabel {
-            labelBuffer += string
-        }
+        if pendingHref != nil { pendingTitle += string }
+        if capturingNavPointText { navPointText += string }
     }
 
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
-        let name = localName(elementName)
-        switch name {
+        switch localName(elementName) {
         case "nav":
             navDepth = max(0, navDepth - 1)
-            if navStack.isEmpty {
-                navIsToc = false
-            } else {
-                let restored = navStack.removeLast()
-                navIsToc = restored.saved ? restored.isToc : false
+            navIsToc = navStack.popLast() ?? false
+        case "ol", "ul":
+            if navDepth > 0 { listDepth = max(0, listDepth - 1) }
+        case "a":
+            guard let href = pendingHref else { return }
+            entries.append(Link(path: href, fragment: nil,
+                                title: pendingTitle.trimmingCharacters(in: .whitespacesAndNewlines),
+                                depth: pendingDepth, isToc: pendingIsToc))
+            pendingHref = nil
+            pendingTitle = ""
+        case "navlabel":
+            if !navPointStack.isEmpty {
+                navPointStack[navPointStack.count - 1].inNavLabel = false
             }
         case "text":
-            if captureLabel, navPointLabel == nil {
-                navPointLabel = labelBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+            if capturingNavPointText {
+                let label = navPointText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !navPointStack.isEmpty, !label.isEmpty {
+                    navPointStack[navPointStack.count - 1].label = label
+                }
+                capturingNavPointText = false
+                navPointText = ""
             }
-            captureLabel = false
-        case "a":
-            if let href = pendingHref {
-                entries.append(Entry(
-                    key: href,
-                    value: labelBuffer.trimmingCharacters(in: .whitespacesAndNewlines),
-                    isToc: pendingIsToc
-                ))
-            }
-            pendingHref = nil
-            captureLabel = false
+        case "navpoint":
+            if !navPointStack.isEmpty { navPointStack.removeLast() }
         default:
             break
         }
     }
 
-    private var currentNavIsToc: Bool {
-        navIsToc
+    func preferredLinks(relativeTo tocDir: URL, root: URL) -> [Link] {
+        let scoped = entries.filter { $0.isToc }
+        let source = scoped.isEmpty ? entries : scoped
+        var result: [Link] = []
+        for entry in source {
+            guard let (path, fragment) = Self.splitHref(entry.path),
+                  let resolved = EPUBLibrary.resolvePath(path, relativeTo: tocDir, root: root) else { continue }
+            result.append(Link(path: resolved.standardizedFileURL.path, fragment: fragment,
+                               title: entry.title, depth: entry.depth, isToc: entry.isToc))
+        }
+        return result
     }
 
     func preferredEntries(relativeTo tocDir: URL, root: URL) -> [(key: String, value: String)] {
-        let scoped = entries.filter { $0.isToc }
-        let source = scoped.isEmpty ? entries : scoped
-        var result: [(key: String, value: String)] = []
-        for entry in source {
-            guard let url = EPUBLibrary.resolvePath(entry.key, relativeTo: tocDir, root: root) else { continue }
-            result.append((key: url.path, value: entry.value))
-        }
-        return result
+        preferredLinks(relativeTo: tocDir, root: root).map { ($0.path, $0.title) }
+    }
+
+    private static func splitHref(_ href: String) -> (String, String?)? {
+        guard let hash = href.firstIndex(of: "#") else { return (href, nil) }
+        let path = String(href[..<hash])
+        let fragment = String(href[href.index(after: hash)...])
+        return (path, fragment.isEmpty ? nil : (fragment.removingPercentEncoding ?? fragment))
     }
 }
 

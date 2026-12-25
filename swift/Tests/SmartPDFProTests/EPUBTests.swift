@@ -194,6 +194,94 @@ struct EPUBTests {
         #expect(book.chapters.map(\.title) == ["NCX 第一章", "NCX 第二章"])
     }
 
+    @Test func nestedNavBuildsHierarchicalTOCWithFragments() throws {
+        let root = try makePackage([
+            "META-INF/container.xml": container(),
+            "OEBPS/content.opf": opf(
+                manifest: """
+                <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+                <item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                <item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+                """,
+                spine: """
+                <itemref idref="c1"/>
+                <itemref idref="c2"/>
+                """
+            ),
+            "OEBPS/nav.xhtml": """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+            <body>
+              <nav epub:type="toc">
+                <ol>
+                  <li><a href="ch1.xhtml">第一章</a>
+                    <ol>
+                      <li><a href="ch1.xhtml#sec1">第一节</a></li>
+                      <li><a href="ch1.xhtml#sec2">第二节</a></li>
+                    </ol>
+                  </li>
+                  <li><a href="ch2.xhtml">第二章</a></li>
+                </ol>
+              </nav>
+              <nav epub:type="page-list"><ol><li><a href="ch1.xhtml#p1">第 1 页</a></li></ol></nav>
+            </body>
+            </html>
+            """,
+            "OEBPS/ch1.xhtml": chapter("页面第一章"),
+            "OEBPS/ch2.xhtml": chapter("页面第二章"),
+        ], label: "nested-nav")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let book = try EPUBLibrary.load(rootURL: root)
+        #expect(book.toc.count == 2)
+        let first = try #require(book.toc.first)
+        #expect(first.title == "第一章")
+        #expect(first.chapterIndex == 0)
+        #expect(first.fragment == nil)
+        #expect(first.children.map(\.title) == ["第一节", "第二节"])
+        #expect(first.children.map(\.fragment) == ["sec1", "sec2"])
+        #expect(first.children.allSatisfy { $0.chapterIndex == 0 })
+        #expect(book.toc[1].title == "第二章")
+        #expect(book.toc[1].chapterIndex == 1)
+    }
+
+    @Test func nestedNCXBuildsHierarchicalTOC() throws {
+        let root = try makePackage([
+            "META-INF/container.xml": container(),
+            "OEBPS/content.opf": opf(
+                manifest: """
+                <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+                <item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                """,
+                spine: "<itemref idref=\"c1\"/>",
+                version: "2.0"
+            ),
+            "OEBPS/toc.ncx": """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+              <navMap>
+                <navPoint id="np1" playOrder="1">
+                  <navLabel><text>卷一</text></navLabel>
+                  <content src="ch1.xhtml"/>
+                  <navPoint id="np1-1" playOrder="2">
+                    <navLabel><text>卷一·第一节</text></navLabel>
+                    <content src="ch1.xhtml#part1"/>
+                  </navPoint>
+                </navPoint>
+              </navMap>
+            </ncx>
+            """,
+            "OEBPS/ch1.xhtml": chapter("页面第一章"),
+        ], label: "nested-ncx")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let book = try EPUBLibrary.load(rootURL: root)
+        #expect(book.toc.count == 1)
+        let rootEntry = try #require(book.toc.first)
+        #expect(rootEntry.title == "卷一")
+        #expect(rootEntry.children.map(\.title) == ["卷一·第一节"])
+        #expect(rootEntry.children.first?.fragment == "part1")
+        #expect(rootEntry.children.first?.chapterIndex == 0)
+    }
+
     @Test func relativePathsAndPercentEncoding() throws {
         let root = try makePackage([
             "META-INF/container.xml": container(),
