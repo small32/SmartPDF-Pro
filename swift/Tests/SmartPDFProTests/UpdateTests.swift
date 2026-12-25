@@ -1037,7 +1037,8 @@ struct UpdateRestartTests {
             environment: [UpdateInstaller.updateParentPIDKey: "4242"],
             expectedExecutablePath: executable,
             schedule: { scheduled = $0 }, isAlive: { _ in true },
-            processPath: { _ in executable }, terminate: { terminated.append($0) }
+            processPath: { _ in executable }, systemParentPID: { 1 }, currentProcessID: { 5000 },
+            terminate: { terminated.append($0) }
         )
         #expect(terminated.isEmpty, "必须等待首帧确认后的宽限期，不能立即结束旧进程")
         scheduled?()
@@ -1053,15 +1054,48 @@ struct UpdateRestartTests {
                 environment: [UpdateInstaller.updateParentPIDKey: pid],
                 expectedExecutablePath: executable,
                 schedule: { work in scheduledCount += 1; work() }, isAlive: { _ in alive },
-                processPath: { _ in actualPath }, terminate: { terminated.append($0) }
+                processPath: { _ in actualPath }, systemParentPID: { 1 }, currentProcessID: { 5000 },
+                terminate: { terminated.append($0) }
             )
         }
         run(alive: false)
         run(alive: true, actualPath: "/Applications/Other.app/Contents/MacOS/Other")
         run(alive: true, actualPath: nil)
         run(pid: "not-a-pid", alive: true)
-        run(pid: String(getpid()), alive: true)
+        run(pid: "5000", alive: true) // 与注入的 currentProcessID 相同：绝不能结束自身
         #expect(terminated.isEmpty)
         #expect(scheduledCount == 3, "仅有效的其他存活 PID 才进入宽限期检查")
+    }
+
+    @Test func legacyParentWithoutInjectedPIDIsIdentifiedByKernelParentRelation() {
+        var scheduled: (() -> Void)?
+        var terminated: [Int32] = []
+        // 0.6.5 父进程只设置了确认版本，没有设置新增的父 PID 环境变量。
+        UpdateInstaller.scheduleLingeringParentCleanup(
+            environment: ["SMARTPDF_UPDATE_CONFIRM": "0.6.6"],
+            expectedExecutablePath: "/Applications/SmartPDF Pro.app/Contents/MacOS/SmartPDFPro",
+            schedule: { scheduled = $0 }, isAlive: { _ in true },
+            processPath: { _ in nil }, // 旧进程可执行文件已移到暂存备份，proc_pidpath 可能返回空。
+            systemParentPID: { 39715 }, currentProcessID: { 39734 },
+            terminate: { terminated.append($0) }
+        )
+        #expect(terminated.isEmpty)
+        scheduled?()
+        #expect(terminated == [39715])
+    }
+
+    @Test func legacyParentReaperDoesNotKillWhenChildWasReparented() {
+        var scheduled: (() -> Void)?
+        var terminated: [Int32] = []
+        UpdateInstaller.scheduleLingeringParentCleanup(
+            environment: ["SMARTPDF_UPDATE_CONFIRM": "0.6.6"],
+            expectedExecutablePath: "/Applications/SmartPDF Pro.app/Contents/MacOS/SmartPDFPro",
+            schedule: { scheduled = $0 }, isAlive: { _ in true },
+            processPath: { _ in "/Applications/Unrelated.app/Contents/MacOS/Other" },
+            systemParentPID: { 1 }, currentProcessID: { 39734 },
+            terminate: { terminated.append($0) }
+        )
+        scheduled?()
+        #expect(terminated.isEmpty, "原父进程已退出并由 launchd 托管时不得向其他进程发信号")
     }
 }

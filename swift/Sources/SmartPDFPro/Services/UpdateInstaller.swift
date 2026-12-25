@@ -669,15 +669,30 @@ enum UpdateInstaller {
         },
         isAlive: @escaping (Int32) -> Bool = isProcessAlive,
         processPath: @escaping (Int32) -> String? = processExecutablePath,
+        systemParentPID: @escaping () -> Int32 = { getppid() },
+        currentProcessID: @escaping () -> Int32 = { getpid() },
         terminate: @escaping (Int32) -> Void = { pid in _ = kill(pid, SIGTERM) }
     ) {
-        guard let raw = environment[updateParentPIDKey], let pid = Int32(raw), pid > 0, pid != getpid() else { return }
+        let pid: Int32
+        if let raw = environment[updateParentPIDKey], let explicit = Int32(raw) {
+            pid = explicit
+        } else if environment["SMARTPDF_UPDATE_CONFIRM"] != nil {
+            // 旧版父进程（0.6.1–0.6.5）启动新版时不会传父 PID；直接向内核查询本进程的父 PID。
+            pid = systemParentPID()
+        } else {
+            return
+        }
+        guard pid > 1, pid != currentProcessID() else { return }
         schedule {
             guard isAlive(pid) else { return }
-            func normalized(_ path: String) -> String {
-                URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
-            }
-            if let expectedExecutablePath {
+            // 作为当前进程的直接父进程时，PID 身份由内核保证；父进程退出后 ppid 会被重新托管为 1。
+            let stillDirectParent = systemParentPID() == pid
+            if !stillDirectParent, let expectedExecutablePath {
+                // 普通情况再按可执行路径核对，防止 PID 被其他程序复用。
+                // 旧进程的可执行文件可能已被移到暂存备份导致 proc_pidpath 失败，但此时仍满足直接父子关系，无需路径校验。
+                func normalized(_ path: String) -> String {
+                    URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+                }
                 guard let actual = processPath(pid), normalized(actual) == normalized(expectedExecutablePath) else { return }
             }
             AppLogger.record("更新完成但旧实例仍存活，结束旧进程 \(pid)")
