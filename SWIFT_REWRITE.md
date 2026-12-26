@@ -72,7 +72,7 @@ SmartPDF Pro 已从 Rust/egui 主线切换为 SwiftUI + AppKit 实现。Swift �
 repo/
 ├── README.md
 ├── SWIFT_REWRITE.md              # 本文档
-├── LICENSE / NO-CLAUDE.md
+├── LICENSE
 ├── QA_CHECKLIST.md
 ├── assets/                       # 图标源图
 ├── samples/                      # Swift 测试样本
